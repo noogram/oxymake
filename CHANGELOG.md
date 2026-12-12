@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649 (`RawValue`
+  deserialized from a map skipped JSON validation), RUSTSEC-2026-0650 (stack
+  overflow when parsing a deeply nested `Value` from untrusted input) and
+  RUSTSEC-2026-0659 (non-UTF-8 error message for a `bool` map key). OxyMake
+  does not use `RawValue`; it parses JSON it reads back from its own event
+  logs, run state and remote cache entries.
+
 ## [0.9.2] - 2026-12-05
 
 ### Security
