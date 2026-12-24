@@ -1,0 +1,110 @@
+name: SLURM
+
+# A real controller, a real slurmd and a real accounting database, from the
+# distribution's packages: the version is the distribution's, no third-party
+# image is trusted, and `ox` is the binary built from the branch. Ubuntu 26.04
+# carries SLURM 25.11, the first release with the REST version the code asks
+# for (slurm/v0.0.44) and the major version of Jean Zay.
+on:
+  pull_request:
+    paths:
+      - "crates/ox-exec-slurm/**"
+      - "crates/ox-state/**"
+      - "crates/ox-cli/src/commands/run.rs"
+      - "crates/ox-cli/src/commands/status.rs"
+      - "crates/ox-cli/src/commands/cancel.rs"
+      - "crates/ox-cli/src/commands/history.rs"
+      - "crates/ox-cli/src/commands/logs.rs"
+      - "crates/ox-cli/src/commands/remote_cache.rs"
+      - "crates/ox-cli/src/commands/remote_follow.rs"
+      - "crates/ox-cli/src/commands/slurm_records.rs"
+      - "crates/ox-cli/tests/slurm_*.rs"
+      - "crates/ox-cli/tests/remote_*.rs"
+      - "tests/slurm-ci/**"
+      - ".github/workflows/slurm.yml"
+  schedule:
+    - cron: "0 2 * * *" # 02:00 UTC daily
+  workflow_dispatch:
+    inputs:
+      release:
+        description: >-
+          Run the scenario against a published release instead of this branch,
+          e.g. v0.9.2. Its static Linux asset is downloaded and checked against
+          the sha256 the release publishes. Leave empty to test the branch.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scenario:
+    name: Scenario against a real SLURM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install SLURM from the distribution
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            slurm-wlm slurm-wlm-jwt-plugin slurmdbd slurmrestd \
+            mariadb-server munge jq
+          sinfo -V
+
+      - name: Build ox from the branch
+        if: inputs.release == ''
+        run: |
+          cargo build --bin ox
+          echo "OX=$GITHUB_WORKSPACE/target/debug/ox" >> "$GITHUB_ENV"
+
+      # A dispatch with a release tag answers "which steps fail on that
+      # release": the published binary, not a rebuild of its tag.
+      - name: Download the release to test instead
+        if: inputs.release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP/release"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p 'ox-x86_64-unknown-linux-musl.tar.gz*'
+          sha256sum -c ox-x86_64-unknown-linux-musl.tar.gz.sha256
+          tar -xzf ox-x86_64-unknown-linux-musl.tar.gz
+          ./ox --version
+          echo "OX=$RUNNER_TEMP/release/ox" >> "$GITHUB_ENV"
+
+      - name: Bring up a one-node cluster
+        run: tests/slurm-ci/cluster-up.sh
+
+      - name: Run the scenario
+        run: tests/slurm-ci/scenario.sh
+        env:
+          OX_CI_WORK: ${{ runner.temp }}/ox-slurm
+          OX_CI_REQUIRE_REST: "yes"
+
+      - name: SLURM logs
+        if: failure()
+        run: |
+          for log in slurmctld slurmd slurmdbd slurmrestd; do
+            echo "::group::$log"
+            sudo tail -200 "/var/log/slurm/$log.log" 2>&1 || true
+            echo "::endgroup::"
+          done
+          echo "::group::accounting"
+          sacct -X -P -o JobIDRaw,JobName,State,ExitCode,Partition,Account,Start,End,NodeList || true
+          echo "::endgroup::"
+          echo "::group::job scripts and logs"
+          find "${{ runner.temp }}/ox-slurm" -name '*.log' -o -name 'job.sh' |
+            head -50 | while read -r f; do echo "--- $f"; tail -40 "$f"; done
+          echo "::endgroup::"
+
+      - name: The scenario report
+        if: always()
+        run: cat "${{ runner.temp }}/ox-slurm/report.txt" || true
