@@ -400,6 +400,41 @@ pub struct RemoteJobSubmission {
     pub submission_id: String,
     /// Current local status.
     pub status: String,
+    /// Log the executor writes for this job alone, when it has one.
+    pub log_path: Option<String>,
+}
+
+/// How a remotely submitted job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionOutcome {
+    Completed,
+    Failed { exit_code: i32 },
+    Cancelled,
+}
+
+/// The end of one submission, as its executor tells it.
+#[derive(Debug, Clone)]
+pub struct SubmissionEnd {
+    pub job_id: String,
+    pub submission_id: String,
+    pub outcome: SubmissionOutcome,
+    /// Seconds since the epoch, when the executor knows them.
+    pub started_at: Option<u64>,
+    pub ended_at: Option<u64>,
+}
+
+/// A detached run whose jobs have all ended, as
+/// [`StateDb::close_finished_submissions`] closed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedRun {
+    pub run_id: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    /// Cache hits and jobs the selection left out.
+    pub skipped: usize,
+    pub cancelled: usize,
+    pub duration_ms: u64,
 }
 
 /// Log path and status for a specific job.
@@ -2300,6 +2335,142 @@ impl StateDb {
         Ok(())
     }
 
+    /// Record that a remote executor accepted a job, and where that job logs.
+    pub fn record_submission(
+        &self,
+        job_id: &str,
+        submission_id: &str,
+        log_path: &str,
+    ) -> Result<(), StateError> {
+        self.conn.execute(
+            "UPDATE jobs SET executor_submission_id = ?1, log_path = ?2 WHERE id = ?3",
+            rusqlite::params![submission_id, log_path, job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record how submissions ended, in one transaction. Returns, for each one
+    /// this call recorded, the run its job belongs to by now.
+    ///
+    /// Any process may do so: the executor is the authority, and the session
+    /// that submitted the job is usually gone. A row is left alone when its
+    /// end is already known, and when the job has since been submitted again.
+    pub fn settle_submissions(
+        &self,
+        ends: &[SubmissionEnd],
+    ) -> Result<Vec<Option<String>>, StateError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut runs = Vec::with_capacity(ends.len());
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE jobs SET status = ?1, exit_code = ?2, started_at = ?3, completed_at = ?4,
+                                 session_id = NULL, locked_by = NULL
+                 WHERE id = ?5 AND executor_submission_id = ?6
+                   AND status IN ('pending', 'running')
+                 RETURNING run_id",
+            )?;
+            for end in ends {
+                let (status, exit_code) = match end.outcome {
+                    SubmissionOutcome::Completed => ("completed", Some(0)),
+                    SubmissionOutcome::Failed { exit_code } => ("failed", Some(exit_code)),
+                    SubmissionOutcome::Cancelled => ("cancelled", None),
+                };
+                let run = stmt
+                    .query_map(
+                        rusqlite::params![
+                            status,
+                            exit_code,
+                            end.started_at,
+                            end.ended_at.unwrap_or_else(unix_now),
+                            end.job_id,
+                            end.submission_id,
+                        ],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<Vec<String>, _>>()?
+                    .pop();
+                runs.push(run);
+            }
+        }
+        tx.commit()?;
+        Ok(runs)
+    }
+
+    /// Close the open runs submitted to `executor` whose jobs have all ended,
+    /// and return them. No process waits for the jobs of a detached run, so
+    /// the first command that finds them all ended closes it.
+    ///
+    /// Jobs that an interrupted submission left out keep their run open until
+    /// a later run takes them over. Counts come from job history, because a
+    /// job's row moves to the last run that needs it. Of concurrent callers,
+    /// one gets each run.
+    pub fn close_finished_submissions(&self, executor: &str) -> Result<Vec<ClosedRun>, StateError> {
+        let open: Vec<(String, u64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.id, r.started_at
+                 FROM runs r JOIN dag_submissions d ON d.run_id = r.id
+                 WHERE d.executor = ?1 AND r.completed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM jobs j
+                                   WHERE j.run_id = r.id
+                                     AND j.status IN ('pending', 'running'))
+                   -- A run without rows has lost them to a later run, except
+                   -- the latest, which may be about to register its own.
+                   AND (EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.id)
+                        OR r.rowid < (SELECT MAX(rowid) FROM runs))",
+            )?;
+            let rows = stmt.query_map([executor], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let none = std::collections::HashMap::new();
+        let mut closed = Vec::new();
+        for (run_id, started_at) in open {
+            // Jobs that `ox cancel` ended have no history yet.
+            self.finalize_job_history(
+                &run_id,
+                executor,
+                crate::host::hostname(),
+                &none,
+                &none,
+                &std::collections::HashMap::new(),
+            )?;
+            let (mut run, ended_at) = self.conn.query_row(
+                "SELECT COUNT(*),
+                        COUNT(CASE WHEN status = 'completed' AND NOT COALESCE(cached, 0) THEN 1 END),
+                        COUNT(CASE WHEN status = 'failed' THEN 1 END),
+                        COUNT(CASE WHEN status = 'skipped' OR COALESCE(cached, 0) THEN 1 END),
+                        COUNT(CASE WHEN status = 'cancelled' THEN 1 END),
+                        MAX(completed_at)
+                 FROM job_history WHERE run_id = ?1",
+                [&run_id],
+                |row| {
+                    Ok((
+                        ClosedRun {
+                            run_id: run_id.clone(),
+                            total: row.get(0)?,
+                            succeeded: row.get(1)?,
+                            failed: row.get(2)?,
+                            skipped: row.get(3)?,
+                            cancelled: row.get(4)?,
+                            duration_ms: 0,
+                        },
+                        row.get::<_, Option<u64>>(5)?,
+                    ))
+                },
+            )?;
+            let ended_at = ended_at.unwrap_or_else(unix_now).max(started_at);
+            run.duration_ms = (ended_at - started_at) * 1000;
+            let updated = self.conn.execute(
+                "UPDATE runs SET completed_at = ?1, succeeded = ?2, failed = ?3, skipped = ?4
+                 WHERE id = ?5 AND completed_at IS NULL",
+                rusqlite::params![ended_at, run.succeeded, run.failed, run.skipped, run_id],
+            )?;
+            if updated > 0 {
+                closed.push(run);
+            }
+        }
+        Ok(closed)
+    }
+
     /// Current job IDs belonging to a run (excludes rows replaced by later runs).
     pub fn job_ids_for_run(&self, run_id: &str) -> Result<Vec<String>, StateError> {
         let mut stmt = self.conn.prepare("SELECT id FROM jobs WHERE run_id = ?1")?;
@@ -2311,7 +2482,8 @@ impl StateDb {
     /// Read remote submission metadata for current job rows, scoped to their run.
     pub fn remote_job_submissions(&self) -> Result<Vec<RemoteJobSubmission>, StateError> {
         let mut stmt = self.conn.prepare(
-            "SELECT j.id, j.run_id, d.executor, d.dashboard_address, j.executor_submission_id, j.status
+            "SELECT j.id, j.run_id, d.executor, d.dashboard_address, j.executor_submission_id,
+                    j.status, j.log_path
              FROM jobs j JOIN dag_submissions d ON j.run_id = d.run_id
              WHERE j.executor_submission_id IS NOT NULL",
         )?;
@@ -2323,6 +2495,7 @@ impl StateDb {
                 address: row.get(3)?,
                 submission_id: row.get(4)?,
                 status: row.get(5)?,
+                log_path: row.get(6)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -2624,6 +2797,193 @@ mod tests {
         let tmp = NamedTempFile::new().unwrap();
         let db = StateDb::open(tmp.path()).unwrap();
         (tmp, db)
+    }
+
+    /// A run submitted to SLURM whose jobs carry the given submission IDs;
+    /// a job without one was not submitted.
+    fn submitted_run(db: &StateDb, run: &str, jobs: &[(&str, Option<&str>)]) {
+        db.begin_run(run, None, jobs.len(), None).unwrap();
+        db.record_dag_submission(run, "slurm", None, jobs.len())
+            .unwrap();
+        let records: Vec<JobRecord> = jobs
+            .iter()
+            .map(|(id, _)| JobRecord {
+                id: (*id).into(),
+                rule_name: (*id).into(),
+                wildcards: "{}".into(),
+                cache_key: None,
+                run_id: Some(run.into()),
+            })
+            .collect();
+        db.register_jobs(&records).unwrap();
+        for (id, submission) in jobs {
+            if let Some(submission) = submission {
+                db.record_submission(id, submission, &format!("/staging/{id}.log"))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn ended(job: &str, submission: &str, outcome: SubmissionOutcome) -> SubmissionEnd {
+        SubmissionEnd {
+            job_id: job.into(),
+            submission_id: submission.into(),
+            outcome,
+            started_at: Some(1_000),
+            ended_at: Some(1_060),
+        }
+    }
+
+    fn status_of(db: &StateDb, job: &str) -> String {
+        db.conn
+            .query_row("SELECT status FROM jobs WHERE id = ?1", [job], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_submission_is_settled_once_and_only_while_it_is_the_jobs_own() {
+        let (_tmp, db) = temp_db();
+        submitted_run(
+            &db,
+            "r1",
+            &[("a", Some("41")), ("b", Some("42")), ("c", Some("43"))],
+        );
+        let ends = [
+            ended("a", "41", SubmissionOutcome::Completed),
+            ended("b", "42", SubmissionOutcome::Failed { exit_code: 3 }),
+            ended("c", "43", SubmissionOutcome::Cancelled),
+        ];
+        let r1 = Some("r1".to_string());
+        assert_eq!(
+            db.settle_submissions(&ends).unwrap(),
+            [r1.clone(), r1.clone(), r1]
+        );
+        assert_eq!(db.settle_submissions(&ends).unwrap(), [None, None, None]);
+        let read: (String, i32, u64, u64) = db
+            .conn
+            .query_row(
+                "SELECT status, exit_code, started_at, completed_at FROM jobs WHERE id = 'b'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(read, ("failed".into(), 3, 1_000, 1_060));
+        assert_eq!(status_of(&db, "a"), "completed");
+        assert_eq!(status_of(&db, "c"), "cancelled");
+
+        // Submitted again: the old submission no longer speaks for the job.
+        db.reset_rows_for_submission(&["b".into()], 60).unwrap();
+        db.record_submission("b", "52", "/staging/b2.log").unwrap();
+        assert_eq!(db.settle_submissions(&ends).unwrap(), [None, None, None]);
+        assert_eq!(status_of(&db, "b"), "pending");
+        let submission = db
+            .remote_job_submissions()
+            .unwrap()
+            .into_iter()
+            .find(|job| job.job_id == "b")
+            .unwrap();
+        assert_eq!(submission.submission_id, "52");
+        assert_eq!(submission.log_path.as_deref(), Some("/staging/b2.log"));
+    }
+
+    #[test]
+    fn a_detached_run_closes_when_its_last_job_has_ended() {
+        let (_tmp, db) = temp_db();
+        submitted_run(
+            &db,
+            "r1",
+            &[("a", Some("41")), ("b", Some("42")), ("c", None)],
+        );
+        db.skip_job("c").unwrap();
+        db.settle_submissions(&[ended("a", "41", SubmissionOutcome::Completed)])
+            .unwrap();
+        assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+
+        db.settle_submissions(&[ended("b", "42", SubmissionOutcome::Failed { exit_code: 1 })])
+            .unwrap();
+        assert_eq!(db.close_finished_submissions("ray").unwrap(), []);
+        let closed = db.close_finished_submissions("slurm").unwrap();
+        assert_eq!(closed.len(), 1);
+        let run = &closed[0];
+        assert_eq!(
+            (
+                run.total,
+                run.succeeded,
+                run.failed,
+                run.skipped,
+                run.cancelled
+            ),
+            (3, 1, 1, 1, 0)
+        );
+        assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+        let recorded = &db.list_runs().unwrap()[0];
+        assert_eq!(
+            (recorded.succeeded, recorded.failed, recorded.skipped),
+            (Some(1), Some(1), Some(1))
+        );
+        assert!(recorded.completed_at.is_some());
+    }
+
+    /// `ox run` was killed before it had submitted everything.
+    #[test]
+    fn a_run_with_jobs_left_to_submit_stays_open_until_another_takes_them() {
+        let (_tmp, db) = temp_db();
+        submitted_run(&db, "r1", &[("a", Some("41")), ("b", None)]);
+        db.settle_submissions(&[ended("a", "41", SubmissionOutcome::Completed)])
+            .unwrap();
+        db.record_synced_job_history(
+            "r1",
+            &["a".into()],
+            "slurm",
+            "host",
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+
+        submitted_run(&db, "r2", &[("a", None), ("b", Some("43"))]);
+        let closed = db.close_finished_submissions("slurm").unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].run_id, "r1");
+        assert_eq!((closed[0].total, closed[0].succeeded), (1, 1));
+    }
+
+    /// Between the registration of a run and that of its jobs, another
+    /// process must not take the run for one that has lost them.
+    #[test]
+    fn a_run_being_registered_is_not_closed() {
+        let (_tmp, db) = temp_db();
+        submitted_run(&db, "r1", &[]);
+        assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+    }
+
+    #[test]
+    fn a_job_taken_over_by_a_local_run_loses_the_old_log() {
+        let (_tmp, db) = temp_db();
+        submitted_run(&db, "r1", &[("a", Some("41"))]);
+        db.forget_submissions(&["a".into()]).unwrap();
+        assert!(db.remote_job_submissions().unwrap().is_empty());
+        assert_eq!(db.job_log_info("a").unwrap().unwrap().log_path, None);
+    }
+
+    /// Nothing claims a job submitted remotely, so its row must not keep the
+    /// verdict of an earlier run; the row of a live peer is not ours.
+    #[test]
+    fn rows_are_reset_before_submission_unless_a_live_peer_owns_them() {
+        let (_tmp, db) = temp_db();
+        submitted_run(&db, "r1", &[("a", Some("41")), ("b", None)]);
+        db.settle_submissions(&[ended("a", "41", SubmissionOutcome::Completed)])
+            .unwrap();
+        let peer = db.create_session(1, "host", None).unwrap();
+        db.claim_job("b", &peer).unwrap();
+        db.reset_rows_for_submission(&["a".into(), "b".into()], 60)
+            .unwrap();
+        assert_eq!(status_of(&db, "a"), "pending");
+        assert_eq!(status_of(&db, "b"), "running");
+        assert!(db.remote_job_submissions().unwrap().is_empty());
     }
 
     #[test]
