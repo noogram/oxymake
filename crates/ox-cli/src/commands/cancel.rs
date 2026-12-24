@@ -16,7 +16,7 @@ use ox_core::job_graph::JobGraph;
 use ox_core::model::{JobId, OutputRef};
 use ox_core::resolver::ResolveRequest;
 
-use super::common;
+use super::{common, slurm_records};
 
 // ---------------------------------------------------------------------------
 // Args
@@ -67,6 +67,12 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     let db = ox_state::db::StateDb::open(db_path).context("failed to open state database")?;
 
+    // Jobs that have ended are not cancelled. When SLURM cannot say, the
+    // attempt to cancel below decides.
+    if let Err(error) = slurm_records::reconcile(&db, || slurm_records::token_cmd(&args.file)) {
+        eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
+    }
+
     // Collect PIDs of running jobs before cancelling so we can send signals.
     let running_before = db.running_jobs_detail()?;
 
@@ -81,7 +87,10 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     // A failed stop leaves those rows retryable. One Ray driver owns the DAG,
     // so selecting any member also cancels its active siblings.
     let selected = super::ray_remote::stop_selected(&db, selected)?;
+    let slurm_cancelled =
+        slurm_records::cancel(&db, &selected, || slurm_records::token_cmd(&args.file))?;
     let cancelled_ids = db.cancel_job_ids(&selected)?;
+    slurm_records::close_runs(&db)?;
 
     // Send SIGTERM to processes that were running (not just pending).
     let mut signalled = 0usize;
@@ -98,14 +107,19 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         let json = serde_json::json!({
             "cancelled": cancelled_ids.len(),
             "signalled": signalled,
+            "slurm_cancelled": slurm_cancelled,
             "job_ids": cancelled_ids,
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else if cancelled_ids.is_empty() {
         println!("No running or pending jobs to cancel.");
     } else {
+        let slurm = match slurm_cancelled {
+            0 => String::new(),
+            n => format!(", {n} SLURM job(s) cancelled"),
+        };
         println!(
-            "Cancelled {} job(s) ({} running process(es) signalled).",
+            "Cancelled {} job(s) ({} running process(es) signalled{slurm}).",
             cancelled_ids.len(),
             signalled,
         );

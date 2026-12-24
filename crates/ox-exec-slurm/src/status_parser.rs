@@ -2,12 +2,22 @@
 
 use ox_core::traits::executor::JobStatus;
 
+/// The state itself, without what sacct adds to it: the author of a
+/// cancellation (`CANCELLED by 1000`) and the `+` of a truncated column.
+pub fn state_name(state: &str) -> &str {
+    state
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('+')
+}
+
 /// Map a SLURM state string (from sacct or squeue) to an OxyMake `JobStatus`.
 ///
 /// SLURM states reference:
 /// <https://slurm.schedmd.com/sacct.html#SECTION_JOB-STATE-CODES>
 pub fn slurm_state_to_job_status(state: &str) -> JobStatus {
-    match state {
+    match state_name(state) {
         // Pending states
         "PENDING" | "REQUEUED" | "SUSPENDED" | "CONFIGURING" => JobStatus::Queued,
 
@@ -53,13 +63,13 @@ pub fn terminal_failure(state: &str) -> Option<String> {
 /// Returns `true` if the SLURM state indicates a node failure, which should
 /// trigger node exclusion for future submissions.
 pub fn is_node_failure(state: &str) -> bool {
-    matches!(state, "NODE_FAIL" | "BOOT_FAIL")
+    matches!(state_name(state), "NODE_FAIL" | "BOOT_FAIL")
 }
 
 /// Returns `true` if the SLURM state is terminal (job will not change state).
 pub fn is_terminal(state: &str) -> bool {
     matches!(
-        state,
+        state_name(state),
         "COMPLETED"
             | "FAILED"
             | "CANCELLED"
@@ -118,6 +128,22 @@ mod tests {
     fn cancelled_states() {
         assert_eq!(slurm_state_to_job_status("CANCELLED"), JobStatus::Cancelled);
         assert_eq!(slurm_state_to_job_status("PREEMPTED"), JobStatus::Cancelled);
+    }
+
+    /// sacct names the author of a cancellation in the state column. Read
+    /// literally, the job never ends and `ox run --follow` never returns.
+    #[test]
+    fn cancellation_by_a_user_is_a_cancellation() {
+        for state in ["CANCELLED by 1000", "CANCELLED by 0", "CANCELLED+"] {
+            assert_eq!(state_name(state), "CANCELLED", "{state}");
+            assert_eq!(
+                slurm_state_to_job_status(state),
+                JobStatus::Cancelled,
+                "{state}"
+            );
+            assert!(is_terminal(state), "{state}");
+            assert!(terminal_failure(state).is_some(), "{state}");
+        }
     }
 
     #[test]

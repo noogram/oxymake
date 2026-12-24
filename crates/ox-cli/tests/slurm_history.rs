@@ -19,7 +19,7 @@ fn follow(accounting: &str, status: &str, expected: Option<i64>, fallback: bool)
     fs::create_dir(&bin).unwrap();
     script(&bin, "sinfo", "echo 'slurm 24.11'");
     script(&bin, "sbatch", "echo 42");
-    script(&bin, "squeue", "echo COMPLETED");
+    script(&bin, "squeue", "echo '42|COMPLETED'");
     script(&bin, "scancel", "exit 0");
     script(
         &bin,

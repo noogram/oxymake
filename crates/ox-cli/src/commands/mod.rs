@@ -31,6 +31,7 @@ mod remote_cache;
 mod remote_follow;
 mod run;
 mod serve;
+mod slurm_records;
 mod snapshot;
 mod status;
 mod stubs;

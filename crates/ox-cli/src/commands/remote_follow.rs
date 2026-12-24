@@ -97,6 +97,7 @@ where
 {
     let start = Instant::now();
     let mut known = BTreeMap::new();
+    let mut progress = String::new();
     let mut failed_rounds = 0;
     let stop = 'rounds: loop {
         if until_interrupt(
@@ -124,7 +125,9 @@ where
                     match &status {
                         JobStatus::Completed => completed += 1,
                         JobStatus::Failed(msg) => {
-                            report(format!("  FAILED: {job} — {msg}"));
+                            if !matches!(known.get(job), Some(JobStatus::Failed(_))) {
+                                report(format!("  FAILED: {job} — {msg}"));
+                            }
                             failed += 1;
                         }
                         JobStatus::Cancelled => failed += 1,
@@ -140,10 +143,14 @@ where
             }
         }
         let done = completed + failed;
-        report(format!(
+        let line = format!(
             "  Progress: {done}/{} ({completed} succeeded, {failed} failed)",
             request.total
-        ));
+        );
+        if line != progress {
+            report(line.clone());
+            progress = line;
+        }
         if let Some(last_error) = last_error {
             failed_rounds += 1;
             if failed_rounds >= request.policy.failed_round_limit {

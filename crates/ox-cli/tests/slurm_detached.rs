@@ -1,0 +1,1553 @@
+//! Issues #67 and #68: a SLURM run outlives the `ox` process that submitted
+//! it, and a job it completed is a cache hit for the next one.
+//!
+//! Every test drives the real `ox` binary against a fake SLURM of its own: five
+//! scripts on a private `PATH`, sharing one directory that holds a
+//! sub-directory per submitted job. `sbatch` only queues; the test decides when
+//! a job runs, by calling the `run` helper that plays the compute node.
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use assert_cmd::Command;
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// Every `ox` call is bounded: a defect of the followed loop is a hang.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// First SLURM job ID the fake hands out.
+const FIRST_ID: u32 = 1001;
+/// A job held open while a test works must still not hold the test for ever.
+const NODE_LIMIT: Duration = Duration::from_secs(180);
+
+struct Fake {
+    /// Kept for its lifetime; paths go through `root`.
+    _dir: TempDir,
+    /// The project directory as the child process sees it: `getcwd` resolves
+    /// the symlinks of a temporary directory.
+    root: PathBuf,
+    path: OsString,
+}
+
+fn write_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Fake {
+    /// A project with the fake SLURM on its own `PATH`.
+    fn new(workflow: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        let control = root.join("slurm");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(control.join("jobs")).unwrap();
+        fs::write(control.join("next_id"), FIRST_ID.to_string()).unwrap();
+        let control = control.display().to_string();
+        for (name, body) in [
+            ("sbatch", SBATCH),
+            ("sacct", SACCT),
+            ("squeue", SQUEUE),
+            ("scancel", SCANCEL),
+            ("sinfo", SINFO),
+            ("run", RUN_JOB),
+        ] {
+            let body = format!("#!/bin/bash\nF={}\n{body}", shell_quote(&control));
+            let path = if name == "run" {
+                root.join("slurm/run")
+            } else {
+                bin.join(name)
+            };
+            write_script(&path, &body);
+        }
+        fs::write(root.join("Oxymakefile.toml"), workflow).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            root,
+            path,
+        }
+    }
+
+    fn at(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+
+    /// An `ox` invocation in the project, with the fake SLURM on its `PATH`.
+    fn ox(&self, args: &[&str]) -> Command {
+        let mut command = Command::cargo_bin("ox").unwrap();
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env("PATH", &self.path)
+            .timeout(LIMIT);
+        command
+    }
+
+    /// Run `ox` and return its standard output; the exit status is the
+    /// caller's to assert.
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        finished(self.ox(args).output().unwrap())
+    }
+
+    fn write(&self, relative: &str, content: &str) {
+        let path = self.at(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// Turn a behaviour of the fake on (`down`, `no_accounting`, `auto_run`,
+    /// `refuse_cancel`) or off.
+    fn flag(&self, name: &str, on: bool) {
+        let path = self.at(&format!("slurm/{name}"));
+        if on {
+            fs::write(path, "").unwrap();
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Accept no more than `jobs` submissions in all.
+    fn submission_limit(&self, jobs: usize) {
+        self.write("slurm/limit", &jobs.to_string());
+    }
+
+    /// Play the compute node for one job: run its script, record its times,
+    /// its exit code and the state its outcome gives it.
+    fn run_job(&self, slurm_job_id: u32) {
+        let output = Command::new(self.at("slurm/run"))
+            .arg(slurm_job_id.to_string())
+            .timeout(NODE_LIMIT)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "the fake could not run job {slurm_job_id}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Put a queued job in a state SLURM would report, without running it.
+    fn set_state(&self, slurm_job_id: u32, state: &str) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/state"), state);
+        if state == "RUNNING" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            self.write(
+                &format!("slurm/jobs/{slurm_job_id}/start"),
+                &now.to_string(),
+            );
+        }
+    }
+
+    /// The directory `ox` gave a job in the staging tree: where its log, its
+    /// script and the record it writes live.
+    fn job_dir(&self, job: &str) -> PathBuf {
+        let log: Option<String> = self
+            .db()
+            .query_row("SELECT log_path FROM jobs WHERE id = ?1", [job], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let log = log.unwrap_or_else(|| panic!("state.db kept no log path for job '{job}'"));
+        PathBuf::from(log).parent().unwrap().to_path_buf()
+    }
+
+    /// `completed_at`, `succeeded` and `failed` of a run in state.db.
+    fn run_row(&self, run_id: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
+        self.db()
+            .query_row(
+                "SELECT completed_at, succeeded, failed FROM runs WHERE id = ?1",
+                [run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// The run `job` belongs to.
+    fn run_of(&self, job: &str) -> String {
+        self.db()
+            .query_row("SELECT run_id FROM jobs WHERE id = ?1", [job], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// What state.db recorded as the start and the end of `job`.
+    fn row_times(&self, job: &str) -> (Option<i64>, Option<i64>) {
+        self.db()
+            .query_row(
+                "SELECT started_at, completed_at FROM jobs WHERE id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// What the fake SLURM recorded as the start and the end of a job.
+    fn job_times(&self, id: u32) -> (i64, i64) {
+        let read = |name: &str| {
+            fs::read_to_string(self.at(&format!("slurm/jobs/{id}/{name}")))
+                .unwrap_or_else(|e| panic!("job {id} has no {name}: {e}"))
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        (read("start"), read("end"))
+    }
+
+    /// Every call of `program`, as its arguments were given.
+    fn calls(&self, program: &str) -> Vec<String> {
+        fs::read_to_string(self.at("slurm/calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(program))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn state(&self, slurm_job_id: u32) -> String {
+        fs::read_to_string(self.at(&format!("slurm/jobs/{slurm_job_id}/state")))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    /// SLURM forgets a job `MinJobAge` after its end: accounting and the queue
+    /// both stop answering for it.
+    fn forget(&self, slurm_job_id: u32) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/forgotten"), "");
+    }
+
+    /// Report peak memory for a job, as a step row of accounting does.
+    fn peak_memory(&self, slurm_job_id: u32, max_rss: &str) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/maxrss"), max_rss);
+    }
+
+    /// Submission ID state.db holds for each job, by OxyMake job ID.
+    fn submissions(&self) -> HashMap<String, u32> {
+        let db = self.db();
+        let mut stmt = db
+            .prepare("SELECT id, executor_submission_id FROM jobs WHERE executor_submission_id IS NOT NULL")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        rows.map(|row| {
+            let (job, submission) = row.unwrap();
+            (job, submission.parse().unwrap())
+        })
+        .collect()
+    }
+
+    /// How many entries the local cache holds; none before anything is
+    /// recorded in it.
+    fn cache_entries(&self) -> i64 {
+        let path = self.at(".oxymake/cache/cache.db");
+        if !path.exists() {
+            return 0;
+        }
+        rusqlite::Connection::open(path)
+            .and_then(|db| db.query_row("SELECT COUNT(*) FROM cache_entries", [], |row| row.get(0)))
+            .unwrap_or(0)
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.at(".oxymake/state.db")).unwrap()
+    }
+
+    /// Status of each job row in state.db, by OxyMake job ID.
+    fn statuses(&self) -> HashMap<String, String> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, status FROM jobs").unwrap();
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The newline-delimited events of a `--json` run.
+fn events(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// Require that `ox` ended on its own: a call the time limit killed carries no
+/// exit code, and a hang must fail a test rather than satisfy a `!success`.
+fn finished(output: std::process::Output) -> std::process::Output {
+    assert!(
+        output.status.code().is_some(),
+        "ox did not end on its own within {LIMIT:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+// --------------------------------------------------------------------------
+// The fake SLURM
+// --------------------------------------------------------------------------
+
+/// `sbatch --parsable [--dependency=afterok:…] [--kill-on-invalid-dep=yes] <script>`
+const SBATCH: &str = r#"
+echo "sbatch $*" >> "$F/calls"
+if [ -e "$F/down" ]; then
+    echo "sbatch: error: Batch job submission failed: Unable to contact slurm controller" >&2
+    exit 1
+fi
+if [ -e "$F/limit" ] && [ "$(ls "$F/jobs" | wc -l)" -ge "$(cat "$F/limit")" ]; then
+    echo "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy" >&2
+    exit 1
+fi
+for argument do script="$argument"; done
+id=$(cat "$F/next_id")
+echo $((id + 1)) > "$F/next_id"
+d="$F/jobs/$id"
+mkdir -p "$d"
+cp "$script" "$d/script"
+printf '%s\n' "$@" > "$d/args"
+echo PENDING > "$d/state"
+# The job's log is where its own --output directive says, %j expanded.
+out=$(sed -n 's/^#SBATCH --output=//p' "$d/script" | head -1)
+out=${out#\"}
+out=${out%\"}
+echo "${out//%j/$id}" > "$d/log"
+echo "$id"
+# A job SLURM cancels before it runs; sacct then names the author.
+if [ -e "$F/cancelled" ]; then
+    echo "CANCELLED by 1000" > "$d/state"
+    date +%s > "$d/end"
+elif [ -e "$F/auto_run" ]; then
+    "$F/run" "$id" > /dev/null 2>&1
+fi
+exit 0
+"#;
+
+/// `run <job id>`: the compute node. Runs the job's script, records when it
+/// started and ended, its exit code and its state, then settles the jobs that
+/// depend on it.
+const RUN_JOB: &str = r#"
+d="$F/jobs/$1"
+[ -d "$d" ] || { echo "the fake has no job $1" >&2; exit 1; }
+[ "$(cat "$d/state")" = PENDING ] || { echo "job $1 is $(cat "$d/state")" >&2; exit 1; }
+log=$(cat "$d/log")
+mkdir -p "$(dirname "$log")"
+date +%s > "$d/start"
+echo RUNNING > "$d/state"
+bash "$d/script" > "$log" 2>&1
+code=$?
+echo "$code" > "$d/exit"
+date +%s > "$d/end"
+if [ "$code" -eq 0 ]; then echo COMPLETED > "$d/state"; else echo FAILED > "$d/state"; fi
+
+# What SLURM does to the dependents of a job that did not complete: with
+# --kill-on-invalid-dep=yes it cancels them, without it they wait for ever.
+[ "$code" -eq 0 ] && exit 0
+for other in "$F"/jobs/*; do
+    [ -d "$other" ] || continue
+    [ "$(cat "$other/state")" = PENDING ] || continue
+    deps=$(sed -n 's/^--dependency=afterok://p' "$other/args")
+    case ":$deps:" in *":$1:"*) ;; *) continue ;; esac
+    if grep -q -- '--kill-on-invalid-dep=yes' "$other/args"; then
+        echo "CANCELLED by 1000" > "$other/state"
+        date +%s > "$other/end"
+    fi
+done
+exit 0
+"#;
+
+/// `sacct -j <ids> --parsable2 --noheader -o <fields>`, with
+/// `SLURM_TIME_FORMAT=%s`: one line per allocation, plus a `.batch` line that
+/// carries peak memory.
+const SACCT: &str = r#"
+echo "sacct $*" >> "$F/calls"
+if [ -e "$F/down" ] || [ -e "$F/no_accounting" ]; then
+    echo "sacct: error: Problem talking to the database server" >&2
+    exit 1
+fi
+ids=""
+while [ $# -gt 0 ]; do
+    case "$1" in -j) ids="$2"; shift 2 ;; *) shift ;; esac
+done
+IFS=',' read -ra IDS <<< "$ids"
+for id in "${IDS[@]}"; do
+    d="$F/jobs/$id"
+    [ -n "$id" ] && [ -d "$d" ] && [ ! -e "$d/forgotten" ] || continue
+    state=$(cat "$d/state")
+    code=$(cat "$d/exit" 2> /dev/null || echo 0)
+    start=$(cat "$d/start" 2> /dev/null || echo Unknown)
+    end=$(cat "$d/end" 2> /dev/null || echo Unknown)
+    # Epoch seconds only when asked for them, as sacct does.
+    if [ "${SLURM_TIME_FORMAT:-}" != "%s" ]; then
+        [ "$start" != Unknown ] && start=2026-06-01T09:00:00
+        [ "$end" != Unknown ] && end=2026-06-01T09:00:01
+    fi
+    node="None assigned"
+    elapsed="00:00:00"
+    if [ -e "$d/start" ]; then
+        node=c1
+        start_s=$(cat "$d/start")
+        last=$(cat "$d/end" 2> /dev/null || date +%s)
+        elapsed=$(printf '%02d:%02d:%02d' $(((last - start_s) / 3600)) \
+                                          $((((last - start_s) / 60) % 60)) \
+                                          $(((last - start_s) % 60))
+        )
+    fi
+    echo "$id|$state|$code:0||$elapsed|$node|$start|$end"
+    if [ -e "$d/maxrss" ]; then
+        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end"
+    fi
+done
+exit 0
+"#;
+
+/// `squeue -j <ids> -h -t all -o <format>`: the queue, which keeps a job a
+/// short while after its end. A single unknown ID is an error, as in SLURM.
+const SQUEUE: &str = r#"
+echo "squeue $*" >> "$F/calls"
+if [ -e "$F/down" ]; then
+    echo "slurm_load_jobs error: Unable to contact slurm controller (connect failure)" >&2
+    exit 1
+fi
+ids=""
+format="%i|%T"
+all=false
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -j) ids="$2"; shift 2 ;;
+        -o) format="$2"; shift 2 ;;
+        -t) [ "$2" = all ] && all=true; shift 2 ;;
+        *) shift ;;
+    esac
+done
+IFS=',' read -ra IDS <<< "$ids"
+answered=0
+for id in "${IDS[@]}"; do
+    d="$F/jobs/$id"
+    [ -n "$id" ] && [ -d "$d" ] && [ ! -e "$d/forgotten" ] || continue
+    state=$(cat "$d/state")
+    case "$state" in
+        PENDING|RUNNING) ;;
+        *) [ "$all" = true ] || continue ;;
+    esac
+    line="$format"
+    line="${line//%i/$id}"
+    line="${line//%T/$state}"
+    line="${line//%N/c1}"
+    echo "$line"
+    answered=1
+done
+if [ "$answered" = 0 ] && [ "${#IDS[@]}" -eq 1 ]; then
+    echo "slurm_load_jobs error: Invalid job id specified" >&2
+    exit 1
+fi
+exit 0
+"#;
+
+const SCANCEL: &str = r#"
+echo "scancel $*" >> "$F/calls"
+if [ -e "$F/down" ]; then
+    echo "scancel: error: Kill job error on job id $1: Unable to contact slurm controller" >&2
+    exit 1
+fi
+if [ -e "$F/refuse_cancel" ]; then
+    echo "scancel: error: Kill job error on job id $1: Access/permission denied" >&2
+    exit 1
+fi
+for id in "$@"; do
+    d="$F/jobs/$id"
+    [ -d "$d" ] || continue
+    case "$(cat "$d/state")" in
+        PENDING|RUNNING) echo "CANCELLED by 1000" > "$d/state"; date +%s > "$d/end" ;;
+    esac
+done
+exit 0
+"#;
+
+const SINFO: &str = r#"
+case "$1" in
+    --version) echo "slurm 25.11.8" ;;
+    *) echo "c1 1 debug idle" ;;
+esac
+exit 0
+"#;
+
+// --------------------------------------------------------------------------
+// Workflows
+// --------------------------------------------------------------------------
+
+const ONE: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt"
+"#;
+
+const CHAIN: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#;
+
+/// A rule whose command waits for a `go` file in the project directory.
+const WAITING: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "while [ ! -e go ]; do sleep 0.05; done; cat in.txt > a.txt"
+"#;
+
+/// A workflow, with an optional staging directory for the SLURM executor.
+fn workflow(staging: Option<&str>, rules: &str) -> String {
+    let staging = match staging {
+        Some(dir) => format!("[executor.slurm]\nstaging_dir = \"{dir}\"\n"),
+        None => String::new(),
+    };
+    format!("ox_version = \"0.1\"\n{staging}{rules}")
+}
+
+/// A project whose single rule reads `in.txt`, with the fake on its `PATH`.
+fn one_rule(staging: Option<&str>) -> Fake {
+    let fake = Fake::new(&workflow(staging, ONE));
+    fake.write("in.txt", "seed");
+    fake
+}
+
+/// Run `body` while SLURM runs `job`, held at the first line of a [`WAITING`]
+/// rule, then let the job finish. The job never holds the test: `go` is
+/// written and the node joined whether `body` ran or not.
+fn while_running<T>(fake: &Fake, job: &str, slurm_job_id: u32, body: impl FnOnce() -> T) -> T {
+    let started = fake.job_dir(job).join("started");
+    std::thread::scope(|scope| {
+        let node = scope.spawn(|| fake.run_job(slurm_job_id));
+        let deadline = std::time::Instant::now() + LIMIT;
+        let mut running = false;
+        while std::time::Instant::now() < deadline {
+            if started.exists() {
+                running = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let outcome = running.then(body);
+        fake.write("go", "");
+        node.join().unwrap();
+        outcome.expect("the job never recorded its start")
+    })
+}
+
+/// Submit the workflow and return the SLURM job ID of each job.
+fn submit(fake: &Fake, args: &[&str]) -> HashMap<String, u32> {
+    let mut command = vec!["run"];
+    command.extend_from_slice(args);
+    command.extend_from_slice(&["--executor", "slurm"]);
+    let output = fake.output(&command);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fake.submissions()
+}
+
+// --------------------------------------------------------------------------
+// The control: what already worked in 0.9.2 must keep working
+// --------------------------------------------------------------------------
+
+/// Each job of the graph is submitted once, the dependent one after the job it
+/// reads from, and state.db keeps both SLURM job IDs.
+#[test]
+fn every_job_is_submitted_once_and_recorded() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs["a"], FIRST_ID);
+    assert_eq!(jobs["b"], FIRST_ID + 1);
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls[0].contains("--dependency"), "{calls:?}");
+    assert!(
+        calls[1].contains(&format!("--dependency=afterok:{FIRST_ID}")),
+        "{calls:?}"
+    );
+}
+
+// --------------------------------------------------------------------------
+// Issue #68: submit, disconnect, resume
+// --------------------------------------------------------------------------
+
+/// Rows 1 and 2 of the table: `ox status` asks SLURM and records the end,
+/// whatever the staging directory, and writes nothing to the cache.
+#[test]
+fn status_records_the_end_with_the_default_staging_directory() {
+    status_records_the_end(None);
+}
+
+#[test]
+fn status_records_the_end_with_a_configured_staging_directory() {
+    status_records_the_end(Some("staging"));
+}
+
+fn status_records_the_end(staging: Option<&str>) {
+    let fake = one_rule(staging);
+    let jobs = submit(&fake, &[]);
+    assert!(fake.calls("sacct").is_empty(), "submission queried sacct");
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "COMPLETED");
+    assert_eq!(fake.statuses()["a"], "pending", "ended for SLURM only");
+
+    let output = fake.output(&["status", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!fake.calls("sacct").is_empty(), "status never asked SLURM");
+    let status = json(&output.stdout);
+    assert_eq!(status["jobs"]["completed"], 1, "{status}");
+    assert_eq!(status["jobs"]["pending"], 0, "{status}");
+    assert_eq!(fake.statuses()["a"], "completed");
+    // The times are accounting's, which only answers in epoch seconds when
+    // asked to: a job recorded with the controller's own clock would not match.
+    let (started, ended) = fake.job_times(jobs["a"]);
+    assert_eq!(
+        fake.row_times("a"),
+        (Some(started), Some(ended)),
+        "the end was not recorded from accounting"
+    );
+    // ADR-022: nothing is published in the cache from `ox status`.
+    assert_eq!(fake.cache_entries(), 0, "ox status wrote to the cache");
+}
+
+/// Row 3: a job SLURM runs is shown as running, and that state is not written
+/// to state.db, where nothing claims the job.
+#[test]
+fn status_shows_a_running_job_without_recording_it() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+
+    let status = json(&fake.output(&["status", "--json"]).stdout);
+    assert_eq!(status["jobs"]["running"], 1, "{status}");
+    assert_eq!(status["jobs"]["pending"], 0, "{status}");
+    assert_eq!(status["running_jobs"][0]["name"], "a", "{status}");
+    assert_eq!(fake.statuses()["a"], "pending", "a running job was written");
+}
+
+/// A queued job is reported with the SLURM job ID that holds it.
+#[test]
+fn status_names_the_slurm_job_a_queued_job_waits_in() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    let status = json(&fake.output(&["status", "--json"]).stdout);
+    assert_eq!(
+        status["pending_jobs"][0]["submission_id"],
+        Value::from(jobs["a"].to_string()),
+        "{status}"
+    );
+}
+
+/// Row 4: a second run leaves a job SLURM still has alone, and the new jobs
+/// that read from it wait for it.
+#[test]
+fn a_second_run_does_not_submit_a_job_slurm_still_has() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let first = submit(&fake, &["a.txt"]);
+    fake.set_state(first["a"], "RUNNING");
+
+    let second = submit(&fake, &["b.txt"]);
+    assert_eq!(second["a"], first["a"], "the job was submitted again");
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[1].contains("/b/job.sh"), "{calls:?}");
+    assert!(
+        calls[1].contains(&format!("--dependency=afterok:{}", first["a"])),
+        "{calls:?}"
+    );
+    assert_eq!(fake.state(first["a"]), "RUNNING");
+}
+
+/// Row 5: the run of a detached submission stays open until its jobs end, and
+/// closes with what they did.
+#[test]
+fn a_detached_run_closes_when_its_jobs_have_ended() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    let open = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(open["completed_at"], Value::Null, "{open}");
+    assert_eq!(open["total_jobs"], 2, "{open}");
+
+    fake.run_job(jobs["a"]);
+    fake.output(&["status"]);
+    let half = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(half["completed_at"], Value::Null, "{half}");
+
+    fake.run_job(jobs["b"]);
+    fake.output(&["status"]);
+    let closed = json(&fake.output(&["history", "--json"]).stdout);
+    assert_ne!(closed["completed_at"], Value::Null, "{closed}");
+    assert_eq!(closed["succeeded"], 2, "{closed}");
+    assert_eq!(closed["failed"], 0, "{closed}");
+    let log = fs::read_to_string(
+        fake.at(".oxymake/events")
+            .join(format!("{}.ndjson", closed["run_id"].as_str().unwrap())),
+    )
+    .unwrap();
+    let completed = events(log.as_bytes())
+        .into_iter()
+        .find(|event| event["event"] == "run_completed")
+        .unwrap_or_else(|| panic!("no run_completed in the event log: {log}"));
+    assert_eq!(completed["succeeded"], 2, "{completed}");
+}
+
+/// Row 6 and rule 6: `ox cancel` asks SLURM first; the allocation goes away.
+#[test]
+fn cancel_asks_slurm_before_it_records_anything() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+
+    let output = fake.output(&["cancel"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fake.calls("scancel"),
+        [format!("scancel {}", jobs["a"])],
+        "scancel was not called"
+    );
+    assert_eq!(fake.state(jobs["a"]), "CANCELLED by 1000");
+    assert_eq!(fake.statuses()["a"], "cancelled");
+    // Rule 7: no job of the run is pending or running any more.
+    let (completed_at, succeeded, _) = fake.run_row(&fake.run_of("a"));
+    assert!(completed_at.is_some(), "ox cancel left the run open");
+    assert_eq!(succeeded, Some(0));
+}
+
+/// Rule 6: a cancellation SLURM does not carry out leaves the rows as they
+/// were, whether it refused or could not be reached at all.
+#[test]
+fn a_refused_cancellation_changes_nothing() {
+    a_cancellation_slurm_does_not_carry_out("refuse_cancel");
+}
+
+#[test]
+fn a_cancellation_stops_when_the_controller_is_unreachable() {
+    a_cancellation_slurm_does_not_carry_out("down");
+}
+
+fn a_cancellation_slurm_does_not_carry_out(flag: &str) {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+    fake.flag(flag, true);
+
+    let output = fake.output(&["cancel"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("cancel"), "{}", stderr(&output));
+    assert_eq!(fake.state(jobs["a"]), "RUNNING");
+    assert_eq!(fake.statuses()["a"], "pending", "the row was changed");
+}
+
+/// Row 7: sacct names the author of a cancellation. Read literally the job
+/// never ends, and `--follow` never returns.
+#[test]
+fn a_cancellation_by_a_user_ends_follow() {
+    let fake = one_rule(None);
+    fake.flag("cancelled", true);
+    let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
+    assert!(!output.status.success(), "a cancelled job is not a success");
+    assert_eq!(fake.statuses()["a"], "cancelled");
+}
+
+/// Row 8: `ox logs` reads the log SLURM wrote for the job.
+#[test]
+fn logs_reads_the_slurm_output_of_a_failed_job() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "echo trouble-on-the-node >&2; exit 3"
+"#,
+    ));
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "failed");
+
+    let output = fake.output(&["logs", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("trouble-on-the-node"),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+}
+
+/// From the generated files: without `--kill-on-invalid-dep=yes` the
+/// dependents of a failed job stay queued for ever.
+#[test]
+fn the_dependents_of_a_failed_job_are_cancelled_by_slurm() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "exit 4"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#,
+    ));
+    let jobs = submit(&fake, &["b.txt"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "FAILED");
+    assert_eq!(
+        fake.state(jobs["b"]),
+        "CANCELLED by 1000",
+        "the dependent was left in the queue"
+    );
+
+    fake.output(&["status"]);
+    let statuses = fake.statuses();
+    assert_eq!(statuses["a"], "failed", "{statuses:?}");
+    assert_eq!(statuses["b"], "cancelled", "{statuses:?}");
+}
+
+/// Rule 8: the staging directory is under the project unless the workflow
+/// says otherwise, and `~`, `$VAR` and `${VAR}` are expanded.
+#[test]
+fn the_default_staging_directory_is_under_the_project() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    let log = fs::read_to_string(fake.at(&format!("slurm/jobs/{}/log", jobs["a"]))).unwrap();
+    let runs = fake.at(".oxymake/runs");
+    assert!(
+        log.starts_with(runs.to_str().unwrap()),
+        "{log} is not under {}",
+        runs.display()
+    );
+}
+
+#[test]
+fn a_variable_in_the_staging_directory_is_expanded() {
+    for staging in ["$WORK/queue", "${WORK}/queue", "~/work/queue"] {
+        let fake = one_rule(Some(staging));
+        let work = fake.at("work");
+        let output = finished(
+            fake.ox(&["run", "--executor", "slurm"])
+                .env("WORK", &work)
+                .env("HOME", &fake.root)
+                .output()
+                .unwrap(),
+        );
+        assert!(output.status.success(), "{staging}: {}", stderr(&output));
+        let jobs = fake.submissions();
+        let log = fs::read_to_string(fake.at(&format!("slurm/jobs/{}/log", jobs["a"]))).unwrap();
+        assert!(
+            log.starts_with(work.join("queue").to_str().unwrap()),
+            "{staging}: {log}"
+        );
+        assert!(!log.contains('$'), "{staging}: {log}");
+    }
+}
+
+#[test]
+fn an_undefined_variable_stops_the_run_before_any_submission() {
+    let fake = one_rule(Some("$OX_NO_SUCH_VARIABLE/queue"));
+    let output = fake.output(&["run", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("OX_NO_SUCH_VARIABLE"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(fake.calls("sbatch").is_empty(), "a job was submitted");
+}
+
+// --------------------------------------------------------------------------
+// Issue #67: a job completed on SLURM is a cache hit
+// --------------------------------------------------------------------------
+
+#[test]
+fn a_completed_job_is_a_cache_hit_for_the_next_run() {
+    completed_is_cached(false);
+}
+
+#[test]
+fn a_completed_followed_job_is_a_cache_hit_for_the_next_run() {
+    completed_is_cached(true);
+}
+
+fn completed_is_cached(follow: bool) {
+    let fake = one_rule(None);
+    let jobs = run_once(&fake, follow);
+    assert_eq!(fake.state(jobs["a"]), "COMPLETED");
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 1, "the job was submitted again");
+    assert_eq!(fake.cache_entries(), 1, "the job left no cache entry");
+    assert!(
+        reported_cached(&output.stdout, "a"),
+        "the completed job was not a cache hit: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// Submit one run and let its jobs end; returns the SLURM job IDs.
+fn run_once(fake: &Fake, follow: bool) -> HashMap<String, u32> {
+    if follow {
+        // The job runs as soon as SLURM accepts it, so `--follow` sees its end.
+        fake.flag("auto_run", true);
+        let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        fake.flag("auto_run", false);
+        fake.submissions()
+    } else {
+        let jobs = submit(fake, &[]);
+        for id in jobs.values() {
+            fake.run_job(*id);
+        }
+        // Without a live process, the next command records the ends.
+        fake.output(&["status"]);
+        jobs
+    }
+}
+
+/// The `run_submitted` event of a detached submission.
+fn summary(stdout: &[u8]) -> Value {
+    events(stdout)
+        .into_iter()
+        .find(|event| event["event"] == "run_submitted")
+        .unwrap_or_else(|| panic!("no run_submitted: {}", String::from_utf8_lossy(stdout)))
+}
+
+/// Whether the run reported `job` as a cache hit.
+fn reported_cached(stdout: &[u8], job: &str) -> bool {
+    events(stdout).iter().any(|event| {
+        event["event"] == "job_skipped" && event["job_id"] == job && event["reason"] == "cached"
+    })
+}
+
+/// The control of a cache test: run again unchanged and require a cache hit.
+fn require_cache_hit(fake: &Fake) {
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        reported_cached(&output.stdout, "a"),
+        "an untouched job was not a cache hit: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn an_input_changed_after_the_job_started_is_submitted_again() {
+    input_changed(false);
+}
+
+#[test]
+fn an_input_changed_after_a_followed_job_started_is_submitted_again() {
+    input_changed(true);
+}
+
+fn input_changed(follow: bool) {
+    let fake = one_rule(None);
+    run_once(&fake, follow);
+    require_cache_hit(&fake);
+    assert_eq!(fake.calls("sbatch").len(), 1, "the control submitted again");
+
+    fake.write("in.txt", "a second seed");
+
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 2, "the job was not resubmitted");
+    let submitted = summary(&output.stdout);
+    assert_eq!(submitted["cached_jobs"], 0, "{submitted}");
+}
+
+/// The trace the job writes is what tells that its outputs no longer belong to
+/// its inputs: the input changed while the command ran.
+#[test]
+fn an_input_changed_while_the_job_ran_is_not_cached() {
+    let fake = Fake::new(&workflow(None, WAITING));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &[]);
+    while_running(&fake, "a", jobs["a"], || fake.write("in.txt", "seed"));
+    assert_eq!(fake.state(jobs["a"]), "COMPLETED");
+
+    // The content is the one the job read, but `ox` cannot know that: the
+    // input it recorded at its start is not the one on disk now.
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
+    assert_eq!(summary(&output.stdout)["cached_jobs"], 0);
+
+    // The control: `go` is there now, so the second job runs undisturbed and
+    // its outputs do belong to the inputs it recorded.
+    fake.run_job(fake.submissions()["a"]);
+    fake.output(&["status"]);
+    require_cache_hit(&fake);
+}
+
+/// Rule 3: a job SLURM runs whose input changed since it started must not be
+/// left to finish — its outputs would not be those of the inputs on disk.
+#[test]
+fn an_input_changed_after_the_job_started_stops_the_run() {
+    let fake = Fake::new(&workflow(None, WAITING));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &[]);
+    let output = while_running(&fake, "a", jobs["a"], || {
+        fake.write("in.txt", "a second seed");
+        fake.output(&["run", "--executor", "slurm"])
+    });
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("ox cancel a"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1, "a job was submitted");
+}
+
+/// Rule 2: the outputs a run finds must be those the job left.
+#[test]
+fn an_output_changed_after_the_job_ended_is_not_cached() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    fake.write("a.txt", "someone else wrote this");
+
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
+    assert_eq!(summary(&output.stdout)["cached_jobs"], 0);
+
+    // The control: left alone, what the job wrote is a cache hit.
+    fake.run_job(fake.submissions()["a"]);
+    fake.output(&["status"]);
+    require_cache_hit(&fake);
+}
+
+#[test]
+fn a_command_changed_after_the_submission_is_submitted_again() {
+    command_changed(false);
+}
+
+#[test]
+fn a_command_changed_after_a_followed_submission_is_submitted_again() {
+    command_changed(true);
+}
+
+fn command_changed(follow: bool) {
+    let fake = one_rule(None);
+    run_once(&fake, follow);
+    require_cache_hit(&fake);
+    assert_eq!(fake.calls("sbatch").len(), 1, "the control submitted again");
+
+    fake.write(
+        "Oxymakefile.toml",
+        &workflow(
+            None,
+            r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt; echo more >> a.txt"
+"#,
+        ),
+    );
+
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
+    assert_eq!(summary(&output.stdout)["cached_jobs"], 0);
+}
+
+#[test]
+fn only_a_failed_job_and_its_dependents_are_submitted_again() {
+    failed_job_alone(false);
+}
+
+#[test]
+fn only_a_failed_followed_job_and_its_dependents_are_submitted_again() {
+    failed_job_alone(true);
+}
+
+fn failed_job_alone(follow: bool) {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "test -e allowed && cat in.txt > a.txt"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+[rule.c]
+input = ["in.txt"]
+output = ["c.txt"]
+shell = "cat in.txt > c.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    if follow {
+        fake.flag("auto_run", true);
+        let output = fake.output(&["run", "b.txt", "c.txt", "--executor", "slurm", "--follow"]);
+        assert!(!output.status.success(), "{}", stderr(&output));
+        fake.flag("auto_run", false);
+    } else {
+        let jobs = submit(&fake, &["b.txt", "c.txt"]);
+        fake.run_job(jobs["c"]);
+        fake.run_job(jobs["a"]);
+        fake.output(&["status"]);
+    }
+    let statuses = fake.statuses();
+    assert_eq!(statuses["a"], "failed", "{statuses:?}");
+    assert_eq!(statuses["c"], "completed", "{statuses:?}");
+    let before = fake.calls("sbatch").len();
+
+    fake.write("allowed", "");
+    let output = fake.output(&["run", "b.txt", "c.txt", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let mut calls = fake.calls("sbatch");
+    let again = calls.split_off(before);
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert!(
+        again.iter().any(|call| call.contains("/a/job.sh")),
+        "{again:?}"
+    );
+    assert!(
+        again.iter().any(|call| call.contains("/b/job.sh")),
+        "{again:?}"
+    );
+    assert!(
+        !again.iter().any(|call| call.contains("/c/job.sh")),
+        "the job that succeeded was submitted again: {again:?}"
+    );
+}
+
+// --------------------------------------------------------------------------
+// The rules the tables do not reach
+// --------------------------------------------------------------------------
+
+/// Rule 1: when SLURM cannot say whether it still has a job of the graph,
+/// `ox run --executor slurm` submits nothing; another executor only warns.
+#[test]
+fn an_unreadable_controller_stops_a_slurm_run() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+    fake.flag("down", true);
+
+    let output = fake.output(&["run", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("nothing was submitted"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1, "a second job was submitted");
+}
+
+#[test]
+fn an_unreadable_controller_only_warns_another_executor() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+    fake.flag("down", true);
+
+    let output = fake.output(&["run"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("warning: SLURM did not say"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+}
+
+/// Rule 5: for a named run with jobs in flight an unreadable SLURM is an
+/// error; without one it is a warning.
+#[test]
+fn status_fails_for_a_named_run_whose_controller_is_unreadable() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+    let run = fake.run_of("a");
+    fake.flag("down", true);
+
+    let broad = fake.output(&["status", "--json"]);
+    assert!(broad.status.success(), "{}", stderr(&broad));
+    assert!(
+        stderr(&broad).contains("failed to read SLURM"),
+        "{}",
+        stderr(&broad)
+    );
+
+    let named = fake.output(&["status", "--run", &run, "--json"]);
+    assert!(!named.status.success(), "{}", stderr(&named));
+    assert!(
+        stderr(&named).contains("run_remote_unavailable"),
+        "{}",
+        stderr(&named)
+    );
+}
+
+/// A site may keep no accounting at all. The queue then answers for a job
+/// until `MinJobAge`, which is the only source of its state.
+#[test]
+fn a_cluster_without_accounting_is_read_from_the_queue() {
+    let fake = one_rule(None);
+    fake.flag("no_accounting", true);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+
+    let running = json(&fake.output(&["status", "--json"]).stdout);
+    assert_eq!(running["jobs"]["running"], 1, "{running}");
+    assert!(!fake.calls("squeue").is_empty(), "the queue was not asked");
+
+    fake.set_state(jobs["a"], "PENDING");
+    fake.run_job(jobs["a"]);
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "completed");
+}
+
+/// Rule 3: a job in flight that the workflow has redefined, or that
+/// `--forcerun` asks for, stops the run and names `ox cancel`.
+#[test]
+fn a_job_in_flight_whose_rule_changed_stops_the_run() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+    fake.write(
+        "Oxymakefile.toml",
+        &workflow(
+            None,
+            r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt; echo more >> a.txt"
+"#,
+        ),
+    );
+
+    let output = fake.output(&["run", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("ox cancel a"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1);
+}
+
+#[test]
+fn forcerun_on_a_job_in_flight_stops_the_run() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+    let output = fake.output(&["run", "--executor", "slurm", "--forcerun", "a"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("ox cancel a"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1);
+}
+
+/// Rule 3: a queued job whose dependency has to run again stops the run; the
+/// dependency itself is not in flight.
+#[test]
+fn a_dependency_that_must_run_again_stops_the_run() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    fake.run_job(jobs["a"]);
+    fake.output(&["status"]);
+
+    let output = fake.output(&["run", "b.txt", "--executor", "slurm", "--forcerun", "a"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("ox cancel b"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 2, "a job was submitted");
+}
+
+/// Rule 4: the scheduler cannot take over a job SLURM holds.
+#[test]
+fn another_executor_refuses_to_run_while_a_job_is_in_flight() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+
+    let output = fake.output(&["run"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("still with SLURM"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !fake.at("a.txt").exists(),
+        "the scheduler ran a job SLURM already has"
+    );
+}
+
+/// Rule 4: one rule that declares `executor = "local"` takes the whole run off
+/// DAG submission, which cannot proceed while SLURM has a job of the graph.
+#[test]
+fn a_local_rule_refuses_to_mix_with_a_job_in_flight() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+executor = "local"
+shell = "cat a.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["a.txt"]);
+    fake.set_state(jobs["a"], "RUNNING");
+
+    let output = fake.output(&["run", "b.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("still with SLURM"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1, "a job was submitted");
+    assert!(!fake.at("b.txt").exists(), "the local rule ran");
+}
+
+/// Rule 2: SLURM forgets a job minutes after its end. What the job itself
+/// recorded then says how it ended, and its outputs stay a cache hit.
+#[test]
+fn a_job_slurm_has_forgotten_is_read_from_its_own_record() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    fake.forget(jobs["a"]);
+
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "completed");
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 1, "{}", stderr(&output));
+    assert!(reported_cached(&output.stdout, "a"), "{}", stderr(&output));
+}
+
+#[test]
+fn a_forgotten_job_without_its_record_has_failed() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    fs::remove_file(fake.job_dir("a").join("ended")).unwrap();
+    fake.forget(jobs["a"]);
+
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "failed");
+    let output = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
+}
+
+/// Rule 2: the SLURM script does not enter a declared container, so what the
+/// job produced is not what the cache key describes.
+#[test]
+fn a_job_whose_environment_the_script_ignores_is_not_cached() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { docker = "alpine" }
+shell = "cat in.txt > a.txt"
+[rule.plain]
+input = ["in.txt"]
+output = ["plain.txt"]
+shell = "cat in.txt > plain.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.flag("auto_run", true);
+    // Executor messages are behind -vv.
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "plain.txt",
+        "--executor",
+        "slurm",
+        "--follow",
+        "-vv",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("docker"),
+        "the unapplied environment was not named: {}",
+        stderr(&output)
+    );
+    fake.flag("auto_run", false);
+
+    let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    // The rule without an environment is cached; the one whose container the
+    // script never entered is not.
+    let submitted = summary(&again.stdout);
+    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
+    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[2].contains("/a/job.sh"), "{calls:?}");
+}
+
+/// Rule 9: a site limit refuses a submission half-way. The jobs SLURM already
+/// has are kept, and the next run submits only the others.
+#[test]
+fn a_submission_refused_half_way_keeps_what_slurm_accepted() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    fake.submission_limit(1);
+
+    let output = fake.output(&["run", "b.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("1 job(s) had already been submitted"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 2, "one call was refused");
+    let accepted = fake.submissions();
+    assert_eq!(accepted.len(), 1, "{accepted:?}");
+    assert_eq!(accepted["a"], FIRST_ID);
+
+    fake.submission_limit(2);
+    let again = fake.output(&["run", "b.txt", "--executor", "slurm"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let jobs = fake.submissions();
+    assert_eq!(jobs["a"], FIRST_ID, "the accepted job was submitted again");
+    assert_eq!(jobs["b"], FIRST_ID + 1);
+    assert_eq!(fake.calls("sbatch").len(), 3);
+}
+
+/// A job in flight that this run leaves out keeps the run that submitted it:
+/// that run is what its end is counted against.
+#[test]
+fn a_job_in_flight_left_out_by_until_stays_with_its_run() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    let first = fake.run_of("b");
+
+    let output = fake.output(&["run", "b.txt", "--executor", "slurm", "--until", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.run_of("b"), first, "the excluded job changed run");
+    assert_eq!(fake.submissions()["b"], jobs["b"]);
+    assert_eq!(fake.calls("sbatch").len(), 2, "a job was submitted again");
+
+    // The first run closes with the job it kept; the other moved to the second.
+    fake.run_job(jobs["a"]);
+    fake.run_job(jobs["b"]);
+    fake.output(&["status"]);
+    let (completed_at, succeeded, failed) = fake.run_row(&first);
+    assert!(completed_at.is_some(), "the first run was left open");
+    assert_eq!(
+        (succeeded, failed),
+        (Some(1), Some(0)),
+        "the run that submitted the excluded job must count it"
+    );
+}
+
+/// Rule 7 with `--follow`: a run whose job failed is closed all the same. This
+/// is what 0.9.2 already did; the test guards the new follower, it does not
+/// detect a defect of #67 or #68.
+#[test]
+fn a_followed_run_with_a_failed_job_is_closed() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "echo the-node-spoke >&2; exit 9"
+"#,
+    ));
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+
+    let closed = json(&fake.output(&["history", "--json"]).stdout);
+    assert_ne!(closed["completed_at"], Value::Null, "{closed}");
+    assert_eq!(closed["failed"], 1, "{closed}");
+    assert_eq!(closed["succeeded"], 0, "{closed}");
+}
+
+/// Row 8 with `--follow`: the log the node wrote is where `ox logs` looks.
+#[test]
+fn a_followed_run_leaves_its_log_where_ox_logs_looks() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "echo the-node-spoke >&2; exit 9"
+"#,
+    ));
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+
+    let log = fake.output(&["logs", "a"]);
+    assert!(log.status.success(), "{}", stderr(&log));
+    assert!(
+        String::from_utf8_lossy(&log.stdout).contains("the-node-spoke"),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&log.stdout),
+        stderr(&log)
+    );
+}
+
+/// What accounting reports of a completed job reaches job history, whether a
+/// process followed the job or not.
+#[test]
+fn accounting_reaches_job_history_without_a_live_process() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.peak_memory(jobs["a"], "2048K");
+    fake.run_job(jobs["a"]);
+    fake.output(&["status"]);
+
+    let run: String = fake
+        .db()
+        .query_row("SELECT run_id FROM job_history", [], |row| row.get(0))
+        .expect("accounting left no row in job_history");
+    let row = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(row["peak_mem_mb"], 2, "{row}");
+    assert_eq!(row["executor"], "slurm", "{row}");
+}

@@ -1,8 +1,9 @@
 #!/bin/bash
 # Mock squeue — returns status of running/pending jobs.
 #
-# Supports: squeue -j <jobid> -h -o <format>
-# Only returns jobs in PENDING or RUNNING state (like real squeue).
+# Supports: squeue -j <jobid>[,<jobid>...] -h [-t all] -o <format>
+# Only returns jobs in PENDING or RUNNING state (like real squeue), and those
+# that ended as well with `-t all`.
 #
 # Reads state from $SLURM_MOCK_DIR (default: /tmp/slurm-mock).
 
@@ -12,12 +13,14 @@ MOCK_DIR="${SLURM_MOCK_DIR:-/tmp/slurm-mock}"
 JOB_ID=""
 FORMAT="%T"
 NO_HEADER=false
+ALL_STATES=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -j|--job) JOB_ID="$2"; shift 2 ;;
         -j=*) JOB_ID="${1#*=}"; shift ;;
         -h|--noheader) NO_HEADER=true; shift ;;
+        -t|--states) [ "$2" = all ] && ALL_STATES=true; shift 2 ;;
         -o) FORMAT="$2"; shift 2 ;;
         -o=*) FORMAT="${1#*=}"; shift ;;
         *) shift ;;
@@ -29,28 +32,29 @@ if [ -z "$JOB_ID" ]; then
     exit 1
 fi
 
-STATE_FILE="$MOCK_DIR/job_$JOB_ID"
+IFS=',' read -ra IDS <<< "$JOB_ID"
+for JOB_ID in "${IDS[@]}"; do
+    STATE_FILE="$MOCK_DIR/job_$JOB_ID"
+    if [ ! -f "$STATE_FILE" ]; then
+        # Asked about one unknown job, squeue fails; in a list, it skips it.
+        if [ "${#IDS[@]}" -eq 1 ]; then
+            echo "slurm_load_jobs error: Invalid job id specified" >&2
+            exit 1
+        fi
+        continue
+    fi
 
-if [ ! -f "$STATE_FILE" ]; then
-    # Job not found — squeue returns nothing for completed/unknown jobs
-    exit 0
-fi
+    STATE=$(cat "$STATE_FILE")
+    case "$STATE" in
+        PENDING|RUNNING) ;;
+        *) [ "$ALL_STATES" = true ] || continue ;;
+    esac
 
-STATE=$(cat "$STATE_FILE")
-
-# squeue only shows PENDING and RUNNING jobs
-case "$STATE" in
-    PENDING|RUNNING)
-        # Format output based on -o format string
-        OUTPUT="$FORMAT"
-        OUTPUT="${OUTPUT//%T/$STATE}"
-        OUTPUT="${OUTPUT//%i/$JOB_ID}"
-        OUTPUT="${OUTPUT//%j/$(cat "$MOCK_DIR/jobname_$JOB_ID" 2>/dev/null || echo "mock")}"
-        OUTPUT="${OUTPUT//%N/c1}"
-        echo "$OUTPUT"
-        ;;
-    *)
-        # Completed/failed/cancelled jobs don't show in squeue
-        exit 0
-        ;;
-esac
+    # Format output based on -o format string
+    OUTPUT="$FORMAT"
+    OUTPUT="${OUTPUT//%T/$STATE}"
+    OUTPUT="${OUTPUT//%i/$JOB_ID}"
+    OUTPUT="${OUTPUT//%j/$(cat "$MOCK_DIR/jobname_$JOB_ID" 2>/dev/null || echo "mock")}"
+    OUTPUT="${OUTPUT//%N/c1}"
+    echo "$OUTPUT"
+done

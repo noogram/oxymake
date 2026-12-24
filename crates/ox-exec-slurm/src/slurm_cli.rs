@@ -7,71 +7,91 @@ use crate::error::SlurmError;
 
 /// Submit a job script via `sbatch --parsable` and return the SLURM job ID.
 pub async fn sbatch(script_path: &std::path::Path) -> Result<u32, SlurmError> {
-    let output = tokio::process::Command::new("sbatch")
-        .arg("--parsable")
-        .arg(script_path)
-        .output()
-        .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("sbatch not found: {e}")))?;
+    sbatch_with_deps(script_path, &[]).await
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SlurmError::SubmitFailed(stderr.trim().to_string()));
-    }
+/// Job IDs sent in one accounting or queue query. The list is a single
+/// argument, which Linux limits to 128 KiB.
+const IDS_PER_QUERY: usize = 1000;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // sbatch --parsable output: "12345" or "12345;cluster_name"
-    let id_str = stdout.trim().split(';').next().unwrap_or("");
-    id_str
-        .parse::<u32>()
-        .map_err(|_| SlurmError::ParseError(format!("invalid sbatch output: {stdout}")))
+/// Accounting columns, in the order [`parse_sacct`] reads them.
+const SACCT_FIELDS: &str = "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End";
+
+fn join_ids(job_ids: &[u32]) -> String {
+    job_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Query job status via `sacct`. Returns parsed records for each job ID.
 ///
 /// Uses `--parsable2` format (pipe-delimited, no trailing delimiter).
 pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
-    if job_ids.is_empty() {
-        return Ok(vec![]);
+    let mut records = Vec::new();
+    for ids in job_ids.chunks(IDS_PER_QUERY) {
+        let output = tokio::process::Command::new("sacct")
+            .args([
+                "-j",
+                &join_ids(ids),
+                "--parsable2",
+                "--noheader",
+                "-o",
+                SACCT_FIELDS,
+            ])
+            // Start and End as seconds since the epoch, whatever the site's
+            // time zone and default format.
+            .env("SLURM_TIME_FORMAT", "%s")
+            .output()
+            .await
+            .map_err(|e| SlurmError::ClusterUnreachable(format!("sacct not found: {e}")))?;
+
+        if !output.status.success() {
+            // sacct may not be available — caller should fall back to squeue.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SlurmError::ParseError(format!("sacct failed: {stderr}")));
+        }
+        records.extend(parse_sacct(&String::from_utf8_lossy(&output.stdout)));
     }
+    Ok(records)
+}
 
-    let ids: String = job_ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let output = tokio::process::Command::new("sacct")
-        .args([
-            "-j",
-            &ids,
-            "--parsable2",
-            "--noheader",
-            "-o",
-            "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList",
-        ])
-        .output()
+/// Current state of each of `job_ids`: from accounting, and from the queue
+/// for the jobs accounting does not list (just submitted, or no accounting).
+///
+/// A job absent from the result is in neither. An error means the queue could
+/// not be read, so nothing may be concluded about the absent jobs.
+pub async fn observe(
+    job_ids: &[u32],
+) -> Result<std::collections::HashMap<u32, SacctRecord>, SlurmError> {
+    let mut jobs: std::collections::HashMap<u32, SacctRecord> = sacct(job_ids)
         .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("sacct not found: {e}")))?;
-
-    if !output.status.success() {
-        // sacct may not be available — caller should fall back to squeue.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SlurmError::ParseError(format!("sacct failed: {stderr}")));
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| (record.job_id, record))
+        .collect();
+    let missing: Vec<u32> = job_ids
+        .iter()
+        .copied()
+        .filter(|id| !jobs.contains_key(id))
+        .collect();
+    for (id, state) in squeue(&missing).await? {
+        jobs.insert(id, SacctRecord::from_state(id, state));
     }
-
-    parse_sacct(&String::from_utf8_lossy(&output.stdout))
+    Ok(jobs)
 }
 
 /// Preserve allocation state/timing and attach the largest step observation.
-fn parse_sacct(stdout: &str) -> Result<Vec<SacctRecord>, SlurmError> {
+///
+/// Rows of another shape are skipped: array tasks (`12_3`) and heterogeneous
+/// components (`12+0`) are not jobs OxyMake tracks, and must not hide the
+/// others.
+fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
     let mut records = Vec::new();
     let mut step_peaks = std::collections::HashMap::<u32, u64>::new();
 
     for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
         let fields: Vec<&str> = line.split('|').collect();
         if fields.len() < 6 {
             continue;
@@ -90,21 +110,19 @@ fn parse_sacct(stdout: &str) -> Result<Vec<SacctRecord>, SlurmError> {
             continue;
         }
 
-        let job_id = fields[0]
-            .parse::<u32>()
-            .map_err(|_| SlurmError::ParseError(format!("invalid job ID: {}", fields[0])))?;
-
-        let exit_code = parse_exit_code(fields[2]);
-        let peak_memory_bytes = parse_max_rss(fields[3]);
-        let elapsed = parse_elapsed(fields[4]);
-
+        let Ok(job_id) = fields[0].parse::<u32>() else {
+            continue;
+        };
+        let seconds = |column: usize| fields.get(column).and_then(|value| value.parse().ok());
         records.push(SacctRecord {
             job_id,
             state: fields[1].to_string(),
-            exit_code,
-            peak_memory_bytes,
-            elapsed,
+            exit_code: parse_exit_code(fields[2]),
+            peak_memory_bytes: parse_max_rss(fields[3]),
+            elapsed: parse_elapsed(fields[4]),
             node: fields[5].to_string(),
+            started_at: seconds(6),
+            ended_at: seconds(7),
         });
     }
 
@@ -113,7 +131,7 @@ fn parse_sacct(stdout: &str) -> Result<Vec<SacctRecord>, SlurmError> {
             .peak_memory_bytes
             .max(step_peaks.get(&record.job_id).copied());
     }
-    Ok(records)
+    records
 }
 
 /// Query per-task status for a job array via `sacct`.
@@ -167,29 +185,50 @@ pub async fn sacct_array(parent_job_id: u32) -> Result<Vec<(usize, String)>, Slu
     Ok(results)
 }
 
-/// Query job status via `squeue` (fallback when sacct is unavailable).
-/// Returns the SLURM state string for the job, or `None` if not found.
-pub async fn squeue(job_id: u32) -> Result<Option<String>, SlurmError> {
-    let output = tokio::process::Command::new("squeue")
-        .args(["-j", &job_id.to_string(), "-h", "-o", "%T"])
-        .output()
-        .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("squeue not found: {e}")))?;
+/// Query job states via `squeue`, for the jobs accounting does not list.
+///
+/// `-t all` includes jobs that ended less than `MinJobAge` ago, the only
+/// source of their final state on a cluster without accounting. A job absent
+/// from the result has left the queue; a controller that does not answer is
+/// an error, not an empty queue.
+pub async fn squeue(job_ids: &[u32]) -> Result<std::collections::HashMap<u32, String>, SlurmError> {
+    let mut states = std::collections::HashMap::new();
+    for ids in job_ids.chunks(IDS_PER_QUERY) {
+        let output = tokio::process::Command::new("squeue")
+            .args(["-j", &join_ids(ids), "-h", "-t", "all", "-o", "%i|%T"])
+            .output()
+            .await
+            .map_err(|e| SlurmError::ClusterUnreachable(format!("squeue not found: {e}")))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let state = stdout.trim();
-    if state.is_empty() {
-        Ok(None) // Job not in queue (completed or unknown)
-    } else {
-        Ok(Some(state.to_string()))
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Asked about a single job it no longer knows, squeue fails.
+            if stderr.contains("Invalid job id") {
+                continue;
+            }
+            return Err(SlurmError::ClusterUnreachable(format!(
+                "squeue failed: {}",
+                stderr.trim()
+            )));
+        }
+        states.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (id, state) = line.trim().split_once('|')?;
+                    Some((id.parse().ok()?, state.to_string()))
+                }),
+        );
     }
+    Ok(states)
 }
 
 /// Submit a job script via `sbatch --parsable` with dependency constraints.
 ///
 /// `deps` is a list of SLURM job IDs that must complete successfully
-/// (`afterok`) before this job is eligible to run. If `deps` is empty,
-/// behaves identically to [`sbatch`].
+/// (`afterok`) before this job is eligible to run. When one of them fails,
+/// SLURM cancels the job; by default it would stay in the queue for ever,
+/// with reason `DependencyNeverSatisfied`.
 pub async fn sbatch_with_deps(
     script_path: &std::path::Path,
     deps: &[u32],
@@ -204,6 +243,7 @@ pub async fn sbatch_with_deps(
             .collect::<Vec<_>>()
             .join(":");
         cmd.arg(format!("--dependency=afterok:{dep_str}"));
+        cmd.arg("--kill-on-invalid-dep=yes");
     }
 
     cmd.arg(script_path);
@@ -226,22 +266,30 @@ pub async fn sbatch_with_deps(
         .map_err(|_| SlurmError::ParseError(format!("invalid sbatch output: {stdout}")))
 }
 
-/// Cancel a job via `scancel`.
-pub async fn scancel(job_id: u32) -> Result<(), SlurmError> {
-    let output = tokio::process::Command::new("scancel")
-        .arg(job_id.to_string())
-        .output()
-        .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("scancel not found: {e}")))?;
+/// Cancel jobs via `scancel`. Jobs that have already ended are not an error.
+pub async fn scancel(job_ids: &[u32]) -> Result<(), SlurmError> {
+    for ids in job_ids.chunks(IDS_PER_QUERY) {
+        let output = tokio::process::Command::new("scancel")
+            .args(ids.iter().map(|id| id.to_string()))
+            .output()
+            .await
+            .map_err(|e| SlurmError::ClusterUnreachable(format!("scancel not found: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // scancel for already-completed jobs is not an error.
-        if !stderr.contains("Invalid job id") {
-            return Err(SlurmError::ParseError(format!("scancel failed: {stderr}")));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let refused: Vec<&str> = stderr
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter(|line| !line.contains("Invalid job id") && !line.contains("completed"))
+                .collect();
+            if !refused.is_empty() {
+                return Err(SlurmError::CancelFailed(refused.join("; ")));
+            }
+            if stderr.trim().is_empty() {
+                return Err(SlurmError::CancelFailed(output.status.to_string()));
+            }
         }
     }
-
     Ok(())
 }
 
@@ -270,8 +318,48 @@ pub struct SacctRecord {
     pub state: String,
     pub exit_code: i32,
     pub peak_memory_bytes: Option<u64>,
-    pub elapsed: std::time::Duration,
+    /// Absent when the source does not report it (`squeue`, REST).
+    pub elapsed: Option<std::time::Duration>,
     pub node: String,
+    /// Start and end, in seconds since the epoch. Absent until they happen,
+    /// and when the source does not report them.
+    pub started_at: Option<u64>,
+    pub ended_at: Option<u64>,
+}
+
+impl SacctRecord {
+    /// A record for a job whose state alone is known.
+    fn from_state(job_id: u32, state: String) -> Self {
+        let exit_code = i32::from(crate::status_parser::state_name(&state) != "COMPLETED");
+        Self {
+            job_id,
+            state,
+            exit_code,
+            peak_memory_bytes: None,
+            elapsed: None,
+            node: String::new(),
+            started_at: None,
+            ended_at: None,
+        }
+    }
+
+    /// The record of a job SLURM no longer knows, from what the job wrote.
+    pub fn from_end(job_id: u32, end: &crate::job_trace::JobEnd) -> Self {
+        let state = if end.exit_code == 0 {
+            "COMPLETED"
+        } else {
+            "FAILED"
+        };
+        Self {
+            exit_code: end.exit_code,
+            elapsed: end
+                .started_at
+                .map(|start| std::time::Duration::from_secs(end.ended_at.saturating_sub(start))),
+            started_at: end.started_at,
+            ended_at: Some(end.ended_at),
+            ..Self::from_state(job_id, state.into())
+        }
+    }
 }
 
 /// Parse sacct exit code format "exit:signal" → exit code integer.
@@ -282,52 +370,71 @@ fn parse_exit_code(s: &str) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Parse sacct MaxRSS format (e.g., "1024K", "512M", "2G") → bytes.
+/// Parse sacct MaxRSS format (e.g., "1024K", "1536.50M", "2G") → bytes.
 /// Zero is absent: disabled accounting or a step ending before the first sample
 /// can report zero without measuring its peak. Positive sub-MiB values survive.
 fn parse_max_rss(s: &str) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
     let s = s.trim();
-    let (num_str, suffix) = if let Some(stripped) = s.strip_suffix('K') {
-        (stripped, 1024u64)
-    } else if let Some(stripped) = s.strip_suffix('M') {
-        (stripped, 1024 * 1024)
-    } else if let Some(stripped) = s.strip_suffix('G') {
-        (stripped, 1024 * 1024 * 1024)
-    } else {
-        (s, 1u64) // Assume bytes
+    let (number, power) = match s.char_indices().last()? {
+        (end, 'K') => (&s[..end], 1),
+        (end, 'M') => (&s[..end], 2),
+        (end, 'G') => (&s[..end], 3),
+        (end, 'T') => (&s[..end], 4),
+        _ => (s, 0), // Assume bytes
     };
-    num_str
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(suffix))
-        .filter(|n| *n > 0)
+    // f64 is exact up to 8 PiB, far above a node's memory.
+    let bytes = number.parse::<f64>().ok()? * 1024f64.powi(power);
+    (bytes.is_finite() && bytes >= 1.0).then_some(bytes.round() as u64)
 }
 
-/// Parse sacct Elapsed format "HH:MM:SS" → Duration.
-fn parse_elapsed(s: &str) -> std::time::Duration {
-    let parts: Vec<&str> = s.split(':').collect();
-    match parts.as_slice() {
-        [h, m, s] => {
-            let hours = h.parse::<u64>().unwrap_or(0);
-            let mins = m.parse::<u64>().unwrap_or(0);
-            let secs = s.parse::<u64>().unwrap_or(0);
-            std::time::Duration::from_secs(hours * 3600 + mins * 60 + secs)
-        }
-        [m, s] => {
-            let mins = m.parse::<u64>().unwrap_or(0);
-            let secs = s.parse::<u64>().unwrap_or(0);
-            std::time::Duration::from_secs(mins * 60 + secs)
-        }
-        _ => std::time::Duration::ZERO,
+/// Parse sacct Elapsed format `[DD-[HH:]]MM:SS` → Duration.
+fn parse_elapsed(s: &str) -> Option<std::time::Duration> {
+    let (days, time) = match s.trim().split_once('-') {
+        Some((days, time)) => (days.parse::<u64>().ok()?, time),
+        None => (0, s.trim()),
+    };
+    let mut seconds = 0;
+    for part in time.split(':') {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
     }
+    Some(std::time::Duration::from_secs(days * 86_400 + seconds))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Columns as Slurm 25.11 prints them with `SLURM_TIME_FORMAT=%s`.
+    #[test]
+    fn record_carries_node_start_and_end() {
+        let records = parse_sacct(
+            "42|TIMEOUT|0:0||1-00:20:22|r1i2n5|1798093021|1798180643\n\
+             42.batch|FAILED|124:0|970252K|00:23:02|r1i2n5|1798093021|1798094403\n\
+             43|RUNNING|0:0||00:01:00|r1i2n6|1798093021|Unknown\n\
+             44|CANCELLED by 1000|0:0||00:00:00|None assigned|None|1798093021",
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].node, "r1i2n5");
+        assert_eq!(records[0].elapsed, Some(Duration::from_secs(87_622)));
+        assert_eq!(records[0].started_at, Some(1_798_093_021));
+        assert_eq!(records[0].ended_at, Some(1_798_180_643));
+        assert_eq!(records[1].ended_at, None, "still running");
+        assert_eq!(records[2].started_at, None, "never started");
+    }
+
+    /// One foreign row must not hide the state of every other job.
+    #[test]
+    fn rows_of_arrays_and_heterogeneous_jobs_are_skipped() {
+        let records = parse_sacct(
+            "41_3|COMPLETED|0:0||00:00:01|c1\n\
+             41_[4-9]|PENDING|0:0||00:00:00|None assigned\n\
+             40+0|COMPLETED|0:0||00:00:01|c1\n\
+             42|COMPLETED|0:0||00:00:03|c1",
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].job_id, 42);
+    }
 
     #[test]
     fn step_memory_is_grouped_by_allocation_independent_of_order() {
@@ -339,8 +446,7 @@ mod tests {
              42.batch|COMPLETED|0:0|512K|00:00:02|c1\n\
              42.extern|COMPLETED|0:0|0|00:00:03|c1\n\
              99.batch|COMPLETED|0:0|9G|00:00:01|c9",
-        )
-        .unwrap();
+        );
         assert_eq!(
             records.len(),
             2,
@@ -349,7 +455,7 @@ mod tests {
         assert_eq!(records[0].job_id, 42);
         assert_eq!(records[0].state, "RUNNING");
         assert_eq!(records[0].exit_code, 0);
-        assert_eq!(records[0].elapsed.as_secs(), 3);
+        assert_eq!(records[0].elapsed, Some(Duration::from_secs(3)));
         assert_eq!(records[0].peak_memory_bytes, Some(1500 * 1024));
         assert_eq!(records[1].job_id, 43);
         assert_eq!(records[1].peak_memory_bytes, Some(2 * 1024 * 1024));
@@ -390,14 +496,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_elapsed_hhmmss() {
-        let d = parse_elapsed("01:30:15");
-        assert_eq!(d, std::time::Duration::from_secs(5415));
+    fn parse_max_rss_decimal() {
+        assert_eq!(parse_max_rss("1.50G"), Some(1536 * 1024 * 1024));
+        assert_eq!(parse_max_rss("1536.50M"), Some(1_611_137_024));
+        assert_eq!(parse_max_rss("0.00M"), None);
+        for value in ["K", "x", "nan", "infM", "-1K"] {
+            assert_eq!(parse_max_rss(value), None, "{value}");
+        }
     }
 
     #[test]
-    fn parse_elapsed_mmss() {
-        let d = parse_elapsed("05:30");
-        assert_eq!(d, std::time::Duration::from_secs(330));
+    fn parse_elapsed_formats() {
+        for (text, seconds) in [
+            ("05:30", 330),
+            ("01:30:15", 5_415),
+            ("1-02:03:04", 93_784),
+            ("10-00:00:00", 864_000),
+        ] {
+            assert_eq!(
+                parse_elapsed(text),
+                Some(Duration::from_secs(seconds)),
+                "{text}"
+            );
+        }
+        for text in ["", "INVALID", "1-", "UNLIMITED"] {
+            assert_eq!(parse_elapsed(text), None, "{text}");
+        }
     }
 }

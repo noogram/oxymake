@@ -2,15 +2,18 @@
 //!
 //! Automatically detects Ray DAG submissions from state.db and polls the
 //! Ray Jobs API for driver status using the specific driver job ID from
-//! meta.json (follow mode). For SLURM, syncs results from sacct using
-//! the job mapping in meta.json.
+//! meta.json (follow mode). Asks SLURM about the jobs submitted to it, by
+//! any `ox run`, and records in state.db those that have ended.
 //! Use `--ray-address` to override the auto-detected Ray dashboard address.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use ox_state::effective::{EffectiveCounts, JobView};
+
+use super::slurm_records;
 
 // ---------------------------------------------------------------------------
 // Args
@@ -227,32 +230,48 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
 
     // Sync results from the remote executor *before* reading counts so
     // that the displayed state is up-to-date on the very first call.
-    if let Some(ref rid) = run_id {
-        match executor_type.as_str() {
-            "ray" => {
-                sync_results_from_driver(&db, rid);
-                if let Err(error) =
-                    super::ray_remote::sync_driver_failures(&db, rid, ray_addr.as_deref())
-                {
-                    if args.run.is_some() {
-                        let reason = format!("{error:#}");
-                        return if args.json {
-                            Err(super::selector_error(
-                                "run_remote_unavailable",
-                                rid,
-                                Some(&reason),
-                            ))
-                        } else {
-                            anyhow::bail!("remote status for run '{rid}' is unavailable: {reason}")
-                        };
-                    }
-                    eprintln!("Warning: failed to sync Ray driver: {error:#}");
-                }
+    if let Some(ref rid) = run_id
+        && executor_type == "ray"
+    {
+        sync_results_from_driver(&db, rid);
+        if let Err(error) = super::ray_remote::sync_driver_failures(&db, rid, ray_addr.as_deref()) {
+            if args.run.is_some() {
+                let reason = format!("{error:#}");
+                return if args.json {
+                    Err(super::selector_error(
+                        "run_remote_unavailable",
+                        rid,
+                        Some(&reason),
+                    ))
+                } else {
+                    anyhow::bail!("remote status for run '{rid}' is unavailable: {reason}")
+                };
             }
-            "slurm" => sync_results_from_sacct(&db, rid),
-            _ => {}
+            eprintln!("Warning: failed to sync Ray driver: {error:#}");
         }
     }
+    // Whatever the target run: jobs of any run may still be with SLURM.
+    let slurm_jobs = match slurm_records::reconcile(&db, || slurm_records::token_cmd(&args.file)) {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            let reason = format!("{error:#}");
+            if let Some(rid) = args.run.as_deref()
+                && slurm_records::has_jobs_in_flight(&db, rid)?
+            {
+                return if args.json {
+                    Err(super::selector_error(
+                        "run_remote_unavailable",
+                        rid,
+                        Some(&reason),
+                    ))
+                } else {
+                    anyhow::bail!("remote status for run '{rid}' is unavailable: {reason}")
+                };
+            }
+            eprintln!("Warning: failed to read SLURM: {reason}");
+            HashMap::new()
+        }
+    };
 
     // A user-supplied selector is a closed namespace. Resolve its one bound
     // Ray driver before emitting local status, and never broaden to a cluster
@@ -284,7 +303,17 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
     // Scope queries to the target run when available.  Fall back to the
     // unscoped (all-jobs) queries when no run is recorded yet (e.g., old
     // databases that predate the run_id column on jobs).
-    let views = db.job_views(run_id.as_deref(), now_secs, lease_secs)?;
+    // A job SLURM runs is pending in state.db, where no session claims it:
+    // its live state comes from SLURM.
+    let overlay = |view: &mut JobView| {
+        if let Some(job) = slurm_jobs.get(&view.id).filter(|job| job.running) {
+            view.effective = ox_state::effective::EffectiveStatus::Running;
+            view.started_at = job.started_at.or(view.started_at);
+        }
+    };
+    let mut views = db.job_views(run_id.as_deref(), now_secs, lease_secs)?;
+    views.iter_mut().for_each(overlay);
+    let views = views;
     let counts = EffectiveCounts::from_views(&views);
     let sessions = db.active_sessions()?;
 
@@ -292,7 +321,8 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
 
     let running_jobs: Vec<&JobView> = views.iter().filter(|v| v.effective.is_running()).collect();
     let orphaned_jobs: Vec<&JobView> = views.iter().filter(|v| v.effective.is_orphaned()).collect();
-    let pending_jobs = db.pending_job_views(run_id.as_deref(), now_secs, lease_secs)?;
+    let mut pending_jobs = db.pending_job_views(run_id.as_deref(), now_secs, lease_secs)?;
+    pending_jobs.retain(|job| !slurm_jobs.get(&job.id).is_some_and(|job| job.running));
 
     // Age of an orphan, measured from the abandoned attempt's start.
     let orphan_age = |v: &JobView| v.started_at.map(|s| now_secs.saturating_sub(s));
@@ -336,6 +366,7 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                     "status": "pending",
                     "waiting_for": waiting_for,
                     "waiting_for_orphaned": j.orphaned_upstreams(),
+                    "submission_id": slurm_jobs.get(&j.id).map(|job| job.slurm_job_id.to_string()),
                 })
             })
             .collect();
@@ -365,8 +396,9 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
             let run = run_id.as_deref().unwrap_or_default();
             let units: Vec<serde_json::Value> = db
                 .unit_views(run, now_secs, lease_secs)?
-                .iter()
+                .iter_mut()
                 .map(|u| {
+                    overlay(&mut u.view);
                     let wildcards = serde_json::from_str::<serde_json::Value>(&u.view.wildcards)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     serde_json::json!({
@@ -526,7 +558,15 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
             );
             for j in &pending_jobs {
                 let name = format_job_name(&j.rule_name, &j.wildcards);
-                if j.waiting_for.is_empty() {
+                if let Some(job) = slurm_jobs.get(&j.id) {
+                    println!(
+                        "  {:<30} {}",
+                        theme.highlight.apply_to(&name),
+                        theme
+                            .muted
+                            .apply_to(format!("queued as SLURM job {}", job.slurm_job_id))
+                    );
+                } else if j.waiting_for.is_empty() {
                     println!(
                         "  {:<30} {}",
                         theme.highlight.apply_to(&name),
@@ -888,8 +928,7 @@ fn sync_results_from_driver(db: &ox_state::db::StateDb, run_id: &str) {
     let results = std::fs::read_to_string(runs.join(run_id).join("results.json"))
         .ok()
         .and_then(|content| {
-            serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&content)
-                .ok()
+            serde_json::from_str::<HashMap<String, serde_json::Value>>(&content).ok()
         })
         .unwrap_or_default();
     if records.is_empty() && results.is_empty() {
@@ -937,94 +976,6 @@ fn sync_results_from_driver(db: &ox_state::db::StateDb, run_id: &str) {
     let _ = db.complete_session(&session);
 }
 
-/// Sync SLURM job results from sacct back to state.db.
-///
-/// Reads the job_mapping from the run's meta.json (OxyMake job ID →
-/// SLURM job ID), queries sacct for each job's status, and writes
-/// terminal results back to state.db.
-fn sync_results_from_sacct(db: &ox_state::db::StateDb, run_id: &str) {
-    let meta = match read_run_meta(run_id) {
-        Some(m) => m,
-        None => return,
-    };
-
-    if meta.get("executor").and_then(|v| v.as_str()) != Some("slurm") {
-        return;
-    }
-
-    let job_mapping = match meta.get("job_mapping").and_then(|v| v.as_object()) {
-        Some(m) => m,
-        None => return,
-    };
-
-    // Collect SLURM job IDs to query in a single sacct call.
-    let mut ox_to_slurm: Vec<(String, u32)> = Vec::new();
-    for (ox_id, slurm_val) in job_mapping {
-        if let Some(slurm_id) = slurm_val
-            .as_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .or_else(|| slurm_val.as_u64().map(|n| n as u32))
-        {
-            ox_to_slurm.push((ox_id.clone(), slurm_id));
-        }
-    }
-
-    if ox_to_slurm.is_empty() {
-        return;
-    }
-
-    let slurm_ids: Vec<u32> = ox_to_slurm.iter().map(|(_, sid)| *sid).collect();
-
-    // Build a reverse map: SLURM ID → OxyMake job ID.
-    let slurm_to_ox: std::collections::HashMap<u32, &str> = ox_to_slurm
-        .iter()
-        .map(|(ox_id, sid)| (*sid, ox_id.as_str()))
-        .collect();
-
-    // Query sacct (requires a tokio runtime since slurm_cli is async).
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(_) => return,
-    };
-
-    let records = match rt.block_on(ox_exec_slurm::slurm_cli::sacct(&slurm_ids)) {
-        Ok(r) => r,
-        Err(_) => return, // sacct not available — skip silently.
-    };
-
-    for record in &records {
-        if !ox_exec_slurm::status_parser::is_terminal(&record.state) {
-            continue;
-        }
-
-        let ox_id = match slurm_to_ox.get(&record.job_id) {
-            Some(id) => *id,
-            None => continue,
-        };
-
-        let job_status = ox_exec_slurm::status_parser::slurm_state_to_job_status(&record.state);
-
-        match job_status {
-            // sacct is the authority on terminal state for SLURM jobs;
-            // the syncing process is not the session that claimed them,
-            // so the session-agnostic reconcile variants are correct.
-            ox_core::traits::executor::JobStatus::Completed => {
-                let _ = db.reconcile_complete_job(ox_id, record.exit_code, "");
-            }
-            ox_core::traits::executor::JobStatus::Failed(_) => {
-                let _ = db.reconcile_fail_job(ox_id, record.exit_code);
-            }
-            ox_core::traits::executor::JobStatus::Cancelled => {
-                let _ = db.reconcile_fail_job(ox_id, -1);
-            }
-            _ => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,32 +1009,9 @@ mod tests {
     }
 
     #[test]
-    fn slurm_meta_json_round_trip() {
-        let meta = serde_json::json!({
-            "executor": "slurm",
-            "version": 1,
-            "run_id": "run-002",
-            "total_jobs": 5,
-            "active_jobs": 3,
-            "skipped_jobs": 2,
-            "job_mapping": {
-                "job-a": "12345",
-                "job-b": "12346",
-                "job-c": "12347",
-            },
-        });
-
-        assert_eq!(meta.get("executor").and_then(|v| v.as_str()), Some("slurm"));
-        let mapping = meta.get("job_mapping").and_then(|v| v.as_object()).unwrap();
-        assert_eq!(mapping.len(), 3);
-        assert_eq!(mapping.get("job-a").and_then(|v| v.as_str()), Some("12345"));
-    }
-
-    #[test]
     fn results_json_parsing() {
         let results_str = r#"{"job-a":{"status":"completed","exit_code":0},"job-b":{"status":"failed","exit_code":1},"job-c":{"status":"running"}}"#;
-        let parsed: std::collections::HashMap<String, serde_json::Value> =
-            serde_json::from_str(results_str).unwrap();
+        let parsed: HashMap<String, serde_json::Value> = serde_json::from_str(results_str).unwrap();
 
         assert_eq!(parsed.len(), 3);
         assert_eq!(
@@ -1094,34 +1022,6 @@ mod tests {
             parsed["job-b"].get("exit_code").and_then(|v| v.as_i64()),
             Some(1)
         );
-    }
-
-    #[test]
-    fn slurm_job_mapping_parses_string_and_numeric_ids() {
-        let meta = serde_json::json!({
-            "executor": "slurm",
-            "job_mapping": {
-                "job-a": "12345",
-                "job-b": 12346,
-            },
-        });
-
-        let mapping = meta.get("job_mapping").and_then(|v| v.as_object()).unwrap();
-        let mut parsed: Vec<(String, u32)> = Vec::new();
-        for (ox_id, slurm_val) in mapping {
-            if let Some(slurm_id) = slurm_val
-                .as_str()
-                .and_then(|s| s.parse::<u32>().ok())
-                .or_else(|| slurm_val.as_u64().map(|n| n as u32))
-            {
-                parsed.push((ox_id.clone(), slurm_id));
-            }
-        }
-
-        assert_eq!(parsed.len(), 2);
-        parsed.sort_by_key(|(_, id)| *id);
-        assert_eq!(parsed[0], ("job-a".to_string(), 12345));
-        assert_eq!(parsed[1], ("job-b".to_string(), 12346));
     }
 
     #[test]

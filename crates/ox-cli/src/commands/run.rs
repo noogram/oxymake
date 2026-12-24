@@ -32,11 +32,12 @@ use ox_core::traits::cache::{CacheCheck, OutputHashes};
 use ox_core::traits::executor::{ExecContext, Executor, JobResult};
 use ox_exec_local::executor::LocalExecutor;
 use ox_exec_ray::{RayConfig, RayExecutor};
-use ox_exec_slurm::executor::{SlurmConfig, SlurmExecutor};
+use ox_exec_slurm::{SlurmConfig, SlurmExecutor, SubmissionContext};
 use ox_plan::critical_path::CriticalPathPass;
 
 use super::common;
 use super::remote_follow::{self, FollowPolicy, FollowRequest, FollowStop};
+use super::slurm_records::{self, EarlierJobs};
 
 /// Parse one CLI label without interpreting its value or reading the environment.
 fn parse_metadata(value: &str) -> std::result::Result<(String, String), String> {
@@ -532,6 +533,26 @@ fn job_spec_parts(job: &ConcreteJob) -> (String, Option<String>, Option<String>,
     )
 }
 
+/// Identity of what a job computes, the content of its inputs aside. A job
+/// submitted earlier with the same definition computes the same thing from the
+/// same inputs.
+pub(super) fn job_definition(job: &ConcreteJob) -> String {
+    let (_, _, _, job_spec_hash) = job_spec_parts(job);
+    let mut hasher = blake3::Hasher::new();
+    update_field(&mut hasher, "spec", job_spec_hash.as_bytes());
+    let mut inputs = input_file_paths(job);
+    inputs.extend(job.param_files.iter().cloned());
+    if let ExecutionBlock::Script { path, .. } = &job.execution {
+        inputs.push(path.clone());
+    }
+    for (field, paths) in [("input", inputs), ("output", output_file_paths(job))] {
+        for path in paths {
+            update_field(&mut hasher, field, path.to_string_lossy().as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Reconstruct a local cache key from transferred provenance without reading
 /// source inputs that may intentionally be absent on this machine.
 pub(super) fn job_cache_key_from_provenance(
@@ -726,6 +747,39 @@ impl SchedulerCache {
     }
 }
 
+/// Where the scripts, logs and records of SLURM jobs go: a directory that this
+/// host and the compute nodes share, as they share the workflow's own.
+fn slurm_staging_dir(configured: Option<&str>, project_dir: &Path) -> Result<PathBuf> {
+    match configured {
+        Some(configured) => Ok(project_dir.join(expand_variables(configured)?)),
+        None => Ok(project_dir.join(".oxymake/runs")),
+    }
+}
+
+/// Replace a leading `~`, and each `$NAME` or `${NAME}`, with its value in the
+/// environment.
+fn expand_variables(text: &str) -> Result<String> {
+    let value =
+        |name: &str| std::env::var(name).with_context(|| format!("\"{text}\": {name} is not set"));
+    let mut expanded = String::new();
+    let mut rest = text;
+    if text == "~" || text.starts_with("~/") {
+        expanded.push_str(&value("HOME")?);
+        rest = &text[1..];
+    }
+    let variable = regex::Regex::new(r"\$(?:\{(\w+)\}|(\w+))")?;
+    let mut end = 0;
+    for found in variable.captures_iter(rest) {
+        let whole = found.get(0).expect("a match has a whole");
+        let name = found.get(1).or(found.get(2)).expect("one of two names");
+        expanded.push_str(&rest[end..whole.start()]);
+        expanded.push_str(&value(name.as_str())?);
+        end = whole.end();
+    }
+    expanded.push_str(&rest[end..]);
+    Ok(expanded)
+}
+
 /// Lease under which a peer session counts as alive, from the environment.
 fn resolve_lease_secs() -> u64 {
     std::env::var(ox_state::claim::LEASE_ENV_VAR)
@@ -779,6 +833,7 @@ fn register_run(
 /// is a degraded audit trail, never a failed run. What is *not* best-effort is
 /// the run identity: `runs.id` is a primary key, so a colliding id fails
 /// registration before any job or history row attaches to it (ADR-020).
+#[allow(clippy::too_many_arguments)]
 fn record_fully_cached_run(
     state_db_path: &Path,
     run_id: &str,
@@ -787,11 +842,13 @@ fn record_fully_cached_run(
     metadata: &BTreeMap<String, String>,
     provenance: &HashMap<String, ox_state::db::JobProvenance>,
     cached: &HashSet<JobId>,
+    other_runs: &HashSet<JobId>,
 ) -> Result<()> {
     let Ok(db) = ox_state::db::StateDb::open(state_db_path) else {
         return Ok(());
     };
-    let job_ids = job_graph.topological_order().unwrap_or_default();
+    let mut job_ids = job_graph.topological_order().unwrap_or_default();
+    job_ids.retain(|job_id| !other_runs.contains(*job_id));
     let records: Vec<ox_state::db::JobRecord> = job_ids
         .iter()
         .filter_map(|job_id| {
@@ -839,9 +896,14 @@ fn record_fully_cached_run(
 }
 
 /// Record the jobs a DAG-level submission leaves out: cache hits as cached,
-/// jobs excluded by `--until` / `--omit-from` as excluded.
-fn record_skipped_jobs(db: &ox_state::db::StateDb, config: &SchedulerConfig) {
-    for job_id in &config.skip_jobs {
+/// jobs excluded by `--until` / `--omit-from` as excluded. The rows of
+/// `other_runs` jobs belong to the run that submitted them.
+fn record_skipped_jobs(
+    db: &ox_state::db::StateDb,
+    config: &SchedulerConfig,
+    other_runs: &HashSet<JobId>,
+) {
+    for job_id in config.skip_jobs.difference(other_runs) {
         if config.not_selected.contains(job_id) {
             let _ = db.exclude_job(job_id.as_str());
         } else {
@@ -990,67 +1052,103 @@ impl CacheCheck for SchedulerCache {
                 );
                 return;
             }
-            // Compute cache key with components for provenance tracking.
             let mut store = self.store.lock().await;
-            let components = match job_cache_key_with_components(job, Some(&mut *store)) {
-                Some(c) => c,
-                None => return,
-            };
-
-            // Build provenance from the cache key components.
-            let provenance = ox_core::model::ArtifactProvenance {
-                input_hashes: components.input_hashes.clone(),
-                job_spec_hash: components.job_spec_hash.clone(),
-                reproducibility: job.reproducibility,
-            };
-
-            let cache_key = components.cache_key.clone();
-            let output_refs: Vec<&Path> = output_paths.iter().map(|p| p.as_path()).collect();
-            if let Err(e) = store.record_with_hashes(
-                cache_key.clone(),
-                &output_refs,
-                Some(&provenance),
-                job.platform_scope,
-                hashes,
-            ) {
-                eprintln!("warning: failed to cache job {}: {e}", job.id.as_str());
-                return;
-            }
-
-            let entry = store.get(&cache_key);
-            let prov = job_provenance(job, &components, entry.as_ref().map(|e| &e.output_hashes));
-            self.note_provenance(job, prov).await;
-
-            if let (Some(remote), Some(entry)) = (&self.remote, entry) {
-                let root = std::env::current_dir().unwrap_or_default();
-                let outputs = output_paths
-                    .iter()
-                    .map(|path| {
-                        entry
-                            .output_hashes
-                            .get(path.to_string_lossy().as_ref())
-                            .map(|hash| CacheOutput {
-                                path: normalized_output(path, &root),
-                                content_hash: hash.to_string(),
-                            })
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(outputs) = outputs {
-                    remote
-                        .publish(
-                            &cache_key,
-                            CacheResult {
-                                outputs,
-                                provenance,
-                                origin_platform: current_platform(),
-                                platform_scope: job.platform_scope,
-                            },
-                            &output_paths,
-                        )
-                        .await;
-                }
+            let recorded = record_outputs(&mut store, self.remote.as_deref(), job, hashes).await;
+            if let Some(provenance) = recorded {
+                self.note_provenance(job, provenance).await;
             }
         })
+    }
+}
+
+/// Record the outputs of a completed job in `store`, and in the remote cache
+/// when there is one. All of them must be visible from this host. Returns what
+/// the entry is keyed on.
+async fn record_outputs(
+    store: &mut CacheStore,
+    remote: Option<&RemoteSession>,
+    job: &ConcreteJob,
+    hashes: &OutputHashes,
+) -> Option<ox_state::db::JobProvenance> {
+    let components = job_cache_key_with_components(job, Some(&mut *store))?;
+    let provenance = ox_core::model::ArtifactProvenance {
+        input_hashes: components.input_hashes.clone(),
+        job_spec_hash: components.job_spec_hash.clone(),
+        reproducibility: job.reproducibility,
+    };
+
+    let cache_key = components.cache_key.clone();
+    let output_paths = output_file_paths(job);
+    let output_refs: Vec<&Path> = output_paths.iter().map(|p| p.as_path()).collect();
+    if let Err(e) = store.record_with_hashes(
+        cache_key.clone(),
+        &output_refs,
+        Some(&provenance),
+        job.platform_scope,
+        hashes,
+    ) {
+        eprintln!("warning: failed to cache job {}: {e}", job.id.as_str());
+        return None;
+    }
+
+    let entry = store.get(&cache_key);
+    let recorded = job_provenance(job, &components, entry.as_ref().map(|e| &e.output_hashes));
+
+    if let (Some(remote), Some(entry)) = (remote, entry) {
+        let root = std::env::current_dir().unwrap_or_default();
+        let outputs = output_paths
+            .iter()
+            .map(|path| {
+                entry
+                    .output_hashes
+                    .get(path.to_string_lossy().as_ref())
+                    .map(|hash| CacheOutput {
+                        path: normalized_output(path, &root),
+                        content_hash: hash.to_string(),
+                    })
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(outputs) = outputs {
+            remote
+                .publish(
+                    &cache_key,
+                    CacheResult {
+                        outputs,
+                        provenance,
+                        origin_platform: current_platform(),
+                        platform_scope: job.platform_scope,
+                    },
+                    &output_paths,
+                )
+                .await;
+        }
+    }
+    Some(recorded)
+}
+
+/// Record in the cache what `completed` jobs of earlier runs computed while no
+/// `ox` process was there to do it, unless an entry already says so.
+async fn record_earlier_outputs(
+    store: &mut CacheStore,
+    remote: Option<&RemoteSession>,
+    graph: &JobGraph,
+    completed: &HashSet<JobId>,
+) {
+    for job in completed.iter().filter_map(|id| graph.get_job(id)) {
+        let outputs = output_file_paths(job);
+        let outputs: Vec<&Path> = outputs.iter().map(|p| p.as_path()).collect();
+        if outputs.is_empty() || !slurm_records::is_cacheable(job) {
+            continue;
+        }
+        let recorded = job_cache_key_with_components(job, Some(&mut *store)).is_some_and(|key| {
+            matches!(
+                store.check_cached(&key.cache_key, &outputs),
+                Ok(CacheHitStatus::Hit)
+            )
+        });
+        if !recorded {
+            record_outputs(store, remote, job, &OutputHashes::new()).await;
+        }
     }
 }
 
@@ -1149,7 +1247,7 @@ fn find_target_job(job_graph: &JobGraph, target: &str) -> Result<JobId> {
 }
 
 /// Collect a job and all its transitive upstream dependencies.
-fn upstream_closure(job_graph: &JobGraph, root: &JobId) -> HashSet<JobId> {
+pub(super) fn upstream_closure(job_graph: &JobGraph, root: &JobId) -> HashSet<JobId> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     visited.insert(root.clone());
@@ -1801,6 +1899,28 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let cache_validation =
         common::resolve_cache_validation(args.cache_validation.as_deref(), &workflow)?;
 
+    // Jobs submitted to SLURM outlive the `ox` process that submitted them:
+    // learn what became of them before deciding what to run.
+    let state_db_path = oxymake_dir.join("state.db");
+    let slurm_toml = workflow.executor_config.slurm.as_ref();
+    let EarlierJobs { live, completed } = slurm_records::earlier_jobs(
+        &state_db_path,
+        &job_graph,
+        || slurm_toml.and_then(|s| s.token_cmd.clone()),
+        args.executor == "slurm",
+    )?;
+    // SLURM is about to write the outputs of a job it still has. Neither that
+    // job nor what depends on it is up to date, whatever the cache says.
+    let outdated: HashSet<JobId> = live
+        .keys()
+        .flat_map(|id| downstream_closure(&job_graph, id))
+        .collect();
+    // Those this run excludes stay with the run that submitted them.
+    let (left_alone, live): (HashMap<_, _>, HashMap<_, _>) = live
+        .into_iter()
+        .partition(|(id, _)| selective_skip.contains(id));
+    let left_alone: HashSet<JobId> = left_alone.into_keys().collect();
+
     // A shared cache has no meaningful mtime relationship with this
     // workspace. DirectoryCache verifies each fetched artifact by content, so
     // retain that guarantee when validating the restored outputs locally.
@@ -1809,7 +1929,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         Arc::new(
             RemoteSession::new(
                 Arc::new(DirectoryCache::with_run_id(dir, invocation_id.clone())),
-                force_rerun.union(&selective_skip).cloned().collect(),
+                force_rerun
+                    .iter()
+                    .chain(&selective_skip)
+                    .chain(&outdated)
+                    .cloned()
+                    .collect(),
             )
             .with_protected_paths(
                 job_graph
@@ -1898,6 +2023,15 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         None
     };
 
+    if let Some(store) = cache_store.as_mut() {
+        rt.block_on(record_earlier_outputs(
+            store,
+            remote_cache.as_deref(),
+            &job_graph,
+            &completed,
+        ));
+    }
+
     let remote_scan = remote_cache.as_deref().map(|remote| (remote, &rt));
     let execution = super::execution_plan::determine_execution(
         &job_graph,
@@ -1917,7 +2051,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // --forcerun: remove matching jobs (and downstream) from skip set
     // -----------------------------------------------------------------------
     // Remove forced jobs from skip_jobs so they re-execute.
-    for job_id in &force_rerun {
+    for job_id in force_rerun.iter().chain(&outdated) {
         skip_jobs.remove(job_id);
     }
 
@@ -1930,10 +2064,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         spinner.finish_and_clear();
     }
 
+    slurm_records::keep_live_jobs(&job_graph, &live, &completed, &force_rerun, &mut skip_jobs)?;
+
     if !args.no_cache {
         warn_uncached_outputs(
             &job_graph,
-            &skip_jobs,
+            &skip_jobs.iter().chain(live.keys()).cloned().collect(),
             &force_rerun,
             cache_store.as_mut(),
             false,
@@ -2011,6 +2147,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             &metadata,
             &prescan_provenance,
             &cache_hits,
+            &left_alone,
         )?;
         let mut cached_events = vec![Event::RunStarted {
             total_jobs: job_count,
@@ -2081,6 +2218,25 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         );
     }
     let mixed_slurm = args.executor == "slurm" && local_override.is_some();
+    // The whole DAG goes to SLURM or Ray, which run it without the scheduler.
+    let slurm_dag = args.executor == "slurm" && !mixed_slurm;
+    let remote_dag = args.executor == "ray" || slurm_dag;
+    if !slurm_dag && !live.is_empty() {
+        let mut ids: Vec<&str> = live.keys().map(|id| id.as_str()).collect();
+        ids.sort_unstable();
+        bail!(
+            "{} job(s) of this run are still with SLURM: {}. Wait for them to end ('ox status') or cancel them ('ox cancel <job>')",
+            ids.len(),
+            ids.join(", ")
+        );
+    }
+    let slurm_staging = (args.executor == "slurm")
+        .then(|| {
+            let configured = slurm_toml.and_then(|s| s.staging_dir.as_deref());
+            slurm_staging_dir(configured, &project_dir)
+        })
+        .transpose()
+        .context("invalid staging_dir in [executor.slurm]")?;
 
     if mixed_slurm {
         eprintln!(
@@ -2159,9 +2315,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let event_log_path = events_dir.join(format!("{}.ndjson", ctx.run_id));
     let mut event_log_file = ox_report_json::reporter::AtomicEventFile::create(&event_log_path)
         .context("failed to create event log file")?;
-    // Publish Ray's log before submission: task records can be synchronised
-    // by `ox status` in another process while this invocation is following.
-    if args.executor == "ray" {
+    // Publish the log before a remote submission: another process can record
+    // the end of its jobs, during this invocation or long after it.
+    if remote_dag {
         event_log_file
             .publish()
             .context("failed to create event log file")?;
@@ -2178,7 +2334,6 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     };
 
     // Open state database for job persistence.
-    let state_db_path = oxymake_dir.join("state.db");
     let state_db = match ox_state::db::StateDb::open(&state_db_path) {
         Ok(db) => Some(db),
         Err(e) => {
@@ -2188,6 +2343,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             None
         }
     };
+    if slurm_dag && state_db.is_none() {
+        bail!(
+            "nothing was submitted: without {} a later 'ox run' or 'ox status' could not find the SLURM jobs again",
+            state_db_path.display()
+        );
+    }
     // Resolved once here and reused for the session row and for every
     // job_history row: the audit trail has to say which machine ran the
     // job, and both sites used to write the literal "localhost" (#12).
@@ -2209,12 +2370,29 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     if let Some(ref db) = state_db {
         // Begin audit-trail run record BEFORE registering jobs, because
         // jobs.run_id references runs(id) via foreign key.
-        register_run(db, &run_id, job_count, args.note.as_deref(), &metadata)?;
+        register_run(
+            db,
+            &run_id,
+            job_count - left_alone.len(),
+            args.note.as_deref(),
+            &metadata,
+        )?;
+        // Before the jobs: those SLURM still has move to this run, and must
+        // not be without the executor that has them.
+        if slurm_dag {
+            let address = args
+                .slurm_api
+                .as_deref()
+                .or_else(|| slurm_toml.and_then(|s| s.api_url.as_deref()));
+            db.record_dag_submission(&run_id, "slurm", address, to_run)
+                .context("nothing was submitted: could not record the run in state.db")?;
+        }
 
         let records: Vec<ox_state::db::JobRecord> = job_graph
             .topological_order()
             .unwrap_or_default()
             .iter()
+            .filter(|job_id| !left_alone.contains(**job_id))
             .filter_map(|job_id| {
                 job_graph
                     .get_job(job_id)
@@ -2233,7 +2411,20 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // run, a crashed peer) are reset so this run re-evaluates them;
         // rows owned by a live peer are kept for the claim protocol (ADR-012).
         let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-        if let Err(e) = db.reset_inactive_job_rows(&ids, lease_secs) {
+        let reset = db.reset_inactive_job_rows(&ids, lease_secs).and_then(|_| {
+            let to_run: Vec<String> = job_graph
+                .job_ids()
+                .into_iter()
+                .filter(|id| !scheduler_config.skip_jobs.contains(*id) && !live.contains_key(*id))
+                .map(|id| id.to_string())
+                .collect();
+            if remote_dag {
+                db.reset_rows_for_submission(&to_run, lease_secs)
+            } else {
+                db.forget_submissions(&to_run)
+            }
+        });
+        if let Err(e) = reset {
             eprintln!("warning: could not reset stale job rows in state.db: {e}");
         }
 
@@ -2322,8 +2513,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interrupted_outer = interrupted.clone();
     let mut remote_stop = None;
-    let remote_following =
-        args.follow && !mixed_slurm && matches!(args.executor.as_str(), "ray" | "slurm");
+    // Jobs SLURM accepted from this invocation, even when it then fails.
+    let slurm_accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote_following = args.follow && remote_dag;
     let result = rt.block_on(async {
         let interrupted = interrupted_outer;
         // Set up graceful shutdown: SIGINT (Ctrl+C) notifies the scheduler
@@ -2476,6 +2668,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             let peak_memory = Arc::clone(&job_peak_memory_bytes);
             let cpu_times = Arc::clone(&job_cpu_times_ms);
             let nodes = Arc::clone(&job_nodes);
+            let left_alone = left_alone.clone();
             bridge_handles.push(tokio::spawn(async move {
                 let db = match ox_state::db::StateDb::open(&db_path) {
                     Ok(db) => db,
@@ -2535,7 +2728,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 ref job_id,
                                 ref reason,
                             } => {
-                                if reason == "not selected" {
+                                if left_alone.contains(job_id) {
+                                    // Still with SLURM, for another run.
+                                } else if reason == "not selected" {
                                     let _ = db.exclude_job(job_id.as_str());
                                 } else {
                                     let _ = db.skip_job(job_id.as_str());
@@ -2640,7 +2835,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
         // Native remote DAG submission bypasses the scheduler's RunStarted.
         // Emit it once here, after every reporter has subscribed.
-        if args.executor == "ray" || (args.executor == "slurm" && !mixed_slurm) {
+        if remote_dag {
             event_bus.emit(Event::RunStarted {
                 total_jobs: job_count,
                 to_run,
@@ -2667,7 +2862,6 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 .await
             }
             "slurm" => {
-                let slurm_toml = workflow.executor_config.slurm.as_ref();
                 let slurm_config = SlurmConfig {
                     partition: args
                         .partition
@@ -2687,10 +2881,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         .clone()
                         .or_else(|| slurm_toml.and_then(|s| s.api_url.clone())),
                     token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
-                    staging_dir: slurm_toml
-                        .and_then(|s| s.staging_dir.as_ref())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("/tmp/oxymake-slurm")),
+                    staging_dir: slurm_staging.unwrap_or_default(),
                     extra_flags: slurm_toml
                         .map(|s| s.extra_flags.clone())
                         .unwrap_or_default(),
@@ -2737,31 +2928,57 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         .set_skip_jobs(scheduler_config.skip_jobs.clone())
                         .await;
 
+                    let db = state_db.as_ref().expect("checked before submission");
                     // Mark cached jobs as skipped in state.db before submission.
-                    if let Some(ref db) = state_db {
-                        record_skipped_jobs(db, &scheduler_config);
-                    }
+                    record_skipped_jobs(db, &scheduler_config, &left_alone);
+
+                    let failed = |message: String| {
+                        ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
+                            message,
+                        })
+                    };
+                    let recorder = ox_state::db::StateDb::open(&state_db_path)
+                        .map(std::sync::Mutex::new)
+                        .map_err(|e| failed(format!("state database unavailable: {e}")))?;
+                    let accepted = Arc::clone(&slurm_accepted);
+                    executor
+                        .set_submission_context(SubmissionContext {
+                            in_flight: live
+                                .iter()
+                                .map(|(id, job)| (id.clone(), job.slurm_job_id))
+                                .collect(),
+                            definitions: job_graph
+                                .job_ids()
+                                .into_iter()
+                                .filter(|id| !scheduler_config.skip_jobs.contains(*id))
+                                .filter_map(|id| job_graph.get_job(id))
+                                .map(|job| (job.id.clone(), job_definition(job)))
+                                .collect(),
+                            on_submitted: Some(Box::new(move |job| {
+                                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let db = recorder.lock().map_err(|e| e.to_string())?;
+                                db.record_submission(
+                                    job.job_id.as_str(),
+                                    &job.slurm_job_id.to_string(),
+                                    &job.log_path.to_string_lossy(),
+                                )
+                                .map_err(|e| e.to_string())
+                            })),
+                        })
+                        .await;
 
                     // DAG-level submission: submit uncached jobs via sbatch
                     // with --dependency=afterok chains for the DAG edges.
                     let dag_result = executor.submit_dag(&job_graph, &ctx).await.map_err(|e| {
-                        ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
-                            message: format!("SLURM DAG submission failed: {e}"),
-                        })
+                        let accepted = slurm_accepted.load(std::sync::atomic::Ordering::SeqCst);
+                        let rest = match accepted {
+                            0 => String::new(),
+                            n => format!(
+                                ". {n} job(s) had already been submitted and are not cancelled: run the same command again to submit the others, or 'ox cancel --all'"
+                            ),
+                        };
+                        failed(format!("SLURM DAG submission failed: {e}{rest}"))
                     })?;
-
-                    // Record DAG submission in state.db for `ox status` tracking.
-                    if let Some(ref db) = state_db {
-                        let _ = db.record_dag_submission(
-                            &dag_result.run_id,
-                            "slurm",
-                            None,
-                            dag_result.total_jobs - dag_result.skipped,
-                        );
-                        for (job_id_str, submission_id) in &dag_result.job_submissions {
-                            let _ = db.set_executor_submission_id(job_id_str, submission_id);
-                        }
-                    }
 
                     let active = dag_result.total_jobs - dag_result.skipped;
                     eprintln!(
@@ -2772,77 +2989,37 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         "  {} root jobs submitted, {} jobs pending on dependencies",
                         dag_result.submitted, dag_result.pending
                     );
+                    if !live.is_empty() {
+                        eprintln!(
+                            "  {} job(s) already with SLURM from an earlier run, not submitted again",
+                            live.len()
+                        );
+                    }
 
                     if args.follow {
                         eprintln!("Following execution progress…\n");
+                        let records = slurm_records::Follower::new(
+                            &executor,
+                            db,
+                            &dag_result,
+                            &job_graph,
+                            &event_bus,
+                            scheduler_cache.clone(),
+                        )
+                        .map_err(|e| failed(format!("cannot follow the SLURM jobs: {e:#}")))?;
                         let (result, stop) = remote_follow::follow(
                             FollowRequest {
                                 jobs: dag_result.job_submissions.keys().cloned().collect(),
                                 total: dag_result.total_jobs,
                                 skipped: dag_result.skipped,
                                 endpoint: &endpoint,
-                                policy: FollowPolicy::new(std::time::Duration::from_secs(5)),
+                                policy: FollowPolicy::new(slurm_records::MIN_INTERVAL),
                                 interrupted: &interrupted,
                                 shutdown: &shutdown,
                             },
-                            |job_id_str| {
-                                let executor = &executor;
-                                let state_db = &state_db;
-                                let session_id = &session_id;
-                                let job_durations = &job_durations;
-                                let job_peak_memory_bytes = &job_peak_memory_bytes;
-                                async move {
-                                    use ox_core::traits::executor::JobStatus;
-                                    let jid = JobId::from(job_id_str.as_str());
-                                    let (status, record) =
-                                        executor.poll_status_with_record(&jid).await?;
-                                    if let (Some(db), Some(sid)) = (&state_db, &session_id) {
-                                        match &status {
-                                            JobStatus::Completed
-                                            | JobStatus::Failed(_)
-                                            | JobStatus::Running => {
-                                                let _ = db.claim_job(&job_id_str, sid);
-                                            }
-                                            _ => {}
-                                        }
-                                        match &status {
-                                            JobStatus::Completed => {
-                                                let _ = db.complete_job(&job_id_str, sid, 0, "");
-                                            }
-                                            JobStatus::Failed(_) => {
-                                                let exit = record
-                                                    .as_ref()
-                                                    .map(|r| r.exit_code)
-                                                    .filter(|c| *c != 0)
-                                                    .unwrap_or(1);
-                                                let _ = db.fail_job(&job_id_str, sid, exit);
-                                            }
-                                            JobStatus::Cancelled => {
-                                                let _ = db.cancel_job_ids_for_session(
-                                                    std::slice::from_ref(&job_id_str),
-                                                    sid,
-                                                );
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-
-                                    if matches!(status, JobStatus::Completed)
-                                        && let Some(record) = record
-                                    {
-                                        job_durations.lock().await.insert(
-                                            job_id_str.clone(),
-                                            record.elapsed.as_millis() as u64,
-                                        );
-                                        if let Some(bytes) = record.peak_memory_bytes {
-                                            job_peak_memory_bytes
-                                                .lock()
-                                                .await
-                                                .insert(job_id_str, bytes);
-                                        }
-                                    }
-                                    Ok::<_, ox_exec_slurm::error::SlurmError>(status)
-                                }
+                            |job| {
+                                let records = &records;
+                                async move { records.poll(&job).await }
                             },
                             |line| eprintln!("{line}"),
                         )
@@ -2901,7 +3078,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
                 // Mark cached jobs as skipped in state.db before submission.
                 if let Some(ref db) = state_db {
-                    record_skipped_jobs(db, &scheduler_config);
+                    record_skipped_jobs(db, &scheduler_config, &left_alone);
                 }
 
                 // DAG-level submission: submit only uncached jobs to Ray.
@@ -3062,8 +3239,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // Call reporter.finish() to print the run summary to stderr.
         // Skip for fire-and-forget remote executors — their "0 succeeded"
         // result is misleading; the real summary is printed later (ox-x2jm).
-        let skip_reporter_finish =
-            (args.executor == "ray" || args.executor == "slurm") && !args.follow && !mixed_slurm;
+        let skip_reporter_finish = remote_dag && !args.follow;
         if !skip_reporter_finish && remote_stop.is_none()
             && let (Some(reporter), Ok(r)) = (&term_reporter, &sched_result) {
                 use ox_core::traits::reporter::{Reporter, RunSummary};
@@ -3190,8 +3366,15 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
     match result {
         Ok(sched_result) => {
-            // Finalise the audit-trail run record.
-            if let Some(ref db) = state_db
+            // Finalise the audit-trail run record. A SLURM run ends with its
+            // jobs, whichever `ox` command finds that they have ended.
+            if slurm_dag {
+                if let Some(ref db) = state_db
+                    && let Err(e) = slurm_records::close_runs(db)
+                {
+                    eprintln!("warning: could not close finished runs in state.db: {e:#}");
+                }
+            } else if let Some(ref db) = state_db
                 && (args.executor != "ray"
                     || args.follow
                     || sched_result.total_jobs == sched_result.skipped)
@@ -3232,17 +3415,16 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             }
 
             // Fire-and-forget remote executors: show "Submitted" not "Completed".
-            let is_fire_and_forget = (args.executor == "ray" || args.executor == "slurm")
-                && !args.follow
-                && !mixed_slurm;
+            let is_fire_and_forget = remote_dag && !args.follow;
 
             if is_fire_and_forget {
-                let submitted = sched_result.total_jobs - sched_result.skipped;
+                let submitted = sched_result.total_jobs - sched_result.skipped - live.len();
                 if args.json {
                     let summary = serde_json::json!({
                         "event": "run_submitted",
                         "executor": args.executor,
                         "submitted_jobs": submitted,
+                        "in_flight_jobs": live.len(),
                         "cached_jobs": sched_result.skipped,
                         "total_jobs": sched_result.total_jobs,
                     });
@@ -3306,8 +3488,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             // zeros that made an aborted run indistinguishable from an
             // empty one (#12). `runs` has no status column, so this is the
             // whole of the fix that the schema supports without a
-            // migration.
-            if let Some(ref db) = state_db {
+            // migration. A run that has jobs with SLURM ends with them.
+            let accepted = slurm_accepted.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(ref db) = state_db
+                && accepted == 0
+                && live.is_empty()
+            {
                 let (succeeded, failed, skipped) = db
                     .job_counts_for_run(&run_id)
                     .map(|c| (c.completed.saturating_sub(c.cached), c.failed, c.cached))
