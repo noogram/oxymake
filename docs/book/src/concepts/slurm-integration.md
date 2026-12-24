@@ -144,7 +144,12 @@ finish submitting to SLURM…`, then finds the jobs the first one submitted and
 submits none of them again. The lock is held by the operating system, so it is
 released whether the process exits, is killed, or dies. A filesystem that
 cannot lock — some network filesystems do not — is an error raised before
-anything is submitted.
+anything is submitted. Some mounts accept the lock but keep it to one host:
+Lustre with `localflock`, NFS with `nolock` or `local_lock`. `ox` cannot tell,
+so two login nodes could each submit the graph; there, start `ox` from one of
+them. [Validate on a Real
+Cluster](../cookbook/slurm-validation.md#8-two-login-nodes-at-once) has the
+check.
 
 **A submission refused half-way.** Sites cap how many jobs one user may submit.
 The jobs SLURM already accepted are recorded and keep running; the error says

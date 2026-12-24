@@ -10,7 +10,10 @@ to it.
 It is written for the shortest test queue of a site: five jobs, a few minutes
 of one node, nothing downloaded on a compute node.
 
-**Run once on:** _(to be filled in — cluster, SLURM version, date)_
+**Run on:** Jean Zay (IDRIS), SLURM 25.11.8, 2026-12-24, in the `qos_cpu-dev`
+queue, without the constraint of step 6. Two defects of `ox` came out of it: a
+job that `ox cancel` could not find, and a failed job without its node. Both are
+fixed, step 7 was run again after the fix, and the CI suite now checks them.
 
 
 ## What you need
@@ -203,11 +206,34 @@ Both are `CANCELLED`; a real `sacct` spells it `CANCELLED by <uid>`. `ox
 cancel` calls `scancel` before it touches its own state, so if `scancel` fails
 the command fails and nothing is recorded as cancelled.
 
-### 8. Clean up
+### 8. Two login nodes at once
+
+Skip this step if a project is only ever driven from one host. A lock file in
+`.oxymake/` keeps two `ox run` from submitting the same jobs, and whether it
+holds between two hosts depends on how the filesystem is mounted. Start both at
+the same second, from a directory with no history:
 
 ```bash
-ox cancel --all
-rm -rf .oxymake data *.txt
+mkdir two-hosts && cp Oxymakefile.toml two-hosts/ && cd two-hosts
+at=$(( $(date +%s) + 15 ))
+go="cd $PWD; while [ \$(date +%s) -lt $at ]; do sleep 0.1; done; ox run sum.txt --executor slurm"
+ssh -n <another login node> "bash -lc '$go'" > other.log 2>&1 &
+bash -lc "$go" > here.log 2>&1; wait
+grep -h -e Waiting -e Submitted here.log other.log
+```
+
+One of them says `Waiting for another 'ox' process to finish submitting to
+SLURM…`, then `Submitted: 0 job(s) to slurm`; the other says `Submitted: 5
+job(s) to slurm`. Two lines with `5` mean that the lock does not cross hosts:
+cancel the ten jobs with `scancel`, and start `ox` from one login node only. A
+`5` and a `0` without the `Waiting` line mean that the two did not overlap: run
+the step again.
+
+### 9. Clean up
+
+```bash
+ox cancel --all                      # and once in two-hosts/
+rm -rf .oxymake data *.txt two-hosts
 ```
 
 
