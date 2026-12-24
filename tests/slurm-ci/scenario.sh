@@ -172,9 +172,8 @@ project() {
         echo "extra_flags = [\"--constraint=$FEATURE\"]"
         if [ "$rest" = rest ]; then
             echo "api_url = \"$REST_URL\""
-            # `scontrol token` prints SLURM_JWT=<token>, and token_cmd's output
-            # becomes the header value as it stands: the prefix has to go.
-            echo "token_cmd = \"scontrol token lifespan=3600 | sed 's/^SLURM_JWT=//'\""
+            # As the guide gives it: it prints SLURM_JWT=<token>.
+            echo 'token_cmd = "scontrol token lifespan=3600"'
         fi
         echo
     } > "$dir/Oxymakefile.toml"
@@ -404,6 +403,7 @@ boom_job=$(job_named "$before_fail" boom || true)
 dep_job=$(job_named "$before_fail" after_boom || true)
 until_true 180 queue_empty || echo "   the failing graph was still in flight after 180 s"
 says=$(units_say "$FAIL")
+boom_node=$(jqr "$(status_json "$FAIL")" '.units[]? | select(.job_id == "boom") | .node // empty')
 
 if [ -z "$boom_job" ]; then
     ko failed-job-reported "the failing job was never submitted: $(tail -3 "$FAIL/run.log" | tr '\n' ' ')"
@@ -411,6 +411,14 @@ elif is_state "$boom_job" FAILED && [[ " $says " == *" boom=failed "* ]]; then
     ok failed-job-reported
 else
     ko failed-job-reported "SLURM says '$(state_of "$boom_job" || echo nothing)' for job $boom_job, ox says '$says'"
+fi
+if [ -z "$boom_job" ]; then
+    ko failed-job-has-its-node "the failing job was never submitted"
+elif [ -n "$boom_node" ] &&
+    [ "$boom_node" = "$(sacct -X -n -P -j "$boom_job" -o NodeList | head -1)" ]; then
+    ok failed-job-has-its-node
+else
+    ko failed-job-has-its-node "ox says node '$boom_node' for job $boom_job"
 fi
 if [ -z "$dep_job" ]; then
     ko dependent-cancelled-by-slurm "the dependent was never submitted"
@@ -451,6 +459,15 @@ project "$CANCEL"
 cat >> "$CANCEL/Oxymakefile.toml" <<'TOML'
 [config]
 samples = ["a", "b", "c", "d"]
+
+# What a run without a target would build. The jobs cancelled below are outside
+# it, as any job submitted through an explicit target may be.
+[rule.all]
+input = ["something-else.txt"]
+
+[rule.something_else]
+output = ["something-else.txt"]
+shell = "touch {output}"
 
 [rule.hold]
 output = ["hold/{sample}.txt"]
