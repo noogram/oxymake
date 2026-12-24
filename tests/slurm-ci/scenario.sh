@@ -214,13 +214,14 @@ GRAPH_RUN=$(jqr "$(status_json "$GRAPH")" '.run_id // empty')
 
 if [ "$graph_rc" -ne 0 ] || [ "$graph_count" -ne 5 ]; then
     ko detached-submission \
-        "ox run exited $graph_rc and put $graph_count job(s) in accounting, expected 0 and the 5 of the graph: $(tail -3 "$GRAPH/run.log" | tr '\n' ' ')"
+        "ox run exited $graph_rc (expected 0) and put $graph_count of the graph's 5 jobs in accounting: $(tail -3 "$GRAPH/run.log" | tr '\n' ' ')"
     ko status-agrees-with-slurm "nothing was submitted to read back"
 else
     ok detached-submission
     # No ox process is left: what follows comes from SLURM through ox status.
     seen=''
     disagreement=''
+    missing=' pending running completed'
     for _ in $(seq 60); do
         json=$(status_json "$GRAPH")
         pairs=$(jqr "$json" '.units[]? | select(.submission_id != null) | "\(.submission_id) \(.state)"')
@@ -246,28 +247,22 @@ else
             fi
         done <<< "$pairs"
         [ -n "$disagreement" ] && break
-        seen=$(printf '%s\n%s' "$seen" "$(jqr "$json" '.units[]?.state')" | sort -u | grep -v '^$' | tr '\n' ' ')
-        case "$seen" in
-            *pending*)
-                case "$seen" in
-                    *running*)
-                        case "$seen" in *completed*) break ;; esac
-                        ;;
-                esac
-                ;;
-        esac
+        seen=$(printf '%s\n%s' "$seen" "$(jqr "$json" '.units[]?.state')" |
+            sort -u | grep -v '^$' | tr '\n' ' ')
+        missing=''
+        for want in pending running completed; do
+            case " $seen" in *" $want "*) ;; *) missing="$missing $want" ;; esac
+        done
+        [ -z "$missing" ] && break
         sleep 3
     done
     if [ -n "$disagreement" ]; then
         ko status-agrees-with-slurm "$disagreement"
+    elif [ -z "$missing" ]; then
+        ok status-agrees-with-slurm
     else
-        case "$seen" in
-            *pending*running*completed* | *completed*pending*running* | *pending*completed*running* | *completed*running*pending* | *running*completed*pending* | *running*pending*completed*)
-                ok status-agrees-with-slurm
-                ;;
-            *) ko status-agrees-with-slurm \
-                "ox status never showed a pending, a running and a completed job together; it showed: $seen" ;;
-        esac
+        ko status-agrees-with-slurm \
+            "ox status never showed a$missing job; it showed: $seen"
     fi
 fi
 
@@ -632,8 +627,7 @@ else
     until_true 240 is_over "$TIMEOUT_JOB" || echo "   it had not ended after 240 s"
     timeout_state=$(state_of "$TIMEOUT_JOB" || echo unknown)
     json=$(status_json "$TIMEOUT_DIR")
-    ox_says=$(jqr "$json" '[.units[]? | select(.submission_id == '"$TIMEOUT_JOB"')][0].state // empty')
-    [ -n "$ox_says" ] || ox_says=$(jqr "$json" '.units[0].state // empty')
+    ox_says=$(jqr "$json" '[.units[]? | select((.submission_id // "" | tostring) == "'"$TIMEOUT_JOB"'")][0].state // empty')
     case "$timeout_state" in
         TIMEOUT*)
             if [ "$ox_says" = failed ]; then
