@@ -170,7 +170,7 @@ proptest! {
         program in program_strategy(),
     ) {
         let (_dir, _path, db, session) = fresh_db();
-        let mut model = vec![JobState::Pending; JOB_COUNT];
+        let mut model = [JobState::Pending; JOB_COUNT];
         // Track every state each job has visited, so we can assert that once
         // a job enters a terminal state it never leaves it.
         let mut history: Vec<Vec<JobState>> = (0..JOB_COUNT)
@@ -188,7 +188,7 @@ proptest! {
                 Op::Fail => db.fail_job(&id, &session, 1).unwrap(),
                 Op::Skip => db.skip_job(&id).unwrap(),
                 Op::Cancel => {
-                    let cancelled = db.cancel_job_ids(&[id.clone()]).unwrap();
+                    let cancelled = db.cancel_job_ids(std::slice::from_ref(&id)).unwrap();
                     !cancelled.is_empty()
                 }
             };

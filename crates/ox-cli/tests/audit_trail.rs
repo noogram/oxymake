@@ -140,7 +140,9 @@ fn job_history_records_the_cache_key_components() {
     run(&dir, &oxymakefile);
 
     let conn = open_db(&dir);
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = conn
+    /// Rule name, input hashes, output hashes, provenance.
+    type Provenance = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Provenance> = conn
         .prepare(
             "SELECT rule_name, input_hashes, output_hashes, artifact_provenance_json
              FROM job_history ORDER BY rule_name",

@@ -864,7 +864,11 @@ mod tests {
         let output = f.root.join("x".repeat(231));
         assert!(
             f.session
-                .restore_files(&[output.clone()], &[hash.clone()], true)
+                .restore_files(
+                    std::slice::from_ref(&output),
+                    std::slice::from_ref(&hash),
+                    true
+                )
                 .await
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"first");
@@ -873,7 +877,7 @@ mod tests {
         let valid_name = blocked_parent.join("x".repeat(231));
         assert!(
             !f.session
-                .restore_files(&[valid_name], &[hash.clone()], true)
+                .restore_files(&[valid_name], std::slice::from_ref(&hash), true)
                 .await
         );
         assert!(

@@ -908,6 +908,7 @@ mod tests {
             .unwrap();
         assert_eq!(version, LATEST_VERSION);
 
+        #[allow(clippy::type_complexity)]
         let (id, name, run_id, rule, job, status, decided_by): (
             i64,
             String,
