@@ -785,9 +785,17 @@ impl Executor for SlurmExecutor {
         } else {
             "sbatch --dependency chains"
         };
+        // A job an earlier run left with SLURM is adopted, not submitted:
+        // counting it here would report work this run does not do.
+        let adopted_count = topo_order
+            .iter()
+            .filter(|id| !skip_jobs.contains(id) && context.in_flight.contains_key(*id))
+            .count();
         self.emit_message(format!(
             "Submitting DAG with {} active jobs ({} cached, {} total) via {mode_label}",
-            active_count, skipped_count, total_jobs
+            active_count - adopted_count,
+            skipped_count,
+            total_jobs
         ));
 
         let mut warned = HashSet::new();

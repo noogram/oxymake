@@ -1800,3 +1800,209 @@ fn accounting_reaches_job_history_without_a_live_process() {
     assert_eq!(row["peak_mem_mb"], 2, "{row}");
     assert_eq!(row["executor"], "slurm", "{row}");
 }
+
+// --------------------------------------------------------------------------
+// Environments, counts and the behaviours nothing kept from regressing
+// --------------------------------------------------------------------------
+
+/// A `uv` environment with a requirements file is installed by the job script
+/// without a virtual environment to install it into, so the rule's command
+/// does not run in the environment the cache key names. The job may well
+/// succeed; its outputs are still not cached (#67, #73).
+#[test]
+fn a_uv_requirements_environment_is_not_cached() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+[rule.plain]
+input = ["in.txt"]
+output = ["plain.txt"]
+shell = "cat in.txt > plain.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "numpy\n");
+    // The install the script runs must succeed: this test is about caching a
+    // job that completed, not about a job that died installing.
+    fake.stub("uv", "exit 0");
+    fake.flag("auto_run", true);
+    // Executor messages are behind -vv.
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "plain.txt",
+        "--executor",
+        "slurm",
+        "--follow",
+        "-vv",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    assert!(
+        stderr(&output).contains("uv requirements"),
+        "the unapplied environment was not named: {}",
+        stderr(&output)
+    );
+    fake.flag("auto_run", false);
+
+    let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let submitted = summary(&again.stdout);
+    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
+    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
+}
+
+/// A run that adopts a job SLURM already has reports the jobs it submitted
+/// itself, the same number on stderr as on stdout (#67).
+#[test]
+fn an_adopted_job_is_not_counted_as_submitted() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let first = submit(&fake, &["a.txt"]);
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    let output = fake.output(&["run", "b.txt", "--executor", "slurm", "-vv"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        summary.contains("Submitted: 1 job(s) to slurm (0 cached, 2 total)"),
+        "{summary}"
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("DAG submitted to SLURM: 1 active jobs"),
+        "stderr counts the adopted job as submitted: {message}"
+    );
+    assert!(
+        message.contains("Submitting DAG with 1 active jobs"),
+        "the executor counts the adopted job as submitted: {message}"
+    );
+}
+
+/// A project whose path contains a space, end to end: quoting is in the
+/// generated script, the recorded paths and `ox logs` alike (#68).
+#[test]
+fn a_project_path_with_a_space_runs_end_to_end() {
+    let fake = Fake::in_directory(
+        "p dir",
+        &workflow(
+            None,
+            r#"[rule.a]
+input = ["in file.txt"]
+output = ["out dir/a.txt"]
+shell = "echo copying; mkdir -p 'out dir'; cat 'in file.txt' > 'out dir/a.txt'"
+"#,
+        ),
+    );
+    fake.write("in file.txt", "seed");
+
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    let status = fake.output(&["status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    assert_eq!(
+        fs::read_to_string(fake.at("out dir/a.txt")).unwrap(),
+        "seed"
+    );
+
+    let logs = fake.output(&["logs", "a"]);
+    assert!(logs.status.success(), "{}", stderr(&logs));
+    assert!(
+        String::from_utf8_lossy(&logs.stdout).contains("copying"),
+        "ox logs did not read the job's output: {}",
+        String::from_utf8_lossy(&logs.stdout)
+    );
+
+    let again = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(
+        reported_cached(&again.stdout, "a"),
+        "the completed job was not a cache hit: {}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+    assert_eq!(fake.calls("sbatch").len(), 1, "{:?}", fake.calls("sbatch"));
+}
+
+/// SLURM requeues a job, so its script runs twice under one submission. The
+/// record of the first start is what the cache compares against: unchanged
+/// inputs are a cache hit (#67).
+#[test]
+fn a_requeued_job_is_cached_when_its_input_did_not_change() {
+    let fake = requeued(false);
+    require_cache_hit(&fake);
+    assert_eq!(fake.calls("sbatch").len(), 1, "{:?}", fake.calls("sbatch"));
+}
+
+/// And an input changed between the two attempts is submitted again: what the
+/// job recorded at its first start no longer describes the files.
+#[test]
+fn a_requeued_job_is_submitted_again_when_its_input_changed() {
+    let fake = requeued(true);
+    let again = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(summary(&again.stdout)["submitted_jobs"], 1);
+    assert_eq!(fake.calls("sbatch").len(), 2, "{:?}", fake.calls("sbatch"));
+}
+
+/// A submission SLURM accepted and state.db could not record is not counted
+/// among the jobs a later run would find: nothing reaches it but the `scancel`
+/// the error names, and saying otherwise would send the user to a command that
+/// submits the job a second time (#67).
+#[test]
+fn a_submission_state_db_cannot_record_is_not_counted() {
+    let fake = one_rule(None);
+    fake.flag("hold", true);
+
+    let mut run = fake.spawn(&["run", "--executor", "slurm"], "run");
+    assert!(
+        fake.wait_for(|| !fake.calls("sbatch").is_empty()),
+        "the run never reached sbatch: {}",
+        fake.log("run")
+    );
+    // Refuse the write the run is about to make, now that SLURM has accepted
+    // the job: there is no other way to lose a submission SLURM holds.
+    fake.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_submission
+             BEFORE UPDATE OF executor_submission_id ON jobs
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    fake.flag("release", true);
+
+    let status = ended(&mut run, "the run");
+    let message = fake.log("run");
+    assert!(!status.success(), "{message}");
+    assert!(message.contains("could not be recorded"), "{message}");
+    assert!(
+        message.contains(&format!("scancel {FIRST_ID}")),
+        "the only way to reach the job is not named: {message}"
+    );
+    assert!(
+        !message.contains("had already been submitted"),
+        "a job state.db does not hold was counted as submitted: {message}"
+    );
+}
+
+/// Run one submission twice, as a requeue does, optionally changing the input
+/// between the two attempts.
+fn requeued(change_input: bool) -> Fake {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.run_job(jobs["a"]);
+    if change_input {
+        fake.write("in.txt", "other");
+    }
+    // What SLURM does to a requeued job: the same allocation starts again.
+    fake.set_state(jobs["a"], "PENDING");
+    fake.run_job(jobs["a"]);
+    let status = fake.output(&["status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    fake
+}
