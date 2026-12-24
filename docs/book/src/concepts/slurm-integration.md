@@ -538,10 +538,10 @@ shared by hundreds of users should not be asked every few seconds about a job
 that runs for ten hours. As each job ends, `--follow` records what a completed
 job computed in the cache.
 
-The executor still writes `meta.json` in `<staging_dir>/<run-id>/` with the job
-mapping. Nothing requires it: `ox status` reads the executor and the submission
-IDs from `state.db`, and only falls back to `.oxymake/runs/<run-id>/meta.json`
-for a run with no record there.
+The executor still writes `meta.json` in `<staging_dir>/<run-id>/`, with the run
+ID and the job counts. Nothing requires it: `ox status` reads the executor and
+the submission IDs from `state.db`, and only falls back to
+`.oxymake/runs/<run-id>/meta.json` for a run with no record there.
 
 
 ## Resource Mapping
