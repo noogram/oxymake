@@ -147,7 +147,9 @@ project() {
         echo "extra_flags = [\"--constraint=$FEATURE\"]"
         if [ "$rest" = rest ]; then
             echo "api_url = \"$REST_URL\""
-            echo 'token_cmd = "scontrol token lifespan=3600"'
+            # `scontrol token` prints SLURM_JWT=<token>, and token_cmd's output
+            # becomes the header value as it stands: the prefix has to go.
+            echo "token_cmd = \"scontrol token lifespan=3600 | sed 's/^SLURM_JWT=//'\""
         fi
         echo
     } > "$dir/Oxymakefile.toml"

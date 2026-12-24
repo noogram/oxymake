@@ -222,5 +222,10 @@ rm -rf .oxymake data *.txt
 - `slurmrestd` submissions carry none of a rule's CPU, memory or time
   ([#70](https://github.com/noogram/oxymake/issues/70)): with `--slurm-api`, a
   job gets the partition's defaults. Steps 5 and 6 above assume `sbatch`.
+  If you do try `--slurm-api`, note that `token_cmd`'s output becomes the
+  `X-SLURM-USER-TOKEN` header as it stands, while `scontrol token` prints
+  `SLURM_JWT=<token>`: write
+  `token_cmd = "scontrol token lifespan=3600 | sed 's/^SLURM_JWT=//'"`, or put
+  the bare token in `SLURM_JWT` and leave `token_cmd` out.
 - Enforced cgroup limits. The CI cluster runs without cgroups, so a rule's
   `mem_mb` is recorded and scheduled on, never enforced there.
