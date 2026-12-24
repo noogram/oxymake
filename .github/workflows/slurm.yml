@@ -56,7 +56,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             slurm-wlm slurm-wlm-jwt-plugin slurmdbd slurmrestd \
             mariadb-server munge jq
-          sinfo -V
+          # Not `sinfo -V`: with no slurm.conf yet it goes looking for a
+          # configuration source and exits before printing anything.
+          dpkg-query -W -f '${Version}\n' slurm-wlm slurmrestd
 
       - name: Build ox from the branch
         if: inputs.release == ''
