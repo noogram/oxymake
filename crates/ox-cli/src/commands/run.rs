@@ -38,6 +38,7 @@ use ox_plan::critical_path::CriticalPathPass;
 use super::common;
 use super::remote_follow::{self, FollowPolicy, FollowRequest, FollowStop};
 use super::slurm_records::{self, EarlierJobs};
+use super::submit_lock;
 
 /// Parse one CLI label without interpreting its value or reading the environment.
 fn parse_metadata(value: &str) -> std::result::Result<(String, String), String> {
@@ -1899,6 +1900,14 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let cache_validation =
         common::resolve_cache_validation(args.cache_validation.as_deref(), &workflow)?;
 
+    // Two submissions of one graph must not overlap: each would read state.db
+    // before the other recorded a submission, and submit every job again.
+    // Taken before SLURM is asked what it still has, released once the whole
+    // graph is submitted.
+    let mut submit_lock = (args.executor == "slurm")
+        .then(|| submit_lock::SubmitLock::take(&oxymake_dir))
+        .transpose()?;
+
     // Jobs submitted to SLURM outlive the `ox` process that submitted them:
     // learn what became of them before deciding what to run.
     let state_db_path = oxymake_dir.join("state.db");
@@ -2907,6 +2916,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         local_executor(&args, &event_bus),
                         &job_graph,
                     );
+                    // The scheduler submits as it goes and lives as long as
+                    // the run: holding the lock would block every other `ox`.
+                    drop(submit_lock.take());
                     scheduler::run_scheduler_with_claims(
                         &job_graph,
                         Arc::new(executor),
@@ -2955,14 +2967,18 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 .map(|job| (job.id.clone(), job_definition(job)))
                                 .collect(),
                             on_submitted: Some(Box::new(move |job| {
-                                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let db = recorder.lock().map_err(|e| e.to_string())?;
                                 db.record_submission(
                                     job.job_id.as_str(),
                                     &job.slurm_job_id.to_string(),
                                     &job.log_path.to_string_lossy(),
                                 )
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| e.to_string())?;
+                                // Counted only now: a job state.db does not
+                                // hold cannot be run again or cancelled, and
+                                // the message below tells the user which it is.
+                                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Ok(())
                             })),
                         })
                         .await;
@@ -2980,7 +2996,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         failed(format!("SLURM DAG submission failed: {e}{rest}"))
                     })?;
 
-                    let active = dag_result.total_jobs - dag_result.skipped;
+                    // The whole graph is with SLURM: another `ox` may submit.
+                    drop(submit_lock.take());
+
+                    // The jobs this run submitted, as the summary on stdout
+                    // counts them: an adopted job was submitted by another run.
+                    let active = dag_result.total_jobs - dag_result.skipped - live.len();
                     eprintln!(
                         "DAG submitted to SLURM: {} active jobs ({} cached, {} total, run_id: {})",
                         active, dag_result.skipped, dag_result.total_jobs, dag_result.run_id

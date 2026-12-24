@@ -16,7 +16,7 @@ use ox_core::job_graph::JobGraph;
 use ox_core::model::{JobId, OutputRef};
 use ox_core::resolver::ResolveRequest;
 
-use super::{common, slurm_records};
+use super::{common, slurm_records, submit_lock};
 
 // ---------------------------------------------------------------------------
 // Args
@@ -64,6 +64,11 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     if !db_path.exists() {
         anyhow::bail!("No OxyMake state found. Run 'ox run' first.");
     }
+
+    // A job submitted while this command works would be left with SLURM while
+    // its row said `cancelled`: wait for a submission in progress to finish
+    // before reading state.db at all.
+    let _submitting = submit_lock::SubmitLock::take(Path::new(".oxymake"))?;
 
     let db = ox_state::db::StateDb::open(db_path).context("failed to open state database")?;
 

@@ -12,7 +12,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -25,6 +26,8 @@ const LIMIT: Duration = Duration::from_secs(60);
 const FIRST_ID: u32 = 1001;
 /// A job held open while a test works must still not hold the test for ever.
 const NODE_LIMIT: Duration = Duration::from_secs(180);
+/// What an `ox` process prints while another one holds the submission lock.
+const WAITING_TO_SUBMIT: &str = "to finish submitting to SLURM";
 
 struct Fake {
     /// Kept for its lifetime; paths go through `root`.
@@ -43,8 +46,26 @@ fn write_script(path: &Path, body: &str) {
 impl Fake {
     /// A project with the fake SLURM on its own `PATH`.
     fn new(workflow: &str) -> Self {
+        Self::nested(None, workflow)
+    }
+
+    /// The same, in a sub-directory of the temporary root: a test can then
+    /// give the project a name with a space in it.
+    fn in_directory(name: &str, workflow: &str) -> Self {
+        Self::nested(Some(name), workflow)
+    }
+
+    fn nested(name: Option<&str>, workflow: &str) -> Self {
         let dir = TempDir::new().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = match name {
+            Some(name) => {
+                let root = dir.path().join(name);
+                fs::create_dir_all(&root).unwrap();
+                root
+            }
+            None => dir.path().to_path_buf(),
+        };
+        let root = root.canonicalize().unwrap();
         let bin = root.join("bin");
         let control = root.join("slurm");
         fs::create_dir_all(&bin).unwrap();
@@ -81,6 +102,59 @@ impl Fake {
 
     fn at(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
+    }
+
+    /// Add one more program to the fake's `PATH`, for what a job script runs.
+    fn stub(&self, name: &str, body: &str) {
+        write_script(
+            &self.at(&format!("bin/{name}")),
+            &format!("#!/bin/bash\n{body}"),
+        );
+    }
+
+    /// Start `ox` without waiting for it, its output kept in `<name>.log`.
+    /// Two `ox` processes have to overlap to show what a lock is for.
+    fn spawn(&self, args: &[&str], name: &str) -> Child {
+        let log = fs::File::create(self.at(&format!("{name}.log"))).unwrap();
+        StdCommand::new(env!("CARGO_BIN_EXE_ox"))
+            .args(args)
+            .current_dir(&self.root)
+            .env("PATH", &self.path)
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap()
+    }
+
+    /// What a spawned `ox` has printed so far.
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.at(&format!("{name}.log"))).unwrap_or_default()
+    }
+
+    /// Wait for `reached`, which a concurrent `ox` brings about. A test that
+    /// waits for ever is a defect of its own, so the wait is bounded and the
+    /// caller decides what an exhausted bound means.
+    fn wait_for(&self, reached: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + LIMIT;
+        while Instant::now() < deadline {
+            if reached() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The submission SLURM accepted for `job`, as state.db holds it: its
+    /// SLURM job ID, the log it writes and the run that owns it.
+    fn submission_row(&self, job: &str) -> (Option<String>, Option<String>, Option<String>) {
+        self.db()
+            .query_row(
+                "SELECT executor_submission_id, log_path, run_id FROM jobs WHERE id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
     }
 
     /// An `ox` invocation in the project, with the fake SLURM on its `PATH`.
@@ -304,6 +378,21 @@ fn finished(output: std::process::Output) -> std::process::Output {
     output
 }
 
+/// Wait for a spawned `ox` to end on its own. A lock that is never released
+/// must fail a test, not hold it for ever.
+fn ended(child: &mut Child, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + LIMIT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{what} did not end on its own within {LIMIT:?}");
+}
+
 fn stderr(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
@@ -326,6 +415,16 @@ fi
 if [ -e "$F/limit" ] && [ "$(ls "$F/jobs" | wc -l)" -ge "$(cat "$F/limit")" ]; then
     echo "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy" >&2
     exit 1
+fi
+# Hold the submission open until the test releases it, so a second `ox` can
+# start while this one is between its first sbatch and its last. Bounded: a
+# killed `ox` must not leave this script spinning for ever.
+if [ -e "$F/hold" ]; then
+    waited=0
+    while [ ! -e "$F/release" ] && [ "$waited" -lt 2400 ]; do
+        sleep 0.05
+        waited=$((waited + 1))
+    done
 fi
 for argument do script="$argument"; done
 id=$(cat "$F/next_id")
@@ -1156,38 +1255,188 @@ shell = "cat in.txt > c.txt"
 // The rules the tables do not reach
 // --------------------------------------------------------------------------
 
-/// Rule 1: when SLURM cannot say whether it still has a job of the graph,
-/// `ox run --executor slurm` submits nothing; another executor only warns.
+/// Rule 1: when SLURM cannot say whether it still has a job of the graph, no
+/// run touches those jobs, whatever executor it asks for. The error names the
+/// jobs and the way out for a project that left the cluster behind.
 #[test]
 fn an_unreadable_controller_stops_a_slurm_run() {
-    let fake = one_rule(None);
-    submit(&fake, &[]);
-    fake.flag("down", true);
-
-    let output = fake.output(&["run", "--executor", "slurm"]);
-    assert!(!output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("nothing was submitted"),
-        "{}",
-        stderr(&output)
+    let refused = refused_while_slurm_is_down(&["run", "--executor", "slurm"]);
+    assert_eq!(
+        refused.calls("sbatch").len(),
+        1,
+        "a second job was submitted"
     );
-    assert_eq!(fake.calls("sbatch").len(), 1, "a second job was submitted");
 }
 
 #[test]
-fn an_unreadable_controller_only_warns_another_executor() {
+fn an_unreadable_controller_stops_another_executor() {
+    let refused = refused_while_slurm_is_down(&["run"]);
+    assert!(
+        !refused.at("a.txt").exists(),
+        "the local run wrote the output of a job SLURM may still have"
+    );
+}
+
+/// Submit one job, make SLURM unreadable, and require that `args` changes
+/// nothing: not the files, and not the record of the submission.
+fn refused_while_slurm_is_down(args: &[&str]) -> Fake {
     let fake = one_rule(None);
-    submit(&fake, &[]);
+    let jobs = submit(&fake, &[]);
+    let before = fake.submission_row("a");
     fake.flag("down", true);
 
-    let output = fake.output(&["run"]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    let output = fake.output(args);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let message = stderr(&output);
+    assert!(message.contains("nothing was run"), "{message}");
     assert!(
-        stderr(&output).contains("warning: SLURM did not say"),
-        "{}",
-        stderr(&output)
+        message.contains("1 job(s) submitted earlier (a)"),
+        "{message}"
     );
+    assert!(
+        message.contains("ox clean --state-only --force"),
+        "the way out is not named: {message}"
+    );
+    assert_eq!(
+        fake.submission_row("a"),
+        before,
+        "the record of the submission was changed"
+    );
+
+    // What the record is for: with SLURM answering again, every command that
+    // looks for the job finds it.
+    fake.flag("down", false);
+    let status = json(&fake.output(&["status", "--json"]).stdout);
+    assert_eq!(status["jobs"]["pending"], 1, "{status}");
+
+    let adopted = fake.output(&["run", "--executor", "slurm", "--json"]);
+    assert!(adopted.status.success(), "{}", stderr(&adopted));
+    assert_eq!(summary(&adopted.stdout)["in_flight_jobs"], 1);
+
+    let cancelled = fake.output(&["cancel", "--all", "--json"]);
+    assert!(cancelled.status.success(), "{}", stderr(&cancelled));
+    assert_eq!(json(&cancelled.stdout)["slurm_cancelled"], 1);
+    assert_eq!(fake.state(jobs["a"]), "CANCELLED by 1000");
+    fake
+}
+
+/// `ox clean` does not forget a job SLURM has not finished with (#67).
+#[test]
+fn clean_refuses_to_forget_a_job_slurm_still_has() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    let before = fake.submission_row("a");
+
+    let refused = fake.output(&["clean", "--state-only", "--yes"]);
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    let message = stderr(&refused);
+    assert!(
+        message.contains("submitted to SLURM") && message.contains("(a)"),
+        "the jobs are not named: {message}"
+    );
+    assert!(
+        message.contains("ox status") && message.contains("ox cancel"),
+        "the commands that reach them are not named: {message}"
+    );
+    assert_eq!(fake.submission_row("a"), before, "the row was changed");
+    // Nothing was asked of SLURM to decide this.
+    assert!(fake.calls("sacct").is_empty(), "{:?}", fake.calls("sacct"));
+    assert!(
+        fake.calls("squeue").is_empty(),
+        "{:?}",
+        fake.calls("squeue")
+    );
+    assert_eq!(fake.state(jobs["a"]), "PENDING");
+}
+
+/// And with `--force` it does, which is how a copy of a project that no longer
+/// belongs to the cluster runs again.
+#[test]
+fn clean_forgets_them_with_force_and_the_next_run_works() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+
+    let forced = fake.output(&["clean", "--state-only", "--yes", "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert!(fake.submissions().is_empty(), "{:?}", fake.submissions());
+
+    fake.flag("down", true);
+    let local = fake.output(&["run"]);
+    assert!(local.status.success(), "{}", stderr(&local));
     assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+}
+
+/// A second submission of the same graph waits for the first and finds its
+/// jobs, instead of submitting every job a second time (#67).
+#[test]
+fn two_runs_at_once_submit_each_job_once() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    fake.flag("hold", true);
+
+    let mut first = fake.spawn(&["run", "b.txt", "--executor", "slurm"], "first");
+    assert!(
+        fake.wait_for(|| !fake.calls("sbatch").is_empty()),
+        "the first run never reached sbatch: {}",
+        fake.log("first")
+    );
+    let mut second = fake.spawn(&["run", "b.txt", "--executor", "slurm"], "second");
+    // Either it waits for the first run (what point 3 asks for) or it submits
+    // alongside it (the defect); both are reached before the release.
+    fake.wait_for(|| {
+        fake.log("second").contains(WAITING_TO_SUBMIT) || fake.calls("sbatch").len() > 1
+    });
+    fake.flag("release", true);
+
+    let first = ended(&mut first, "the first run");
+    let second = ended(&mut second, "the second run");
+    assert!(first.success(), "first run: {}", fake.log("first"));
+    assert!(second.success(), "second run: {}", fake.log("second"));
+    assert!(
+        fake.log("second").contains(WAITING_TO_SUBMIT),
+        "the second run did not wait: {}",
+        fake.log("second")
+    );
+
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 2, "each job was submitted twice: {calls:?}");
+    let jobs = fake.submissions();
+    assert_eq!(jobs["a"], FIRST_ID, "{jobs:?}");
+    assert_eq!(jobs["b"], FIRST_ID + 1, "{jobs:?}");
+}
+
+/// And a cancellation that arrives during a submission reaches the jobs that
+/// submission is making, instead of marking rows SLURM still owns.
+#[test]
+fn a_cancellation_during_a_submission_leaves_no_job_with_slurm() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    fake.flag("hold", true);
+
+    let mut run = fake.spawn(&["run", "b.txt", "--executor", "slurm"], "run");
+    assert!(
+        fake.wait_for(|| !fake.calls("sbatch").is_empty()),
+        "the run never reached sbatch: {}",
+        fake.log("run")
+    );
+    let mut cancel = fake.spawn(&["cancel", "--all"], "cancel");
+    fake.wait_for(|| {
+        fake.log("cancel").contains(WAITING_TO_SUBMIT) || !fake.calls("scancel").is_empty()
+    });
+    fake.flag("release", true);
+
+    let run = ended(&mut run, "the run");
+    let cancel = ended(&mut cancel, "the cancellation");
+    assert!(run.success(), "run: {}", fake.log("run"));
+    assert!(cancel.success(), "cancel: {}", fake.log("cancel"));
+    for id in [FIRST_ID, FIRST_ID + 1] {
+        assert_eq!(
+            fake.state(id),
+            "CANCELLED by 1000",
+            "SLURM job {id} was left running while state.db called it cancelled: {}",
+            fake.log("cancel")
+        );
+    }
 }
 
 /// Rule 5: for a named run with jobs in flight an unreadable SLURM is an

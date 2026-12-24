@@ -35,6 +35,7 @@ mod slurm_records;
 mod snapshot;
 mod status;
 mod stubs;
+mod submit_lock;
 mod subscribe;
 mod test;
 mod translate;
