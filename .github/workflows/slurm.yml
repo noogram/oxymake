@@ -10,16 +10,7 @@ on:
     paths:
       - "crates/ox-exec-slurm/**"
       - "crates/ox-state/**"
-      - "crates/ox-cli/src/commands/run.rs"
-      - "crates/ox-cli/src/commands/status.rs"
-      - "crates/ox-cli/src/commands/cancel.rs"
-      - "crates/ox-cli/src/commands/history.rs"
-      - "crates/ox-cli/src/commands/logs.rs"
-      - "crates/ox-cli/src/commands/remote_cache.rs"
-      - "crates/ox-cli/src/commands/remote_follow.rs"
-      - "crates/ox-cli/src/commands/slurm_records.rs"
-      - "crates/ox-cli/tests/slurm_*.rs"
-      - "crates/ox-cli/tests/remote_*.rs"
+      - "crates/ox-cli/**"
       - "tests/slurm-ci/**"
       - ".github/workflows/slurm.yml"
   schedule:
@@ -101,6 +92,8 @@ jobs:
           done
           echo "::group::accounting"
           sacct -X -P -o JobIDRaw,JobName,State,ExitCode,Partition,Account,Start,End,NodeList || true
+          # Accounting leaves out a job that never became eligible.
+          squeue -t all -o '%i|%j|%T|%r|%E' || true
           echo "::endgroup::"
           echo "::group::job scripts and logs"
           find "${{ runner.temp }}/ox-slurm" -name '*.log' -o -name 'job.sh' |

@@ -1,10 +1,11 @@
 # Validate on a Real Cluster
 
-The SLURM executor is exercised on every pull request against a real
-controller, a real `slurmd` and a real accounting database — SLURM **25.11**,
-from the Ubuntu 26.04 packages, in `.github/workflows/slurm.yml`. That is one
-cluster, configured one way. This page is how you check the same properties on
-yours before you trust a long run to it.
+Every night, and on every pull request that touches the SLURM executor, `ox`
+runs against a real controller, a real `slurmd` and a real accounting database:
+SLURM **25.11**, from the Ubuntu 26.04 packages, in
+`.github/workflows/slurm.yml`. That is one cluster, configured one way. This
+page is how you check the same properties on yours before you trust a long run
+to it.
 
 It is written for the shortest test queue of a site: five jobs, a few minutes
 of one node, nothing downloaded on a compute node.
@@ -21,8 +22,9 @@ of one node, nothing downloaded on a compute node.
   feature you can constrain on. Replace `PART`, `ACCT` and `FEAT` below; if
   your site has no feature worth naming, drop the `extra_flags` line and skip
   step 6.
-- `sacct` must answer. Without accounting, `ox` cannot tell a job that ended
-  from one the controller has forgotten, and nothing below is meaningful.
+- `sacct` must answer. The controller forgets an ended job after a few minutes
+  (`MinJobAge`), and accounting is where its state is read from then on.
+- `jq`, for the commands below that read `ox status --json`.
 
 
 ## The workflow
@@ -32,7 +34,8 @@ that directory.
 
 ```toml
 # Oxymakefile.toml
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.7.0"
 
 [executor.slurm]
 partition = "PART"
@@ -106,58 +109,58 @@ terminal if you like.
 ### 2. Read the states back
 
 ```bash
-ox status --json --units | jq '.jobs, [.units[] | {rule, state, submission_id, node}]'
+ox status --json --units |
+  jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id) \(.node)"'
 ```
 
-Each unit carries the SLURM job id under `submission_id` and a `state` that is
-what SLURM says about that id: `pending` while queued, `running` once started,
-`completed` when it has ended well. Check two or three against
-`sacct -X -j <submission_id> -o State`. They must agree. This is the step that
-fails if `staging_dir` is not visible from the compute nodes: `ox` then reports
-jobs it cannot read the record of.
+Each unit carries its SLURM job id and a state that is what SLURM says about
+that id: `pending` while queued, `running` once started, `completed` when it has
+ended well. Compare two or three with `sacct -X -j <id> -o State,NodeList`.
 
 ### 3. Run again, twice
 
 ```bash
 ox run sum.txt --executor slurm      # while jobs are still queued or running
-sacct -X -S today -o JobIDRaw,JobName,State | wc -l
 ```
 
-Nothing is submitted a second time; the line count does not change. Then, once
-`squeue -u "$USER"` is empty:
+The last line says `Submitted: 0 job(s) to slurm`: a job SLURM still has is not
+submitted a second time, and one that has finished is taken from the cache.
+Then, once `squeue -u "$USER"` is empty:
 
 ```bash
 ox run sum.txt --executor slurm      # after everything has ended
-ox status --json | jq '.jobs'
-ox history --json | head -1 | jq '{run_id, completed_at, total_jobs, succeeded, failed}'
+sacct -X -S today -n -P -o JobName | grep '^ox_' | sort | uniq -c
+ox history
 ```
 
-Every unit is a cache hit (`cached` equals `total`), nothing reaches the queue,
-and the run is closed: `completed_at` is set, `succeeded` is 5, `failed` is 0.
-If `completed_at` is null, the run was never closed and the next `ox run` will
-not know what it owns.
+`ox run` answers `Cache: 5 of 5 job(s) up-to-date, skipping.`, and `sacct` lists
+five job names, once each. In `ox history` no run is still `running`, and the
+`OK` column adds up to 5 over the three runs: a job counts in the run that had
+it when it ended, and the last run found everything in the cache.
 
 ### 4. A failing job and its dependents
 
 ```bash
 ox run after.txt --executor slurm
 # wait for the queue to drain
-sacct -X -S today -o JobIDRaw,JobName,State,ExitCode | grep -E 'boom|after'
-ox logs --rule boom
+ox status --json --units | jq -r '.units[] | "\(.rule) \(.state) \(.submission_id)"'
+ox logs --failed
 ```
 
-`boom` is `FAILED` with exit code 3. `after_boom` is `CANCELLED`, cancelled by
-SLURM itself, not by `ox`: `scontrol show job <id>` says
-`Reason=DependencyNeverSatisfied`. `ox logs --rule boom` prints the line the
-job wrote before it failed — which is how you check that the compute nodes
-write their output where `ox` looks for it.
+`boom` is `failed` and `after_boom` is `cancelled`: SLURM itself cancels a job
+whose dependency can no longer be satisfied. `sacct -X -j <id>,<id> -o
+JobIDRaw,State,ExitCode` agrees, with exit code `3:0` for the first. Give it the
+job ids: without `-j`, `sacct` leaves out a job that never became eligible to
+run, such as this dependent.
+
+`ox logs --failed` prints the line the job wrote before it failed. This is how
+you check that the compute nodes write their output where `ox` looks for it.
 
 ```bash
 ox run after.txt --executor slurm
 ```
 
-Exactly two jobs are submitted: the one that failed and its dependent. If more
-appear, the cache did not keep what SLURM completed.
+`Submitted: 2 job(s) to slurm`: the one that failed and its dependent.
 
 ### 5. A time limit
 
@@ -168,9 +171,9 @@ sacct -X -S today -o JobIDRaw,JobName,State,Elapsed | grep slow
 ox status --json --units | jq '[.units[] | {rule, state}]'
 ```
 
-SLURM reports `TIMEOUT`; `ox status` reports the unit `failed`. On the CI
-cluster a one-minute limit was enforced after 81 seconds of wall clock, which
-is the margin to allow at a site with a `KillWait` of its own.
+SLURM reports `TIMEOUT`; `ox status` reports the unit `failed`. SLURM checks
+limits at intervals and then waits `KillWait`: on the CI cluster a one-minute
+limit took 80 to 85 seconds to be enforced.
 
 ### 6. The account, the partition and the constraint
 
@@ -188,9 +191,10 @@ that `extra_flags` reaches `sbatch`.
 
 ```bash
 ox run sum.txt --executor slurm --forcerun gen
-# once ox status shows one running unit and one pending unit
-ox cancel <running job id> <pending job id>
-sacct -X -S today -o JobIDRaw,State | tail -5
+# once a unit is running and another is pending
+ox status --json --units | jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id)"'
+ox cancel <a running job> <a pending job>
+sacct -X -j <their submission ids> -o JobIDRaw,State
 ```
 
 Both are `CANCELLED`; a real `sacct` spells it `CANCELLED by <uid>`. `ox
@@ -209,10 +213,10 @@ rm -rf .oxymake data *.txt
 
 | What you see | Where to look |
 |---|---|
-| `ox status` reports `orphaned` units | `staging_dir` is not readable from the compute nodes, or `sacct` does not answer for them. |
-| The second `ox run` submits again | Accounting has forgotten the jobs already (a short `MinJobAge` with no `slurmdbd`), so `ox` cannot tell they ran. |
-| A cached job runs again on the next `ox run` | Its tracked inputs or outputs changed; `ox explain <target>` names which. On Lustre, whole-second timestamps are expected and allowed for. |
-| The run never closes | Some unit is still `pending` or `running` for `ox`: a job SLURM dropped without an accounting record. `ox status` records the end once it can read one. |
+| Every job fails at once, and `ox logs --failed` finds no log | The compute nodes cannot write to `staging_dir`, where SLURM creates the log. |
+| `Warning: failed to read SLURM` | Neither `sacct` nor `squeue` answered. `ox status` then shows what it last recorded. |
+| `ox status` says `failed` for a job `sacct -j` does not list | Accounting does not keep the job, and it was stopped before it could write its own record in `staging_dir`. |
+| `warning: not caching job …` | A tracked input or output changed after the job recorded it, so the job runs again. On Lustre, timestamps without a fraction of a second are expected and allowed for. |
 | A containerised rule is never cached | `docker`, `apptainer`, `nix` and `uv` environments are not applied by SLURM job scripts, and such jobs are deliberately not cached. Put the `apptainer exec …` call in the rule command. |
 
 

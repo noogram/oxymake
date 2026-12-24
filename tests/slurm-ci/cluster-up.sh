@@ -118,7 +118,9 @@ KillWait=5
 OverTimeLimit=0
 SlurmctldTimeout=30
 SlurmdTimeout=30
-MinJobAge=300
+# The controller drops an ended job after this long, and only accounting still
+# has it. The suite waits for that once.
+MinJobAge=60
 InactiveLimit=0
 AccountingStorageType=accounting_storage/slurmdbd
 AccountingStorageHost=localhost

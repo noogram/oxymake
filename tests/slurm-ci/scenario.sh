@@ -29,8 +29,6 @@ REST_URL="http://127.0.0.1:$REST_PORT"
 mkdir -p "$WORK"
 REPORT=$WORK/report.txt
 : > "$REPORT"
-SUITE_START=$(date '+%Y-%m-%dT%H:%M:%S')
-export SLURM_TIME_FORMAT=%s
 
 say() { printf '\n=== %s\n' "$*"; }
 ok() {
@@ -51,20 +49,33 @@ listening() { (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
 
 # --- SLURM, read without ever inventing a job id --------------------------------
 
-# Every job id accounting knows about since the suite started.
-ids() { sacct -X -n -P -o JobIDRaw -S "$SUITE_START" 2> /dev/null | sort -u; }
-# The ids that appeared since the snapshot in $1.
-added() { comm -13 "$1" <(ids); }
-
-# The state of one job. Prints nothing and fails when the id is empty or
-# unknown, so that a step cannot pass on a job that does not exist.
-state_of() {
-    [ -n "${1:-}" ] || return 1
-    local state
-    state=$(sacct -X -n -P -j "$1" -o State 2> /dev/null | head -1)
-    [ -n "$state" ] || return 1
-    printf '%s' "$state"
+# The number the controller gives the next submission. It is the only count that
+# misses none: without -j, sacct leaves out a job that never became eligible,
+# such as a dependent still waiting, or cancelled with what it waited for.
+next_id() { scontrol show config 2> /dev/null | sed -n 's/^NEXT_JOB_ID *= *//p'; }
+# The ids submitted since next_id printed $1. If either cannot be read, one word
+# that is no id, so that no step takes silence for "nothing was submitted".
+added() {
+    local next
+    next=$(next_id)
+    case "${1:-}:$next" in
+        *[!0-9:]* | :* | *:) echo unreadable && return ;;
+    esac
+    [ "$next" -gt "$1" ] && seq "$1" "$((next - 1))"
 }
+
+# One field of one job: sacct's column $2, or squeue's $3 while accounting has
+# yet to hear of the job. Prints nothing and fails when the id is empty or
+# unknown, so that a step cannot pass on a job that does not exist.
+field_of() {
+    [ -n "${1:-}" ] || return 1
+    local value
+    value=$(sacct -X -n -P -j "$1" -o "$2" 2> /dev/null | head -1)
+    [ -n "$value" ] || value=$(squeue -h -t all -j "$1" -o "$3" 2> /dev/null | head -1)
+    [ -n "$value" ] || return 1
+    printf '%s' "$value"
+}
+state_of() { field_of "${1:-}" State %T; }
 is_state() {
     local state
     state=$(state_of "${1:-}") || return 1
@@ -78,16 +89,19 @@ is_over() {
         *) return 1 ;;
     esac
 }
-# The job of $2 whose name starts with ox_<rule>_, among the ids $1 added.
+# The job whose name starts with ox_$2_, among the ids submitted since $1.
 job_named() {
-    local snapshot=$1 rule=$2 id
-    for id in $(added "$snapshot"); do
-        case "$(sacct -X -n -P -j "$id" -o JobName | head -1)" in
+    local since=$1 rule=$2 id
+    for id in $(added "$since"); do
+        case "$(field_of "$id" JobName %j)" in
             "ox_${rule}_"*) printf '%s' "$id" && return 0 ;;
         esac
     done
     return 1
 }
+# The controller has dropped the job. squeue names the id it does not find: any
+# other failure of squeue proves nothing.
+forgotten() { squeue -h -t all -j "$1" 2>&1 | grep -q 'Invalid job id'; }
 queue_empty() { [ "$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l)" -eq 0 ]; }
 
 # Poll, never sleep for a fixed time.
@@ -107,8 +121,17 @@ until_true() {
 # one .units[] record per unit, with its state, submission_id and node.
 status_json() { (cd "$1" && "$OX" status --json --units 2> /dev/null); }
 jqr() { jq -r "$2" 2> /dev/null <<< "$1"; }
+# Every unit of the current run as rule=state, in one line.
+units_say() { jqr "$(status_json "$1")" '[.units[]? | "\(.rule)=\(.state)"] | sort | join(" ")'; }
+# Over all the runs of a project: jobs succeeded, jobs failed, runs left open.
+history_sums() {
+    (cd "$1" && "$OX" history --json 2> /dev/null) | jq -rs '
+        "\([.[].succeeded // 0] | add) \([.[].failed // 0] | add) " +
+        "\([.[] | select(.completed_at == null)] | length)"' 2> /dev/null
+}
 
-# How far along a state is, so that ox may be behind SLURM but never ahead.
+# How far along a state is. ox is read before SLURM, so ox may be behind it but
+# never ahead, except for the seconds accounting takes to follow the controller.
 rank_ox() {
     case "$1" in
         pending) echo 0 ;;
@@ -125,6 +148,7 @@ rank_slurm() {
         *) echo -1 ;;
     esac
 }
+slurm_reached() { [ "$(rank_slurm "$(state_of "$1")")" -ge "$2" ]; }
 ox_state_for() {
     case "$1" in
         COMPLETED*) echo completed ;;
@@ -138,7 +162,8 @@ project() {
     local dir=$1 rest=${2:-no}
     mkdir -p "$dir"
     {
-        echo 'ox_version = "0.1"'
+        echo 'format_version = "2"'
+        echo 'ox_version = ">=0.7.0"'
         echo
         echo '[executor.slurm]'
         echo "partition = \"$PARTITION\""
@@ -155,11 +180,33 @@ project() {
     } > "$dir/Oxymakefile.toml"
 }
 
+# A job that fails after writing to its log, and a job that needs its output.
+failing_graph() {
+    project "$1"
+    cat >> "$1/Oxymakefile.toml" <<'TOML'
+[rule.boom]
+output = ["boom.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+echo "the job said this before it failed"
+exit 3
+"""
+
+[rule.after_boom]
+input = ["boom.txt"]
+output = ["after.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+cp -f {input} {output}
+"""
+TOML
+}
+
 # =================================================================================
-# The job that exceeds its time limit is submitted first and read last: one
-# minute is the shortest limit SLURM enforces.
+# Two graphs submitted first and read last. One minute is the shortest limit
+# SLURM enforces; and the controller takes MinJobAge to forget a job.
 # =================================================================================
-say "time limit: submit a job that asks for one minute and sleeps for three"
+say "submitted now, read last: a job over its time limit, a graph SLURM will forget"
 TIMEOUT_DIR=$WORK/timeout
 project "$TIMEOUT_DIR"
 cat >> "$TIMEOUT_DIR/Oxymakefile.toml" <<'TOML'
@@ -171,11 +218,17 @@ sleep 180
 echo done > {output}
 """
 TOML
-before_timeout=$WORK/ids-timeout
-ids > "$before_timeout"
+before_timeout=$(next_id)
 (cd "$TIMEOUT_DIR" && "$OX" run slow.txt --executor slurm > run.log 2>&1)
 TIMEOUT_JOB=$(job_named "$before_timeout" slow || true)
-echo "   job ${TIMEOUT_JOB:-none submitted}"
+
+LATE=$WORK/late
+failing_graph "$LATE"
+before_late=$(next_id)
+(cd "$LATE" && "$OX" run after.txt --executor slurm > run.log 2>&1)
+late_boom=$(job_named "$before_late" boom || true)
+late_dep=$(job_named "$before_late" after_boom || true)
+echo "   time limit: job ${TIMEOUT_JOB:-none}; to forget: jobs ${late_boom:-none} and ${late_dep:-none}"
 
 # =================================================================================
 # 1. A graph submitted without --follow, read back after ox has gone.
@@ -206,17 +259,15 @@ shell = """
 cat {input} > {output}
 """
 TOML
-before_graph=$WORK/ids-graph
-ids > "$before_graph"
+before_graph=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run.log 2>&1)
 graph_rc=$?
 graph_jobs=$(added "$before_graph")
 graph_count=$(printf '%s\n' "$graph_jobs" | grep -c . || true)
-GRAPH_RUN=$(jqr "$(status_json "$GRAPH")" '.run_id // empty')
 
 if [ "$graph_rc" -ne 0 ] || [ "$graph_count" -ne 5 ]; then
     ko detached-submission \
-        "ox run exited $graph_rc (expected 0) and put $graph_count of the graph's 5 jobs in accounting: $(tail -3 "$GRAPH/run.log" | tr '\n' ' ')"
+        "ox run exited $graph_rc (expected 0) and SLURM received $graph_count of the graph's 5 jobs: $(tail -3 "$GRAPH/run.log" | tr '\n' ' ')"
     ko status-agrees-with-slurm "nothing was submitted to read back"
 else
     ok detached-submission
@@ -234,17 +285,12 @@ else
         disagreement=''
         while read -r sub st; do
             [ -n "$sub" ] || continue
-            slurm=$(state_of "$sub") || {
-                disagreement="accounting does not know submission $sub"
-                break
-            }
-            if [ "$(rank_ox "$st")" -gt "$(rank_slurm "$slurm")" ]; then
-                disagreement="ox says '$st' for submission $sub while SLURM says '$slurm'"
-                break
-            fi
-            if [ "$(rank_ox "$st")" -eq 2 ] && [ "$(rank_slurm "$slurm")" -eq 2 ] &&
-                [ "$st" != "$(ox_state_for "$slurm")" ]; then
-                disagreement="ox says '$st' for submission $sub, SLURM '$slurm'"
+            rank=$(rank_ox "$st")
+            until_true 20 slurm_reached "$sub" "$rank" || true
+            slurm=$(state_of "$sub" || echo nothing)
+            if [ "$rank" -lt 0 ] || [ "$rank" -gt "$(rank_slurm "$slurm")" ] ||
+                { [ "$rank" -eq 2 ] && [ "$st" != "$(ox_state_for "$slurm")" ]; }; then
+                disagreement="ox says '$st' for submission $sub, SLURM says '$slurm'"
                 break
             fi
         done <<< "$pairs"
@@ -272,9 +318,11 @@ fi
 # 2. A second ox run while SLURM still has the jobs.
 # =================================================================================
 say "no second submission: ox run again while a job of the graph is in flight"
-in_flight=$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l | tr -d ' ')
-before_second=$WORK/ids-second
-ids > "$before_second"
+in_flight=0
+for id in $graph_jobs; do
+    is_over "$id" || in_flight=$((in_flight + 1))
+done
+before_second=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run2.log 2>&1)
 again=$(added "$before_second" | grep -c . || true)
 if [ "$graph_count" -ne 5 ]; then
@@ -284,7 +332,7 @@ elif [ "$in_flight" -eq 0 ]; then
 elif [ "$again" -eq 0 ]; then
     ok no-second-submission
 else
-    ko no-second-submission "accounting gained $again job(s): $(added "$before_second" | tr '\n' ' ')"
+    ko no-second-submission "SLURM received $again more job(s): $(added "$before_second" | tr '\n' ' ')"
 fi
 
 # =================================================================================
@@ -292,8 +340,8 @@ fi
 # =================================================================================
 say "cache and closure: everything cached once SLURM has finished"
 until_true 420 queue_empty || echo "   the graph was still in flight after 420 s"
-before_third=$WORK/ids-third
-ids > "$before_third"
+ended=$(status_json "$GRAPH")
+before_third=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run3.log 2>&1)
 third_rc=$?
 third=$(added "$before_third" | grep -c . || true)
@@ -303,7 +351,7 @@ total=$(jqr "$json" '.jobs.total // 0')
 if [ "$graph_count" -ne 5 ]; then
     ko cache-after-end "the graph was never submitted"
 elif [ "$third" -ne 0 ]; then
-    ko cache-after-end "accounting gained $third job(s) on a graph SLURM had finished"
+    ko cache-after-end "SLURM received $third job(s) for a graph it had finished"
 elif [ "$third_rc" -ne 0 ]; then
     ko cache-after-end "ox run exited $third_rc: $(tail -3 "$GRAPH/run3.log" | tr '\n' ' ')"
 elif [ "${cached:-0}" -ne "${total:-0}" ] || [ "${total:-0}" -eq 0 ]; then
@@ -312,28 +360,21 @@ else
     ok cache-after-end
 fi
 
-run_json=$(cd "$GRAPH" && "$OX" history --json 2> /dev/null |
-    grep -F "\"run_id\":\"${GRAPH_RUN:-none}\"" | head -1)
-[ -n "$run_json" ] || run_json=$(cd "$GRAPH" && "$OX" history --json 2> /dev/null | head -1)
-closed=$(jqr "$run_json" '.completed_at // empty')
-succeeded=$(jqr "$run_json" '.succeeded // -1')
-hist_failed=$(jqr "$run_json" '.failed // -1')
-hist_total=$(jqr "$run_json" '.total_jobs // -1')
-if [ -z "$run_json" ]; then
-    ko run-closed-in-history "ox history --json printed nothing"
-elif [ -z "$closed" ]; then
-    ko run-closed-in-history "the run has no completed_at: $run_json"
-elif [ "$succeeded" != 5 ] || [ "$hist_failed" != 0 ] || [ "$hist_total" != 5 ]; then
-    ko run-closed-in-history \
-        "history says total=$hist_total succeeded=$succeeded failed=$hist_failed, expected 5/5/0"
-else
+# The second run took over the jobs the first had not seen end, and the third
+# found everything cached: each job counts once, in the run that saw its end.
+sums=$(history_sums "$GRAPH")
+if [ "$sums" = "5 0 0" ]; then
     ok run-closed-in-history
+else
+    ko run-closed-in-history \
+        "over all runs, history counts '$sums' (succeeded, failed, runs left open), expected '5 0 0'"
 fi
 
-# The node of each unit, against the node accounting reports for its submission.
+# The node of each unit the second run saw end, against the node accounting
+# reports for its submission. A unit cached by a run ran nowhere in that run.
 node_problem=''
 checked=0
-for pair in $(jqr "$json" '.units[]? | select(.submission_id != null) | "\(.submission_id):\(.node // "")"'); do
+for pair in $(jqr "$ended" '.units[]? | select(.submission_id != null and .cache_hit != true) | "\(.submission_id):\(.node // "")"'); do
     sub=${pair%%:*}
     node=${pair#*:}
     slurm_node=$(sacct -X -n -P -j "$sub" -o NodeList | head -1)
@@ -344,7 +385,7 @@ for pair in $(jqr "$json" '.units[]? | select(.submission_id != null) | "\(.subm
     fi
 done
 if [ "$checked" -eq 0 ]; then
-    ko node-recorded "no unit of the run carries a submission id"
+    ko node-recorded "no unit that ended in the run carries a submission id"
 elif [ -n "$node_problem" ]; then
     ko node-recorded "$node_problem"
 else
@@ -356,56 +397,37 @@ fi
 # =================================================================================
 say "failure: SLURM cancels the dependents, ox shows the output, ox run resubmits both"
 FAIL=$WORK/fail
-project "$FAIL"
-cat >> "$FAIL/Oxymakefile.toml" <<'TOML'
-[rule.boom]
-output = ["boom.txt"]
-resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
-shell = """
-echo "the job said this before it failed"
-exit 3
-"""
-
-[rule.after_boom]
-input = ["boom.txt"]
-output = ["after.txt"]
-resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
-shell = """
-cp -f {input} {output}
-"""
-TOML
-before_fail=$WORK/ids-fail
-ids > "$before_fail"
+failing_graph "$FAIL"
+before_fail=$(next_id)
 (cd "$FAIL" && "$OX" run after.txt --executor slurm > run.log 2>&1)
 boom_job=$(job_named "$before_fail" boom || true)
 dep_job=$(job_named "$before_fail" after_boom || true)
 until_true 180 queue_empty || echo "   the failing graph was still in flight after 180 s"
-(cd "$FAIL" && "$OX" status > status.log 2>&1)
+says=$(units_say "$FAIL")
 
 if [ -z "$boom_job" ]; then
     ko failed-job-reported "the failing job was never submitted: $(tail -3 "$FAIL/run.log" | tr '\n' ' ')"
-elif is_state "$boom_job" FAILED; then
+elif is_state "$boom_job" FAILED && [[ " $says " == *" boom=failed "* ]]; then
     ok failed-job-reported
 else
-    ko failed-job-reported "accounting says '$(state_of "$boom_job" || echo unknown)' for job $boom_job"
+    ko failed-job-reported "SLURM says '$(state_of "$boom_job" || echo nothing)' for job $boom_job, ox says '$says'"
 fi
 if [ -z "$dep_job" ]; then
     ko dependent-cancelled-by-slurm "the dependent was never submitted"
-elif is_state "$dep_job" CANCELLED; then
+elif is_state "$dep_job" CANCELLED && [[ " $says " == *" after_boom=cancelled "* ]]; then
     ok dependent-cancelled-by-slurm
 else
-    ko dependent-cancelled-by-slurm "accounting says '$(state_of "$dep_job" || echo unknown)' for job $dep_job"
+    ko dependent-cancelled-by-slurm "SLURM says '$(state_of "$dep_job" || echo nothing)' for job $dep_job, ox says '$says'"
 fi
 if [ -z "$boom_job" ]; then
     ko logs-show-the-output "no failing job to read the log of"
-elif (cd "$FAIL" && "$OX" logs --rule boom 2>&1) |
+elif (cd "$FAIL" && "$OX" logs --failed 2>&1) |
     grep -q 'the job said this before it failed'; then
     ok logs-show-the-output
 else
-    ko logs-show-the-output "ox logs --rule boom does not show what the failing job printed"
+    ko logs-show-the-output "ox logs --failed does not show what the failing job printed"
 fi
-before_retry=$WORK/ids-retry
-ids > "$before_retry"
+before_retry=$(next_id)
 (cd "$FAIL" && "$OX" run after.txt --executor slurm > run2.log 2>&1)
 retried=$(added "$before_retry" | grep -c . || true)
 if [ -z "$boom_job" ]; then
@@ -440,8 +462,7 @@ sleep 240
 echo "{sample}" > {output}
 """
 TOML
-before_cancel=$WORK/ids-cancel
-ids > "$before_cancel"
+before_cancel=$(next_id)
 (cd "$CANCEL" && "$OX" run --executor slurm hold/a.txt hold/b.txt hold/c.txt hold/d.txt > run.log 2>&1)
 cancel_jobs=$(added "$before_cancel")
 cancel_count=$(printf '%s\n' "$cancel_jobs" | grep -c . || true)
@@ -547,39 +568,38 @@ shell = """
 cp -f {input} {output}
 """
 TOML
-    before_rest=$WORK/ids-rest
-    ids > "$before_rest"
+    before_rest=$(next_id)
     # The token goes to ox alone: exported, it would send every later sacct and
     # squeue of this script through JWT as well.
     (cd "$REST" && "$OX" run rafter.txt --executor slurm --slurm-api "$REST_URL" > run.log 2>&1)
     rest_rc=$?
     rest_count=$(added "$before_rest" | grep -c . || true)
-    if [ "$rest_count" -ge 1 ]; then
+    if [ "$rest_rc" -eq 0 ] && [ "$rest_count" -eq 3 ]; then
         ok rest-submits
     else
         ko rest-submits \
-            "nothing reached accounting through $REST_URL (ox run exited $rest_rc): $(tail -3 "$REST/run.log" | tr '\n' ' ')"
+            "ox run exited $rest_rc and $REST_URL took $rest_count of 3 jobs: $(tail -3 "$REST/run.log" | tr '\n' ' ')"
     fi
     until_true 300 queue_empty || echo "   the REST graph was still in flight after 300 s"
     rbase_job=$(job_named "$before_rest" rbase || true)
     rafter_job=$(job_named "$before_rest" rafter || true)
+    says=$(units_say "$REST")
     if [ -z "$rbase_job" ]; then
-        ko rest-job-completes "no job of the REST graph reached accounting"
-    elif is_state "$rbase_job" COMPLETED; then
+        ko rest-job-completes "no job of the REST graph was submitted"
+    elif is_state "$rbase_job" COMPLETED && [[ " $says " == *" rbase=completed "* ]]; then
         ok rest-job-completes
     else
-        ko rest-job-completes "accounting says '$(state_of "$rbase_job" || echo unknown)' for job $rbase_job"
+        ko rest-job-completes "SLURM says '$(state_of "$rbase_job" || echo nothing)' for job $rbase_job, ox says '$says'"
     fi
     if [ -z "$rafter_job" ]; then
         ko rest-dependent-cancelled "the dependent of the failing REST job was never submitted"
-    elif is_state "$rafter_job" CANCELLED; then
+    elif is_state "$rafter_job" CANCELLED && [[ " $says " == *" rafter=cancelled "* ]]; then
         ok rest-dependent-cancelled
     else
         ko rest-dependent-cancelled \
-            "accounting says '$(state_of "$rafter_job" || echo unknown)' for the dependent of the failing REST job; KILL_INVALID_DEPENDENCY should have cancelled it"
+            "SLURM says '$(state_of "$rafter_job" || echo nothing)' for the dependent of the failing REST job, ox says '$says'; KILL_INVALID_DEPENDENCY should have cancelled it"
     fi
-    before_rest2=$WORK/ids-rest2
-    ids > "$before_rest2"
+    before_rest2=$(next_id)
     (cd "$REST" && "$OX" run rbase.txt --executor slurm --slurm-api "$REST_URL" > run2.log 2>&1)
     rest_again=$(added "$before_rest2" | grep -c . || true)
     if [ -z "$rbase_job" ]; then
@@ -588,7 +608,7 @@ TOML
         ok rest-cache-on-the-second-run
     else
         ko rest-cache-on-the-second-run \
-            "accounting gained $rest_again job(s) for work slurmrestd had already finished"
+            "SLURM received $rest_again job(s) for work it had already finished"
     fi
     # Known defect #70: a REST submission carries none of the rule's resources.
     # Printed once against a real server, never asserted on.
@@ -596,9 +616,6 @@ TOML
         echo "   #70 — the rule asked for 2 CPUs, 512 MB and 4 minutes; sacct reports:"
         sacct -X -n -P -j "$rbase_job" -o JobIDRaw,AllocCPUS,ReqCPUS,ReqMem,Timelimit | sed 's/^/      /'
     fi
-    echo "   what slurmrestd answers for a job ox asks about:"
-    (cd "$REST" && "$OX" status --json 2> /dev/null | head -c 400)
-    echo
 fi
 
 # =================================================================================
@@ -612,12 +629,18 @@ if [ -n "${finished:-}" ]; then
 fi
 if [ -n "${queued_sub:-}" ]; then
     echo "   sacct Start and End with SLURM_TIME_FORMAT=%s for a job cancelled before it started:"
-    sacct -X -n -P -j "$queued_sub" -o JobIDRaw,State,Start,End 2>&1 | sed 's/^/      /'
+    SLURM_TIME_FORMAT=%s sacct -X -n -P -j "$queued_sub" -o JobIDRaw,State,Start,End 2>&1 | sed 's/^/      /'
 fi
 if [ -n "${boom_job:-}" ] && [ -n "${dep_job:-}" ]; then
     echo "   sacct State for the failing job and its cancelled dependent:"
     sacct -X -n -P -j "$boom_job,$dep_job" -o JobIDRaw,State,ExitCode 2>&1 | sed 's/^/      /'
+    echo "   and without -j, for every job so far:"
+    sacct -X -n -P -o JobIDRaw,State 2>&1 | tr '\n' ' ' | sed 's/^/      /'
+    echo
+    scontrol show job "$dep_job" 2>&1 | grep -o 'JobState=.*' | sed 's/^/      scontrol on the dependent: /'
 fi
+echo "   ox history of the graph run three times:"
+(cd "$GRAPH" && "$OX" history 2>&1) | sed 's/^/      /'
 
 # =================================================================================
 # The time limit, read at last.
@@ -641,6 +664,26 @@ else
             ;;
         *) ko time-limit-reported-failed "accounting says '$timeout_state', expected TIMEOUT" ;;
     esac
+fi
+
+# =================================================================================
+# What the controller has forgotten. ox has not read this graph since it was
+# submitted, as when one comes back the next day.
+# =================================================================================
+say "forgotten: accounting is all that is left of a failed job and its dependent"
+if [ -z "$late_boom" ] || [ -z "$late_dep" ]; then
+    ko reads-what-slurm-forgot "the graph was never submitted: $(tail -3 "$LATE/run.log" | tr '\n' ' ')"
+elif ! until_true 300 forgotten "$late_boom" || ! until_true 120 forgotten "$late_dep"; then
+    ko reads-what-slurm-forgot "the controller still has jobs $late_boom and $late_dep"
+else
+    says=$(units_say "$LATE")
+    sums=$(history_sums "$LATE")
+    if [ "$says" = "after_boom=cancelled boom=failed" ] && [ "$sums" = "0 1 0" ]; then
+        ok reads-what-slurm-forgot
+    else
+        ko reads-what-slurm-forgot \
+            "ox status says '$says', ox history '$sums' (succeeded, failed, runs left open)"
+    fi
 fi
 
 # =================================================================================
