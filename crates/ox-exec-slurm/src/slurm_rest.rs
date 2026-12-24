@@ -61,6 +61,9 @@ pub struct JobDescription {
     /// Job dependency specification (e.g., "afterok:123:456").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependency: Option<String>,
+    /// Job flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<Vec<&'static str>>,
     /// Job array specification (e.g., "0-4" or "0-4%2").
     /// When set, SLURM creates one task per array index.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +354,9 @@ impl SlurmRestClient {
                 .collect::<Vec<_>>()
                 .join(":");
             request.job.dependency = Some(format!("afterok:{dep_str}"));
+            // Cancelled by SLURM when a dependency fails, as with
+            // `sbatch --kill-on-invalid-dep=yes`.
+            request.job.flags = Some(vec!["KILL_INVALID_DEPENDENCY"]);
         }
         self.submit_job(&request).await
     }
@@ -364,8 +370,13 @@ impl SlurmRestClient {
             .await
             .map_err(|e| SlurmError::ClusterUnreachable(format!("GET {url}: {e}")))?;
 
-        let jobs_resp: JobsResponse = Self::check_response(resp).await?;
-        Ok(jobs_resp.jobs.into_iter().next())
+        match Self::check_response::<JobsResponse>(resp).await {
+            Ok(response) => Ok(response.jobs.into_iter().next()),
+            // slurmctld forgets a job `MinJobAge` after its end, and
+            // slurmrestd then answers with an HTTP error.
+            Err(SlurmError::ApiError { body, .. }) if body.contains("Invalid job id") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Get per-task status for a job array. Returns `(task_index, state)` pairs.
@@ -422,9 +433,12 @@ impl SlurmRestClient {
             job_id: info.job_id,
             state,
             exit_code,
-            peak_memory_bytes: None, // REST API doesn't provide MaxRSS
-            elapsed: Duration::ZERO, // Would need start/end time calculation
+            // The job endpoint reports neither usage nor, as parsed here, times.
+            peak_memory_bytes: None,
+            elapsed: None,
             node: info.nodes.clone().unwrap_or_default(),
+            started_at: None,
+            ended_at: None,
         }
     }
 
@@ -490,10 +504,8 @@ pub struct SubmitParams<'a> {
     pub job_name: &'a str,
     /// Executor configuration.
     pub config: &'a crate::executor::SlurmConfig,
-    /// Standard output file path.
-    pub stdout_path: &'a str,
-    /// Standard error file path.
-    pub stderr_path: &'a str,
+    /// File that receives standard output and standard error.
+    pub log_path: &'a str,
     /// Nodes to exclude from scheduling.
     pub excluded_nodes: &'a [String],
     /// Working directory for the job.
@@ -546,8 +558,9 @@ pub fn build_submit_request(params: &SubmitParams<'_>) -> JobSubmitRequest {
             account: params.config.account.clone(),
             qos: params.config.qos.clone(),
             current_working_directory: Some(params.working_dir.to_string()),
-            standard_output: Some(params.stdout_path.to_string()),
-            standard_error: Some(params.stderr_path.to_string()),
+            // Without its own path, standard error goes to the same file.
+            standard_output: Some(params.log_path.to_string()),
+            standard_error: None,
             environment: Some(environment),
             excluded_nodes: if params.excluded_nodes.is_empty() {
                 None
@@ -555,6 +568,7 @@ pub fn build_submit_request(params: &SubmitParams<'_>) -> JobSubmitRequest {
                 Some(params.excluded_nodes.to_vec())
             },
             dependency: None,
+            flags: None,
             array: None,
             tasks: None,
             cpus_per_task: None,
@@ -610,6 +624,7 @@ pub fn build_array_submit_request(params: &ArraySubmitParams<'_>) -> JobSubmitRe
                 Some(params.excluded_nodes.to_vec())
             },
             dependency: None,
+            flags: None,
             array: Some(params.array_spec.to_string()),
             tasks: None,
             cpus_per_task: None,
@@ -704,8 +719,7 @@ mod tests {
             script: "#!/bin/bash\nhostname",
             job_name: "ox_test",
             config: &config,
-            stdout_path: "/tmp/out.log",
-            stderr_path: "/tmp/err.log",
+            log_path: "/tmp/out.log",
             excluded_nodes: &[],
             working_dir: "/home/user/project",
             env_vars: &env,
@@ -728,8 +742,7 @@ mod tests {
             script: "#!/bin/bash\necho hello",
             job_name: "ox_job",
             config: &config,
-            stdout_path: "/tmp/out.log",
-            stderr_path: "/tmp/err.log",
+            log_path: "/tmp/out.log",
             excluded_nodes: &excluded,
             working_dir: "/home/user",
             env_vars: &HashMap::new(),
@@ -821,6 +834,7 @@ mod tests {
                 environment: None,
                 excluded_nodes: None,
                 dependency: None,
+                flags: None,
                 array: None,
                 tasks: None,
                 cpus_per_task: None,
@@ -858,6 +872,7 @@ mod tests {
                 environment: None,
                 excluded_nodes: None,
                 dependency: None,
+                flags: None,
                 array: None,
                 tasks: None,
                 cpus_per_task: None,
@@ -877,6 +892,12 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(format!("/{API_VERSION}/job/submit")))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "job": {
+                    "dependency": "afterok:100:200",
+                    "flags": ["KILL_INVALID_DEPENDENCY"],
+                }
+            })))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"job_id": 5002, "errors": []})),
@@ -899,6 +920,7 @@ mod tests {
                 environment: None,
                 excluded_nodes: None,
                 dependency: None,
+                flags: None,
                 array: None,
                 tasks: None,
                 cpus_per_task: None,
@@ -931,6 +953,20 @@ mod tests {
         let info = client.get_job(42).await.unwrap().expect("job should exist");
         assert_eq!(info.job_id, 42);
         assert_eq!(info.job_state, vec!["COMPLETED"]);
+    }
+
+    #[tokio::test]
+    async fn get_job_purged_from_the_controller_is_not_an_outage() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "jobs": [],
+                "errors": [{"error": "Invalid job id specified", "error_number": 2017}]
+            })))
+            .mount(&server)
+            .await;
+
+        assert!(mock_client(&server).get_job(999).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1086,6 +1122,7 @@ mod tests {
                 environment: None,
                 excluded_nodes: None,
                 dependency: None,
+                flags: None,
                 array: None,
                 tasks: None,
                 cpus_per_task: None,
@@ -1171,8 +1208,7 @@ mod tests {
             script: "#!/bin/bash\necho $HOME",
             job_name: "ox_home_test",
             config: &config,
-            stdout_path: "/tmp/out.log",
-            stderr_path: "/tmp/err.log",
+            log_path: "/tmp/out.log",
             excluded_nodes: &[],
             working_dir: "/home/researcher/project",
             env_vars: &HashMap::new(),
@@ -1197,8 +1233,7 @@ mod tests {
             script: "#!/bin/bash\necho $HOME",
             job_name: "ox_env_test",
             config: &config,
-            stdout_path: "/tmp/out.log",
-            stderr_path: "/tmp/err.log",
+            log_path: "/tmp/out.log",
             excluded_nodes: &[],
             working_dir: "/home/user/project",
             env_vars: &env_vars,

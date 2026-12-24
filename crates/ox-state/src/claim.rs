@@ -355,6 +355,64 @@ impl StateDb {
     }
 }
 
+impl StateDb {
+    /// Make the rows of jobs this run is about to submit to a remote executor
+    /// describe that submission alone: `pending`, without the verdict, the
+    /// submission ID or the log of an earlier run.
+    ///
+    /// Unlike [`reset_inactive_job_rows`](Self::reset_inactive_job_rows) this
+    /// includes `completed` rows. Nothing claims a remotely submitted job, so
+    /// a stale job left `completed` would read as finished while it runs, and
+    /// its real end would not be recorded. Rows of a live peer are spared.
+    pub fn reset_rows_for_submission(
+        &self,
+        job_ids: &[String],
+        lease_secs: u64,
+    ) -> Result<(), StateError> {
+        let cutoff = unix_now().saturating_sub(lease_secs);
+        self.update_rows(
+            job_ids,
+            "status = 'pending', session_id = NULL, locked_by = NULL, started_at = NULL,
+             completed_at = NULL, exit_code = NULL, output_hashes = NULL, cached = 0,
+             executor_submission_id = NULL, log_path = NULL",
+            &format!(
+                "NOT EXISTS (SELECT 1 FROM sessions s
+                             WHERE s.id = jobs.session_id AND s.status = 'active'
+                               AND s.heartbeat_at > {cutoff})"
+            ),
+        )
+    }
+
+    /// Drop the submission ID and the log an earlier run recorded for jobs
+    /// that this host is about to run itself.
+    pub fn forget_submissions(&self, job_ids: &[String]) -> Result<(), StateError> {
+        self.update_rows(
+            job_ids,
+            "executor_submission_id = NULL, log_path = NULL",
+            "(executor_submission_id IS NOT NULL OR log_path IS NOT NULL)",
+        )
+    }
+
+    /// `UPDATE jobs SET {set} WHERE {condition}` on the listed rows.
+    fn update_rows(
+        &self,
+        job_ids: &[String],
+        set: &str,
+        condition: &str,
+    ) -> Result<(), StateError> {
+        let tx = self.conn().unchecked_transaction()?;
+        for chunk in job_ids.chunks(ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            tx.execute(
+                &format!("UPDATE jobs SET {set} WHERE id IN ({placeholders}) AND {condition}"),
+                rusqlite::params_from_iter(chunk),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Bound variables per statement, well under SQLite's default limit.
 const ID_CHUNK: usize = 500;
 

@@ -261,8 +261,9 @@ pub struct UnitView {
     /// Executor backend: the run's DAG submission, else the job's history
     /// row; `None` while neither exists.
     pub executor: Option<String>,
-    /// Ray dashboard address of the DAG submission, or the host name of a
-    /// local job; `None` otherwise (a SLURM submission records none).
+    /// Address of the Ray dashboard or slurmrestd that received the DAG
+    /// submission, or the host name of a local job; `None` otherwise (jobs
+    /// submitted with `sbatch` record none).
     pub endpoint: Option<String>,
     /// Executor submission ID (Ray submission ID, SLURM job ID).
     pub submission_id: Option<String>,
@@ -907,8 +908,11 @@ mod tests {
             },
         ])
         .unwrap();
-        db.register_edges(&[("substrate_tests".into(), "repro_spheres".into())])
-            .unwrap();
+        db.register_edges(
+            &["repro_spheres".into()],
+            &[("substrate_tests".into(), "repro_spheres".into())],
+        )
+        .unwrap();
         (tmp, db)
     }
 

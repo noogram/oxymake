@@ -36,6 +36,7 @@
 - [Growing a Workflow Organically](./cookbook/organic-growth.md)
 - [Agent-Driven Workflows](./cookbook/agent-workflows.md)
 - [Cloud HPC with SLURM](./cookbook/gcloud-hpc.md)
+- [Validate on a Real Cluster](./cookbook/slurm-validation.md)
 
 # Reference
 

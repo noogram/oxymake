@@ -7,6 +7,10 @@ pub enum SlurmError {
     #[error("sbatch submission failed: {0}")]
     SubmitFailed(String),
 
+    /// `scancel` refused to cancel a job.
+    #[error("scancel failed: {0}")]
+    CancelFailed(String),
+
     /// SLURM job not found in `sacct` or `squeue` output.
     #[error("SLURM job {slurm_job_id} not found")]
     JobNotFound { slurm_job_id: u32 },

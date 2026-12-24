@@ -7,12 +7,20 @@ use ox_core::model::{ConcreteJob, EnvSpec, ExecutionBlock};
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
 use crate::job_array::{ArrayTaskParams, JobArraySpec};
-use crate::resource_mapper;
+use crate::{job_trace, resource_mapper};
+
+/// Log file name of a job, standard output and error together. `job_id` is
+/// the SLURM job ID, or `%j` in a directive.
+pub(crate) fn log_name(job_id: impl std::fmt::Display) -> String {
+    format!("slurm-{job_id}.log")
+}
 
 /// Generate a complete sbatch job script for the given job.
 ///
 /// The script includes `#SBATCH` directives derived from the job's resources,
-/// environment setup based on the `EnvSpec`, and the execution command.
+/// environment setup based on the `EnvSpec`, and the execution command. It
+/// records the job's files and exit code in the job's directory,
+/// `staging_dir/<job>` (see [`crate::job_trace`]).
 ///
 /// `project_dir` is the directory where the Oxymakefile lives. The generated
 /// script `cd`s to this directory so that relative output paths resolve to the
@@ -35,10 +43,14 @@ pub fn generate(
     let job_name = truncate_to_char_boundary(&job_name, 255);
     write_directive(&mut script, "--job-name", job_name);
 
-    let out_path = staging_dir.join(format!("{}/slurm-%j.out", job.id));
-    let err_path = staging_dir.join(format!("{}/slurm-%j.err", job.id));
-    write_directive(&mut script, "--output", &out_path.display().to_string());
-    write_directive(&mut script, "--error", &err_path.display().to_string());
+    // Without --error, SLURM writes standard error to the same file.
+    let job_dir = staging_dir.join(job.id.as_str());
+    let log_path = job_dir.join(log_name("%j")).display().to_string();
+    if log_path.contains(char::is_whitespace) {
+        write_directive(&mut script, "--output", &format!("\"{log_path}\""));
+    } else {
+        write_directive(&mut script, "--output", &log_path);
+    }
 
     // Partition from config (overridable per-job via resources)
     if let Some(ref partition) = config.partition {
@@ -101,13 +113,46 @@ pub fn generate(
         script.push('\n');
     }
 
-    // --- Command ---
-    script.push_str("# --- Execute command ---\n");
-    let command = resolve_command(job)?;
-    script.push_str(&command);
+    script.push_str("# --- Record the inputs for ox ---\n");
+    script.push_str(&job_trace::record_start(job, &job_dir));
     script.push('\n');
 
+    script.push_str("# --- Execute command ---\n");
+    script.push_str(&run_command(&resolve_command(job)?));
+    script.push('\n');
+
+    script.push_str("# --- Record the outputs for ox ---\n");
+    script.push_str(&job_trace::record_end(job));
+    script.push_str("exit \"$ox_status\"\n");
+
     Ok(script)
+}
+
+/// Run `command` in a subshell and keep its exit code in `$ox_status`: a trap,
+/// an `exec` or an `exit` of the command must not end the script before it has
+/// recorded the outputs.
+///
+/// The subshell runs in the background because bash delays its traps while a
+/// foreground command runs, and a signal sent to the batch shell alone
+/// (`--signal=B:USR1@60`) must reach the command at once.
+fn run_command(command: &str) -> String {
+    format!(
+        r#"(
+trap - INT QUIT
+{command}
+) <&0 &
+ox_command=$!
+for ox_signal in HUP INT QUIT USR1 USR2 TERM; do
+    trap "kill -s $ox_signal $ox_command 2> /dev/null || true" "$ox_signal"
+done
+while :; do
+    ox_status=0
+    wait "$ox_command" || ox_status=$?
+    # A trapped signal interrupts wait while the command still runs.
+    [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
+done
+"#
+    )
 }
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8 character.
@@ -345,8 +390,28 @@ fn write_declared_env(script: &mut String, env: &std::collections::BTreeMap<Stri
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Kind of the environment `job` declares when its script does not run the
+/// command inside it. What such a job produces does not depend on the declared
+/// environment, so it must not be cached under it.
+pub fn unapplied_environment(job: &ConcreteJob) -> Option<&'static str> {
+    match &job.environment {
+        None | Some(EnvSpec::System | EnvSpec::Conda { .. }) => None,
+        // The script installs a requirements file, but creates and activates
+        // no environment to install it into, so the command does not run in
+        // the one the rule declares (#73).
+        Some(EnvSpec::Uv {
+            requirements: Some(_),
+            ..
+        }) => Some("uv requirements"),
+        Some(EnvSpec::Uv { .. }) => Some("uv project"),
+        Some(EnvSpec::Docker { .. }) => Some("docker"),
+        Some(EnvSpec::Apptainer { .. }) => Some("apptainer"),
+        Some(EnvSpec::Nix { .. }) => Some("nix"),
+    }
 }
 
 /// Generate environment setup lines for the sbatch script.
@@ -398,6 +463,7 @@ fn generate_env_setup(script: &mut String, env: &Option<EnvSpec>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_trace::{JobTrace, TraceMismatch};
     use ox_core::model::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -507,6 +573,203 @@ mod tests {
             !script.contains("cd \"/scratch/staging/run-001/j-010\""),
             "script should not cd to staging dir"
         );
+    }
+
+    /// A job run by its generated script, without SLURM.
+    struct ScriptRun {
+        dir: tempfile::TempDir,
+        job: ConcreteJob,
+        trace: JobTrace,
+        script: PathBuf,
+    }
+
+    impl ScriptRun {
+        async fn prepare(command: &str, inputs: &[&str], outputs: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let absolute = |name: &&str| dir.path().join(name).display().to_string();
+            let inputs: Vec<String> = inputs.iter().map(absolute).collect();
+            let outputs: Vec<String> = outputs.iter().map(absolute).collect();
+            let mut job = ox_core::job_graph::make_test_job(
+                "work",
+                &inputs.iter().map(String::as_str).collect::<Vec<_>>(),
+                &outputs.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            job.execution = ExecutionBlock::Shell {
+                command: command.into(),
+            };
+            let staging = dir.path().join("it's staging");
+            let script = generate(&job, &test_config(), &staging, &[], dir.path()).unwrap();
+            let trace = JobTrace::new(staging.join("work"));
+            let script = trace.write_script(&script, Some("abc")).await.unwrap();
+            Self {
+                dir,
+                job,
+                trace,
+                script,
+            }
+        }
+
+        fn command(&self) -> std::process::Command {
+            let mut command = std::process::Command::new("bash");
+            command.arg(&self.script).current_dir(self.dir.path());
+            command
+        }
+
+        fn run(&self) -> Option<i32> {
+            self.command().status().unwrap().code()
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_records_the_files_it_read_and_wrote() {
+        let run = ScriptRun::prepare("cat 'in a.txt' > out.txt", &["in a.txt"], &["out.txt"]).await;
+        std::fs::write(run.path("in a.txt"), "data").unwrap();
+        assert!(!run.trace.has_started());
+        assert_eq!(run.trace.end(), None);
+        assert_eq!(
+            run.trace.check_outputs(&run.job),
+            Err(TraceMismatch::Unrecorded("outputs"))
+        );
+
+        assert_eq!(run.run(), Some(0));
+        let end = run.trace.end().expect("the job recorded its end");
+        assert_eq!(end.exit_code, 0);
+        assert!(end.started_at.unwrap() <= end.ended_at);
+        assert_eq!(run.trace.definition().as_deref(), Some("abc"));
+        assert_eq!(
+            run.trace.outputs(),
+            [run.path("out.txt").display().to_string()]
+        );
+        assert_eq!(run.trace.check_inputs(&run.job), Ok(()));
+        assert_eq!(run.trace.check_outputs(&run.job), Ok(()));
+
+        std::fs::write(run.path("in a.txt"), "other data").unwrap();
+        assert_eq!(
+            run.trace.check_inputs(&run.job),
+            Err(TraceMismatch::InputChanged(run.path("in a.txt")))
+        );
+        std::fs::remove_file(run.path("out.txt")).unwrap();
+        assert_eq!(
+            run.trace.check_outputs(&run.job),
+            Err(TraceMismatch::OutputChanged(run.path("out.txt")))
+        );
+    }
+
+    /// An output the command did not write must not pass for recorded.
+    #[tokio::test]
+    async fn a_missing_output_is_not_recorded() {
+        let run = ScriptRun::prepare("echo done > one", &[], &["one", "two"]).await;
+        assert_eq!(run.run(), Some(0));
+        std::fs::write(run.path("two"), "written by someone else").unwrap();
+        assert_eq!(
+            run.trace.check_outputs(&run.job),
+            Err(TraceMismatch::OutputChanged(run.path("two")))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_exit_code_is_recorded_however_the_command_ends() {
+        for (command, expected) in [
+            ("exit 7", 7),
+            ("false\ntouch never", 1),
+            ("exec sh -c 'exit 3'", 3),
+            ("trap 'exit 5' EXIT", 5),
+            ("sh -c 'kill -TERM $PPID'\nsleep 5", 143),
+            ("false | true", 1),
+        ] {
+            let run = ScriptRun::prepare(command, &[], &[]).await;
+            assert_eq!(run.run(), Some(expected), "{command}");
+            let end = run.trace.end().expect("the job recorded its end");
+            assert_eq!(end.exit_code, expected, "{command}");
+            assert!(!run.path("never").exists());
+        }
+    }
+
+    /// SLURM's `--signal=B:USR1@60` signals the batch shell alone.
+    #[tokio::test]
+    async fn a_signal_to_the_batch_shell_reaches_the_command() {
+        let run = ScriptRun::prepare(
+            "trap 'echo saved > checkpoint; exit 0' USR1\ntouch ready\nwhile :; do sleep 0.1; done",
+            &[],
+            &["checkpoint"],
+        )
+        .await;
+        let mut child = run.command().spawn().unwrap();
+        while !run.path("ready").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::process::Command::new("kill")
+            .args(["-USR1", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(run.trace.end().unwrap().exit_code, 0);
+        assert_eq!(run.trace.check_outputs(&run.job), Ok(()));
+    }
+
+    /// The second start of a requeued job resumes what the first computed
+    /// from the inputs of that time.
+    #[tokio::test]
+    async fn a_requeued_job_keeps_its_first_inputs() {
+        let run = ScriptRun::prepare("cat in > out", &["in"], &["out"]).await;
+        std::fs::write(run.path("in"), "first").unwrap();
+        assert_eq!(run.run(), Some(0));
+        std::fs::write(run.path("in"), "second start").unwrap();
+        assert_eq!(run.run(), Some(0));
+        assert_eq!(
+            run.trace.check_inputs(&run.job),
+            Err(TraceMismatch::InputChanged(run.path("in")))
+        );
+        assert_eq!(run.trace.check_outputs(&run.job), Ok(()));
+    }
+
+    #[test]
+    fn standard_error_goes_to_the_same_log() {
+        let job = test_job("j-010", "echo hello");
+        let staging = PathBuf::from("/scratch/my runs/run-001");
+        let script = generate(&job, &test_config(), &staging, &[], &test_project_dir()).unwrap();
+        assert!(
+            script.contains("#SBATCH --output=\"/scratch/my runs/run-001/j-010/slurm-%j.log\"\n"),
+            "{script}"
+        );
+        assert!(!script.contains("--error"), "{script}");
+    }
+
+    #[test]
+    fn environments_the_script_does_not_apply_are_named() {
+        let mut job = test_job("j-011", "python train.py");
+        assert_eq!(unapplied_environment(&job), None);
+        for (environment, expected) in [
+            (EnvSpec::System, None),
+            (EnvSpec::Conda { env: "ml".into() }, None),
+            (
+                EnvSpec::Uv {
+                    project: None,
+                    requirements: Some("requirements.txt".into()),
+                },
+                Some("uv requirements"),
+            ),
+            (
+                EnvSpec::Uv {
+                    project: None,
+                    requirements: None,
+                },
+                Some("uv project"),
+            ),
+            (
+                EnvSpec::Apptainer {
+                    image: "image.sif".into(),
+                },
+                Some("apptainer"),
+            ),
+        ] {
+            job.environment = Some(environment);
+            assert_eq!(unapplied_environment(&job), expected);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use ox_exec_ray::ray_client::{RayClient, RayJobStatus};
 use ox_state::db::{RemoteJobSubmission, StateDb};
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)

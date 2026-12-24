@@ -88,7 +88,7 @@ fn inaccessible_entry_parents_are_skipped_with_a_warning() {
             entry.clone()
         };
         let permissions = fs::metadata(&directory).unwrap().permissions();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o0)).unwrap();
         let denied = fs::symlink_metadata(probe)
             .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         let output = Command::cargo_bin("ox")

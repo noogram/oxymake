@@ -871,7 +871,7 @@ mod tests {
             },
         ];
         db.register_jobs(&jobs).unwrap();
-        db.register_edges(&[("build-A".into(), "test-A".into())])
+        db.register_edges(&["test-A".into()], &[("build-A".into(), "test-A".into())])
             .unwrap();
         db.claim_job("build-A", &sid).unwrap();
 

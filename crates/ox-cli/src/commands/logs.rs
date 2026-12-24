@@ -178,7 +178,8 @@ pub fn cmd_logs(args: LogsArgs, theme: &ox_render::Theme) -> Result<()> {
         }
 
         if args.follow {
-            if status != "running" {
+            // A job SLURM runs is pending in state.db until it ends.
+            if !matches!(status.as_str(), "running" | "pending") {
                 eprintln!(
                     "warning: job '{job_id}' is not running (status: {status}), showing full log"
                 );

@@ -293,3 +293,11 @@ Three fine-grained traits instead of one ExecutorBridge. Overly granular:
 all three directions share the same connection state (Ray client, SLURM
 config) and the same meta.json. Splitting them forces either trait
 inheritance or shared state wrappers.
+
+## Amendment — 2026-12-24: the job mapping lives in `state.db`
+
+No backend writes the `job_mapping` field shown in the run directory contract
+any more. SLURM did, and `ox status` read it. The submission ID of each job is
+in its row of `state.db`, where `ox run`, `ox status`, `ox cancel` and
+`ox clean` read it. A copy in `meta.json` would be wrong as soon as a later run
+adopts or resubmits one of these jobs.

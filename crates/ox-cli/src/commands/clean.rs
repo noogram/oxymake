@@ -43,7 +43,8 @@ pub struct CleanArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Clean execution state or event logs even if live sessions exist
+    /// Clean execution state or event logs even if live sessions exist or
+    /// SLURM still has jobs of this project
     #[arg(long)]
     pub force: bool,
 
@@ -128,6 +129,32 @@ pub fn cmd_clean(args: CleanArgs) -> Result<()> {
     let state_path = oxymake_dir.join("state.db");
     let (stale_sessions, stale_jobs) = if (clean_state || clean_events) && state_path.exists() {
         let db = ox_state::db::StateDb::open(&state_path).context("failed to open state.db")?;
+
+        // A job SLURM has not finished with is reachable only through the
+        // submission ID state.db holds for it. Clearing that leaves the
+        // allocation running with nothing able to find it again. Decided from
+        // the rows alone: no cluster is queried, and none may be reachable.
+        let mut in_flight: Vec<String> = db
+            .remote_job_submissions()?
+            .into_iter()
+            .filter(|job| {
+                job.executor == "slurm" && matches!(job.status.as_str(), "pending" | "running")
+            })
+            .map(|job| job.job_id)
+            .collect();
+        in_flight.sort_unstable();
+        if clean_state && !in_flight.is_empty() && !args.force && !args.dry_run {
+            anyhow::bail!(
+                "refusing to clear execution state: {} job(s) submitted to SLURM have not \
+                 ended ({}).\n\
+                 See them with 'ox status', stop them with 'ox cancel', or re-run with \
+                 --force to forget them — the allocations then keep running with nothing \
+                 able to reach them.",
+                in_flight.len(),
+                in_flight.join(", "),
+            );
+        }
+
         let counts = db.job_counts()?;
         let sessions = db.active_sessions()?;
         let stale = db.find_stale_sessions(STALE_THRESHOLD_SECS)?; // 5 min threshold

@@ -1,0 +1,258 @@
+# Validate on a Real Cluster
+
+Every night, and on every pull request that touches the SLURM executor, `ox`
+runs against a real controller, a real `slurmd` and a real accounting database:
+SLURM **25.11**, from the Ubuntu 26.04 packages, in
+`.github/workflows/slurm.yml`. That is one cluster, configured one way. This
+page is how you check the same properties on yours before you trust a long run
+to it.
+
+It is written for the shortest test queue of a site: five jobs, a few minutes
+of one node, nothing downloaded on a compute node.
+
+**Run on:** Jean Zay (IDRIS), SLURM 25.11.8, 2026-12-24, in the `qos_cpu-dev`
+queue, without the constraint of step 6. Two defects of `ox` came out of it: a
+job that `ox cancel` could not find, and a failed job without its node. Both are
+fixed, step 7 was run again after the fix, and the CI suite now checks them.
+
+
+## What you need
+
+- `ox` on the login node, and a `staging_dir` the compute nodes can read and
+  write (the default, `<project>/.oxymake/runs`, is right whenever the project
+  itself is on the shared filesystem).
+- The name of a partition whose queue is short, your account, and one node
+  feature you can constrain on. Replace `PART`, `ACCT` and `FEAT` below; if
+  your site has no feature worth naming, drop the `extra_flags` line and skip
+  step 6.
+- Some sites refuse `--mem` and give memory with the cores; Jean Zay is one. There,
+  leave `mem_mb` out of the rules, or every submission is rejected.
+- `sacct` must answer. The controller forgets an ended job after a few minutes
+  (`MinJobAge`), and accounting is where its state is read from then on.
+- `jq`, for the commands below that read `ox status --json`.
+
+
+## The workflow
+
+Put this in an empty directory on the shared filesystem. Every command runs in
+that directory.
+
+```toml
+# Oxymakefile.toml
+format_version = "2"
+ox_version = ">=0.7.0"
+
+[executor.slurm]
+partition = "PART"
+account = "ACCT"
+extra_flags = ["--constraint=FEAT"]
+
+[config]
+samples = ["a", "b", "c", "d"]
+
+# Four jobs that outlast one ox invocation, so the run can be left and resumed.
+[rule.gen]
+output = ["data/{sample}.csv"]
+wildcard_constraints = { sample = "a|b|c|d" }
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+shell = """
+mkdir -p data
+sleep 60
+echo "{sample}" > {output}
+"""
+
+[rule.sum]
+input = ["data/{sample}.csv"]
+output = ["sum.txt"]
+expand = "product"
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+shell = """
+cat {input} > {output}
+"""
+
+# For step 4. Not reached by sum.txt.
+[rule.boom]
+output = ["boom.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+shell = """
+echo "this line must appear in ox logs"
+exit 3
+"""
+
+[rule.after_boom]
+input = ["boom.txt"]
+output = ["after.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+shell = """
+cp {input} {output}
+"""
+
+# For step 5. One minute is the shortest limit SLURM enforces.
+[rule.slow]
+output = ["slow.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:01:00" }
+shell = """
+sleep 180
+echo done > {output}
+"""
+```
+
+
+## The commands
+
+### 1. Submit and walk away
+
+```bash
+ox run sum.txt --executor slurm
+squeue -u "$USER"
+```
+
+`ox run` returns as soon as the five jobs are submitted; no `ox` process stays
+behind. `squeue` lists five jobs, `sum.txt` pending on a dependency. Close the
+terminal if you like.
+
+### 2. Read the states back
+
+```bash
+ox status --json --units |
+  jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id) \(.node)"'
+```
+
+Each unit carries its SLURM job id and a state that is what SLURM says about
+that id: `pending` while queued, `running` once started, `completed` when it has
+ended well. Compare two or three with `sacct -X -j <id> -o State,NodeList`.
+
+### 3. Run again, twice
+
+```bash
+ox run sum.txt --executor slurm      # while jobs are still queued or running
+```
+
+The last line says `Submitted: 0 job(s) to slurm`: a job SLURM still has is not
+submitted a second time, and one that has finished is taken from the cache.
+Then, once `squeue -u "$USER"` is empty:
+
+```bash
+ox run sum.txt --executor slurm      # after everything has ended
+sacct -X -S today -n -P -o JobName | grep '^ox_' | sort | uniq -c
+ox history
+```
+
+`ox run` answers `Cache: 5 of 5 job(s) up-to-date, skipping.`, and `sacct` lists
+five job names, once each. In `ox history` no run is still `running`, and the
+`OK` column adds up to 5 over the three runs: a job counts in the run that had
+it when it ended, and the last run found everything in the cache.
+
+### 4. A failing job and its dependents
+
+```bash
+ox run after.txt --executor slurm
+# wait for the queue to drain
+ox status --json --units | jq -r '.units[] | "\(.rule) \(.state) \(.submission_id)"'
+ox logs --failed
+```
+
+`boom` is `failed` and `after_boom` is `cancelled`: SLURM itself cancels a job
+whose dependency can no longer be satisfied. `sacct -X -j <id>,<id> -o
+JobIDRaw,State,ExitCode` agrees, with exit code `3:0` for the first. Give it the
+job ids: without `-j`, `sacct` leaves out a job that never became eligible to
+run, such as this dependent.
+
+`ox logs --failed` prints the line the job wrote before it failed. This is how
+you check that the compute nodes write their output where `ox` looks for it.
+
+```bash
+ox run after.txt --executor slurm
+```
+
+`Submitted: 2 job(s) to slurm`: the one that failed and its dependent.
+
+### 5. A time limit
+
+```bash
+ox run slow.txt --executor slurm
+# about ninety seconds later
+sacct -X -S today -o JobIDRaw,JobName,State,Elapsed | grep slow
+ox status --json --units | jq '[.units[] | {rule, state}]'
+```
+
+SLURM reports `TIMEOUT`; `ox status` reports the unit `failed`. SLURM checks
+limits at intervals and then waits `KillWait`: on the CI cluster a one-minute
+limit took 80 to 85 seconds to be enforced.
+
+### 6. The account, the partition and the constraint
+
+```bash
+sacct -X -S today -o JobIDRaw,JobName,Account,Partition,Constraints | grep ox_gen
+```
+
+`Account`, `Partition` and `Constraints` are what the Oxymakefile asked for —
+not your defaults. Use an account and a partition that are **not** your
+defaults for this check; otherwise it passes whether or not `ox` passed the
+flags on. Constraints travel through `extra_flags`, so this is also the check
+that `extra_flags` reaches `sbatch`.
+
+### 7. Cancellation
+
+```bash
+ox run sum.txt --executor slurm --forcerun gen
+# once a unit is running and another is pending
+ox status --json --units | jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id)"'
+ox cancel <a running job> <a pending job>
+sacct -X -j <their submission ids> -o JobIDRaw,State
+```
+
+Both are `CANCELLED`; a real `sacct` spells it `CANCELLED by <uid>`. `ox
+cancel` calls `scancel` before it touches its own state, so if `scancel` fails
+the command fails and nothing is recorded as cancelled.
+
+### 8. Two login nodes at once
+
+Skip this step if a project is only ever driven from one host. A lock file in
+`.oxymake/` keeps two `ox run` from submitting the same jobs, and whether it
+holds between two hosts depends on how the filesystem is mounted. Start both at
+the same second, from a directory with no history:
+
+```bash
+mkdir two-hosts && cp Oxymakefile.toml two-hosts/ && cd two-hosts
+at=$(( $(date +%s) + 15 ))
+go="cd $PWD; while [ \$(date +%s) -lt $at ]; do sleep 0.1; done; ox run sum.txt --executor slurm"
+ssh -n <another login node> "bash -lc '$go'" > other.log 2>&1 &
+bash -lc "$go" > here.log 2>&1; wait
+grep -h -e Waiting -e Submitted here.log other.log
+```
+
+One of them says `Waiting for another 'ox' process to finish submitting to
+SLURM…`, then `Submitted: 0 job(s) to slurm`; the other says `Submitted: 5
+job(s) to slurm`. Two lines with `5` mean that the lock does not cross hosts:
+cancel the ten jobs with `scancel`, and start `ox` from one login node only. A
+`5` and a `0` without the `Waiting` line mean that the two did not overlap: run
+the step again.
+
+### 9. Clean up
+
+```bash
+ox cancel --all                      # and once in two-hosts/
+rm -rf .oxymake data *.txt two-hosts
+```
+
+
+## If a step fails
+
+| What you see | Where to look |
+|---|---|
+| Every job fails at once, and `ox logs --failed` finds no log | The compute nodes cannot write to `staging_dir`, where SLURM creates the log. |
+| `Warning: failed to read SLURM` | Neither `sacct` nor `squeue` answered. `ox status` then shows what it last recorded. |
+| `ox status` says `failed` for a job `sacct -j` does not list | Accounting does not keep the job, and it was stopped before it could write its own record in `staging_dir`. |
+| `warning: not caching job …` | A tracked input or output changed after the job recorded it, so the job runs again. On Lustre, timestamps without a fraction of a second are expected and allowed for. |
+| A containerised rule is never cached | `docker`, `apptainer`, `nix` and `uv` environments are not applied by SLURM job scripts, and such jobs are deliberately not cached. Put the `apptainer exec …` call in the rule command. |
+
+
+## What this does not cover
+
+- Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)) and jobs that requeue themselves ([#72](https://github.com/noogram/oxymake/issues/72)).
+- `slurmrestd` submissions carry none of a rule's CPU, memory or time
+  ([#70](https://github.com/noogram/oxymake/issues/70)): with `--slurm-api`, a
+  job gets the partition's defaults. Steps 5 and 6 above assume `sbatch`.
+- Enforced cgroup limits. The CI cluster runs without cgroups, so a rule's
+  `mem_mb` is recorded and scheduled on, never enforced there.

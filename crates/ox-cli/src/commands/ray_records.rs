@@ -180,7 +180,7 @@ pub(super) fn apply(
 
 /// Append `events` to `run_id`'s default event log, when it exists. The log
 /// is opened in append mode, as the run's own reporter writes it.
-pub(super) fn append_to_event_log(events_dir: &Path, run_id: &str, events: &[Event]) {
+pub(super) async fn append_events(events_dir: &Path, run_id: &str, events: &[Event]) {
     use ox_core::traits::reporter::Reporter;
     if events.is_empty() {
         return;
@@ -189,15 +189,17 @@ pub(super) fn append_to_event_log(events_dir: &Path, run_id: &str, events: &[Eve
     let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) else {
         return;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
-        return;
-    };
     let reporter = ox_report_json::reporter::JsonReporter::new(file);
-    rt.block_on(async {
-        for event in events {
-            reporter.on_event(event).await;
-        }
-    });
+    for event in events {
+        reporter.on_event(event).await;
+    }
+}
+
+/// [`append_events`] from synchronous code.
+pub(super) fn append_to_event_log(events_dir: &Path, run_id: &str, events: &[Event]) {
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+        rt.block_on(append_events(events_dir, run_id, events));
+    }
 }
 
 /// Per-job polling for `ox run --follow`: a job whose record exists is

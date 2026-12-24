@@ -14,6 +14,7 @@ use ox_core::traits::executor::*;
 
 use crate::error::SlurmError;
 use crate::job_array::{JobArrayConfig, JobArrayInfo, JobArraySpec};
+use crate::job_trace::JobTrace;
 use crate::slurm_rest::SlurmRestClient;
 use crate::status_parser;
 use crate::{job_script, slurm_cli, slurm_rest};
@@ -54,7 +55,7 @@ impl Default for SlurmConfig {
             partition: None,
             account: None,
             max_submit: None,
-            staging_dir: PathBuf::from("/tmp/oxymake-slurm"),
+            staging_dir: PathBuf::from(".oxymake/runs"),
             poll_interval_min: Duration::from_secs(5),
             poll_interval_max: Duration::from_secs(60),
             extra_flags: vec![],
@@ -63,6 +64,43 @@ impl Default for SlurmConfig {
             api_url: None,
             token_cmd: None,
         }
+    }
+}
+
+/// A job accepted by SLURM.
+#[derive(Debug, Clone)]
+pub struct Submission {
+    pub job_id: JobId,
+    pub slurm_job_id: u32,
+    /// Standard output and error of the job, in the job's directory.
+    pub log_path: PathBuf,
+}
+
+/// What [`SlurmExecutor::submit_dag`] needs to know beyond the graph and the
+/// jobs to skip.
+#[derive(Default)]
+pub struct SubmissionContext {
+    /// Jobs of an earlier run that are still queued or running, with their
+    /// SLURM IDs. They are not submitted again; jobs that need them depend
+    /// on them.
+    pub in_flight: HashMap<JobId, u32>,
+    /// Identity of what each job computes, kept in the job's directory for a
+    /// later run to compare.
+    pub definitions: HashMap<JobId, String>,
+    /// Records each job as soon as SLURM accepts it and before the next one,
+    /// so that a submission cut short does not lose the jobs SLURM already
+    /// has. An error stops the submission.
+    #[allow(clippy::type_complexity)]
+    pub on_submitted: Option<Box<dyn Fn(&Submission) -> Result<(), String> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SubmissionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmissionContext")
+            .field("in_flight", &self.in_flight)
+            .field("definitions", &self.definitions.len())
+            .field("on_submitted", &self.on_submitted.is_some())
+            .finish()
     }
 }
 
@@ -114,6 +152,8 @@ pub struct SlurmExecutor {
     /// Jobs to skip (cached) during DAG submission.
     /// Set via [`set_skip_jobs`] before calling [`submit_dag`].
     skip_jobs: Mutex<HashSet<JobId>>,
+    /// Set via [`set_submission_context`](Self::set_submission_context).
+    submission: Mutex<SubmissionContext>,
     /// REST API client (present when `config.api_url` is set).
     rest_client: Option<SlurmRestClient>,
 }
@@ -125,7 +165,14 @@ fn resolve_token(token_cmd: &Option<String>) -> Option<String> {
     if let Some(cmd) = token_cmd {
         match std::process::Command::new("sh").args(["-c", cmd]).output() {
             Ok(output) if output.status.success() => {
+                // `scontrol token`, the documented command, prints
+                // `SLURM_JWT=<token>`; sent verbatim that makes a malformed
+                // header. A command that prints a bare token is unchanged.
                 let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let token = token
+                    .strip_prefix("SLURM_JWT=")
+                    .unwrap_or(&token)
+                    .to_string();
                 if !token.is_empty() {
                     return Some(token);
                 }
@@ -147,52 +194,24 @@ fn resolve_token(token_cmd: &Option<String>) -> Option<String> {
 }
 
 impl SlurmExecutor {
-    /// Poll status while preserving accounting from the same response.
-    ///
-    /// The CLI DAG follow loop uses this without entering the core scheduler.
-    /// The record is absent on squeue fallback; REST records lack peak memory.
-    pub async fn poll_status_with_record(
+    /// Current state of each of `slurm_job_ids`, in as few queries as the
+    /// interface allows. A job absent from the result is known neither to
+    /// accounting nor to the queue; an error means nothing may be concluded
+    /// about the absent ones.
+    pub async fn observe(
         &self,
-        job_id: &JobId,
-    ) -> Result<(JobStatus, Option<slurm_cli::SacctRecord>), SlurmError> {
-        let running = self.running_jobs.lock().await;
-        let info = running
-            .get(job_id.as_str())
-            .ok_or_else(|| SlurmError::JobNotTracked {
-                job_id: job_id.to_string(),
-            })?;
-        let slurm_job_id = info.slurm_job_id;
-        drop(running); // Release lock before I/O.
-
-        if let Some(ref client) = self.rest_client {
-            // REST mode: poll via the REST API.
-            match client.get_job(slurm_job_id).await? {
-                Some(info) => {
-                    let record = SlurmRestClient::job_info_to_sacct_record(&info);
-                    Ok((
-                        status_parser::slurm_state_to_job_status(&record.state),
-                        Some(record),
-                    ))
-                }
-                None => Err(SlurmError::JobNotFound { slurm_job_id }),
-            }
-        } else {
-            // CLI mode: try sacct first.
-            if let Ok(records) = slurm_cli::sacct(&[slurm_job_id]).await
-                && let Some(record) = records.into_iter().find(|r| r.job_id == slurm_job_id)
-            {
-                return Ok((
-                    status_parser::slurm_state_to_job_status(&record.state),
-                    Some(record),
-                ));
-            }
-
-            // Fallback to squeue.
-            match slurm_cli::squeue(slurm_job_id).await? {
-                Some(state) => Ok((status_parser::slurm_state_to_job_status(&state), None)),
-                None => Err(SlurmError::JobNotFound { slurm_job_id }),
+        slurm_job_ids: &[u32],
+    ) -> Result<HashMap<u32, slurm_cli::SacctRecord>, SlurmError> {
+        let Some(ref client) = self.rest_client else {
+            return slurm_cli::observe(slurm_job_ids).await;
+        };
+        let mut jobs = HashMap::new();
+        for id in slurm_job_ids {
+            if let Some(info) = client.get_job(*id).await? {
+                jobs.insert(*id, SlurmRestClient::job_info_to_sacct_record(&info));
             }
         }
+        Ok(jobs)
     }
 
     /// Create a new SLURM executor with the given configuration and event bus.
@@ -217,6 +236,7 @@ impl SlurmExecutor {
             running_arrays: Arc::new(Mutex::new(HashMap::new())),
             event_bus,
             skip_jobs: Mutex::new(HashSet::new()),
+            submission: Mutex::new(SubmissionContext::default()),
             rest_client,
         }
     }
@@ -232,6 +252,40 @@ impl SlurmExecutor {
     /// from the submission. Only uncached jobs will be submitted via `sbatch`.
     pub async fn set_skip_jobs(&self, jobs: HashSet<JobId>) {
         *self.skip_jobs.lock().await = jobs;
+    }
+
+    /// Those of `slurm_job_ids` that have not completed successfully.
+    ///
+    /// SLURM forgets a job some minutes after its end (`MinJobAge`) and then
+    /// refuses it as a dependency, although accounting still has its success.
+    async fn unfinished(&self, slurm_job_ids: &[u32]) -> Result<Vec<u32>, SlurmError> {
+        let jobs = self.observe(slurm_job_ids).await?;
+        Ok(slurm_job_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                jobs.get(id).is_none_or(|record| {
+                    status_parser::slurm_state_to_job_status(&record.state) != JobStatus::Completed
+                })
+            })
+            .collect())
+    }
+
+    /// Set the context of the next DAG submission. Call this before
+    /// `submit_dag()`.
+    pub async fn set_submission_context(&self, context: SubmissionContext) {
+        *self.submission.lock().await = context;
+    }
+
+    /// Cancel jobs by SLURM ID. Jobs that have already ended are not an error.
+    pub async fn cancel_slurm_jobs(&self, slurm_job_ids: &[u32]) -> Result<(), SlurmError> {
+        let Some(ref client) = self.rest_client else {
+            return slurm_cli::scancel(slurm_job_ids).await;
+        };
+        for id in slurm_job_ids {
+            client.cancel_job(*id).await?;
+        }
+        Ok(())
     }
 
     /// Emit a structured diagnostic message on the event bus.
@@ -393,11 +447,7 @@ impl SlurmExecutor {
 
     /// Cancel all tasks in a job array.
     pub async fn cancel_array(&self, parent_job_id: u32) -> Result<(), SlurmError> {
-        if let Some(ref client) = self.rest_client {
-            client.cancel_job(parent_job_id).await
-        } else {
-            slurm_cli::scancel(parent_job_id).await
-        }
+        self.cancel_slurm_jobs(&[parent_job_id]).await
     }
 }
 
@@ -445,27 +495,19 @@ impl Executor for SlurmExecutor {
     }
 
     async fn cleanup(&self) -> Result<(), Self::Error> {
-        // Cancel all tracked individual jobs.
-        let running = self.running_jobs.lock().await;
-        for info in running.values() {
-            if let Some(ref client) = self.rest_client {
-                let _ = client.cancel_job(info.slurm_job_id).await;
-            } else {
-                let _ = slurm_cli::scancel(info.slurm_job_id).await;
-            }
+        // Cancel all tracked jobs and job arrays, one by one: a refusal must
+        // not spare the others.
+        let mut ids: Vec<u32> = self.running_arrays.lock().await.keys().copied().collect();
+        ids.extend(
+            self.running_jobs
+                .lock()
+                .await
+                .values()
+                .map(|info| info.slurm_job_id),
+        );
+        for id in ids {
+            let _ = self.cancel_slurm_jobs(&[id]).await;
         }
-        drop(running);
-
-        // Cancel all tracked job arrays.
-        let arrays = self.running_arrays.lock().await;
-        for parent_id in arrays.keys() {
-            if let Some(ref client) = self.rest_client {
-                let _ = client.cancel_job(*parent_id).await;
-            } else {
-                let _ = slurm_cli::scancel(*parent_id).await;
-            }
-        }
-        drop(arrays);
 
         // Report excluded nodes.
         let excluded = self.excluded_nodes.lock().await;
@@ -509,15 +551,15 @@ impl Executor for SlurmExecutor {
         // Create per-job staging directory.
         let run_staging = self.config.staging_dir.join(&ctx.run_id);
         let job_staging = run_staging.join(job.id.as_str());
-        tokio::fs::create_dir_all(&job_staging).await?;
 
         // Generate the sbatch script.
         let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
         let script_content =
             job_script::generate(job, &self.config, &run_staging, &excluded, &ctx.project_dir)?;
 
-        let script_path = job_staging.join("job.sh");
-        tokio::fs::write(&script_path, &script_content).await?;
+        let script_path = JobTrace::new(&job_staging)
+            .write_script(&script_content, None)
+            .await?;
 
         Ok(Workspace::with_state(
             job_staging.clone(),
@@ -539,16 +581,13 @@ impl Executor for SlurmExecutor {
         // Submit the job (REST or CLI).
         let slurm_job_id = if let Some(ref client) = self.rest_client {
             let script_content = tokio::fs::read_to_string(&script_path).await?;
-            let run_staging = self.config.staging_dir.join(&ctx.run_id);
-            let out_path = run_staging.join(format!("{}/slurm-%j.out", job.id));
-            let err_path = run_staging.join(format!("{}/slurm-%j.err", job.id));
+            let log_path = workspace.work_dir.join(job_script::log_name("%j"));
             let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
             let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
                 script: &script_content,
                 job_name: &format!("ox_{}_{}", job.rule, job.id),
                 config: &self.config,
-                stdout_path: &out_path.display().to_string(),
-                stderr_path: &err_path.display().to_string(),
+                log_path: &log_path.display().to_string(),
                 excluded_nodes: &excluded,
                 working_dir: &ctx.project_dir.display().to_string(),
                 env_vars: &std::collections::HashMap::new(),
@@ -574,27 +613,16 @@ impl Executor for SlurmExecutor {
 
         // Poll until terminal state with adaptive backoff.
         let mut interval = self.config.poll_interval_min;
+        let mut unknown_rounds = 0;
         loop {
             tokio::time::sleep(interval).await;
 
-            let record = if let Some(ref client) = self.rest_client {
-                // REST mode: poll via the REST API.
-                match client.get_job(slurm_job_id).await {
-                    Ok(Some(info)) => Some(SlurmRestClient::job_info_to_sacct_record(&info)),
-                    Ok(None) => None,
-                    Err(_) => None,
-                }
-            } else {
-                // CLI mode: try sacct first.
-                let records = slurm_cli::sacct(&[slurm_job_id]).await;
-                match records {
-                    Ok(ref recs) if !recs.is_empty() => Some(recs[0].clone()),
-                    _ => None,
-                }
-            };
-
-            if let Some(record) = record {
-                if status_parser::is_terminal(&record.state) {
+            match self
+                .observe(&[slurm_job_id])
+                .await
+                .map(|mut jobs| jobs.remove(&slurm_job_id))
+            {
+                Ok(Some(record)) if status_parser::is_terminal(&record.state) => {
                     // Handle node failure — add to exclusion set.
                     if status_parser::is_node_failure(&record.state) && !record.node.is_empty() {
                         let mut excluded = self.excluded_nodes.lock().await;
@@ -604,53 +632,37 @@ impl Executor for SlurmExecutor {
                             record.node
                         ));
                     }
-
-                    // Remove from tracking.
-                    {
-                        let mut running = self.running_jobs.lock().await;
-                        running.remove(job.id.as_str());
-                    }
-
+                    self.running_jobs.lock().await.remove(job.id.as_str());
                     let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-
                     return Ok(record_to_job_result(&job.id, &record, log_path));
                 }
-                // Job still running — reset backoff on state change.
-                interval = self.config.poll_interval_min;
-            } else if self.rest_client.is_some() {
-                // REST mode: no result means job may not be visible yet.
-                interval = (interval.mul_f64(1.5)).min(self.config.poll_interval_max);
-            } else {
-                // CLI mode: sacct failed or empty — try squeue fallback.
-                match slurm_cli::squeue(slurm_job_id).await {
-                    Ok(Some(_state)) => {
-                        // Job is still in queue — increase backoff.
-                        interval = (interval.mul_f64(1.5)).min(self.config.poll_interval_max);
-                    }
-                    Ok(None) => {
-                        // Not in squeue AND not in sacct — job may have completed
-                        // between our queries. Wait one more cycle and retry sacct.
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        let retry = slurm_cli::sacct(&[slurm_job_id]).await;
-                        if let Ok(recs) = retry
-                            && let Some(record) = recs.into_iter().next()
-                        {
-                            let mut running = self.running_jobs.lock().await;
-                            running.remove(job.id.as_str());
-
-                            let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                            return Ok(record_to_job_result(&job.id, &record, log_path));
-                        }
-                        // Truly lost — report as failed.
-                        let mut running = self.running_jobs.lock().await;
-                        running.remove(job.id.as_str());
-                        return Err(SlurmError::JobNotFound { slurm_job_id });
-                    }
-                    Err(_) => {
-                        interval = (interval.mul_f64(1.5)).min(self.config.poll_interval_max);
+                Ok(Some(_)) => {
+                    unknown_rounds = 0;
+                    interval = self.config.poll_interval_min;
+                    continue;
+                }
+                // Accounting may lag behind the end of a job that has left
+                // the queue: ask once more before declaring it lost.
+                Ok(None) if self.rest_client.is_none() => {
+                    unknown_rounds += 1;
+                    if unknown_rounds > 1 {
+                        self.running_jobs.lock().await.remove(job.id.as_str());
+                        let end = JobTrace::new(&workspace.work_dir)
+                            .end()
+                            .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
+                        let log_path = ctx.log_dir.join(format!("{}.log", job.id));
+                        return Ok(record_to_job_result(
+                            &job.id,
+                            &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
+                            log_path,
+                        ));
                     }
                 }
+                // slurmrestd may not show a job right after its submission,
+                // and a failed query says nothing about the job.
+                Ok(None) | Err(_) => {}
             }
+            interval = (interval.mul_f64(1.5)).min(self.config.poll_interval_max);
         }
     }
 
@@ -659,29 +671,21 @@ impl Executor for SlurmExecutor {
         workspace: Workspace,
         result: &JobResult,
     ) -> Result<(), Self::Error> {
-        // Determine the target log directory from the result's log_path.
-        let log_dir = result
-            .log_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf());
-
-        if let Some(log_dir) = log_dir {
-            tokio::fs::create_dir_all(&log_dir).await?;
-
-            // Collect SLURM stdout/stderr logs from the staging directory.
-            let staging = &workspace.work_dir;
-            let mut entries = tokio::fs::read_dir(staging).await?;
+        // Keep the job's log where `ox logs` looks for it. A retry leaves the
+        // log of its last attempt.
+        if let Some(log_path) = &result.log_path {
+            if let Some(parent) = log_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut entries = tokio::fs::read_dir(&workspace.work_dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str.starts_with("slurm-")
-                    && (name_str.ends_with(".out") || name_str.ends_with(".err"))
+                let name = name.to_string_lossy();
+                if name.starts_with("slurm-")
+                    && name.ends_with(".log")
+                    && let Err(e) = tokio::fs::copy(entry.path(), log_path).await
                 {
-                    let dest = log_dir.join(&name);
-                    if let Err(e) = tokio::fs::copy(entry.path(), &dest).await {
-                        self.emit_message(format!("Warning: failed to copy {}: {e}", name_str));
-                    }
+                    self.emit_message(format!("Warning: failed to copy {name}: {e}"));
                 }
             }
         }
@@ -698,21 +702,35 @@ impl Executor for SlurmExecutor {
     }
 
     async fn cancel(&self, job_id: &JobId) -> Result<(), Self::Error> {
-        let running = self.running_jobs.lock().await;
-        if let Some(info) = running.get(job_id.as_str()) {
-            if let Some(ref client) = self.rest_client {
-                client.cancel_job(info.slurm_job_id).await?;
-            } else {
-                slurm_cli::scancel(info.slurm_job_id).await?;
-            }
+        let slurm_job_id = self
+            .running_jobs
+            .lock()
+            .await
+            .get(job_id.as_str())
+            .map(|info| info.slurm_job_id);
+        match slurm_job_id {
+            Some(id) => self.cancel_slurm_jobs(&[id]).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn poll_status(&self, job_id: &JobId) -> Result<JobStatus, Self::Error> {
-        self.poll_status_with_record(job_id)
-            .await
-            .map(|(status, _)| status)
+        let slurm_job_id = {
+            let running = self.running_jobs.lock().await;
+            running
+                .get(job_id.as_str())
+                .ok_or_else(|| SlurmError::JobNotTracked {
+                    job_id: job_id.to_string(),
+                })?
+                .slurm_job_id
+            // The lock is released before the query.
+        };
+        let record = self
+            .observe(&[slurm_job_id])
+            .await?
+            .remove(&slurm_job_id)
+            .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
+        Ok(status_parser::slurm_state_to_job_status(&record.state))
     }
 
     async fn submit_dag(
@@ -721,6 +739,7 @@ impl Executor for SlurmExecutor {
         ctx: &ExecContext,
     ) -> Result<DagSubmission, Self::Error> {
         let skip_jobs = self.skip_jobs.lock().await.clone();
+        let context = std::mem::take(&mut *self.submission.lock().await);
         for id in graph.job_ids() {
             let job = graph.get_job(id).expect("graph job");
             if !skip_jobs.contains(id) && job.executor.as_deref() == Some("local") {
@@ -758,10 +777,33 @@ impl Executor for SlurmExecutor {
         } else {
             "sbatch --dependency chains"
         };
+        // A job an earlier run left with SLURM is adopted, not submitted:
+        // counting it here would report work this run does not do.
+        let adopted_count = topo_order
+            .iter()
+            .filter(|id| !skip_jobs.contains(id) && context.in_flight.contains_key(*id))
+            .count();
         self.emit_message(format!(
             "Submitting DAG with {} active jobs ({} cached, {} total) via {mode_label}",
-            active_count, skipped_count, total_jobs
+            active_count - adopted_count,
+            skipped_count,
+            total_jobs
         ));
+
+        let mut warned = HashSet::new();
+        for job_id in &topo_order {
+            if let Some(job) = graph.get_job(job_id)
+                && !skip_jobs.contains(job_id)
+                && !context.in_flight.contains_key(job_id)
+                && let Some(kind) = job_script::unapplied_environment(job)
+                && warned.insert(&job.rule)
+            {
+                self.emit_message(format!(
+                    "Warning: rule '{}' declares a {kind} environment that SLURM job scripts do not apply: its command runs in the environment of the job, and its outputs are not cached",
+                    job.rule
+                ));
+            }
+        }
 
         // Create staging directory for this run.
         let run_staging = self.config.staging_dir.join(&ctx.run_id);
@@ -782,24 +824,30 @@ impl Executor for SlurmExecutor {
                 continue;
             }
 
+            if let Some(&slurm_job_id) = context.in_flight.get(job_id) {
+                ox_to_slurm.insert(job_id.to_string(), slurm_job_id);
+                job_submissions.insert(job_id.to_string(), slurm_job_id.to_string());
+                continue;
+            }
+
             let job = graph.get_job(job_id).ok_or_else(|| {
                 SlurmError::SubmitFailed(format!("job {} not found in graph", job_id))
             })?;
 
             // Generate the sbatch script for this job.
             let job_staging = run_staging.join(job_id.as_str());
-            tokio::fs::create_dir_all(&job_staging).await?;
-
             let script_content =
                 job_script::generate(job, &self.config, &run_staging, &excluded, &ctx.project_dir)?;
-            let script_path = job_staging.join("job.sh");
-            tokio::fs::write(&script_path, &script_content).await?;
+            let definition = context.definitions.get(job_id).map(String::as_str);
+            let script_path = JobTrace::new(&job_staging)
+                .write_script(&script_content, definition)
+                .await?;
 
             // Collect SLURM IDs of upstream dependencies that were actually
             // submitted (not cached). Cached upstream jobs are already done —
             // their outputs exist on disk — so we don't need to wait for them.
             let upstream = graph.upstream(job_id);
-            let dep_slurm_ids: Vec<u32> = upstream
+            let mut dep_slurm_ids: Vec<u32> = upstream
                 .iter()
                 .filter(|uid| !skip_jobs.contains(uid))
                 .filter_map(|uid| ox_to_slurm.get(uid.as_str()).copied())
@@ -807,22 +855,43 @@ impl Executor for SlurmExecutor {
 
             // Submit via sbatch (CLI) or REST API with dependency chain.
             let slurm_job_id = if let Some(ref client) = self.rest_client {
-                let out_path = run_staging.join(format!("{}/slurm-%j.out", job_id));
-                let err_path = run_staging.join(format!("{}/slurm-%j.err", job_id));
+                let log_path = job_staging.join(job_script::log_name("%j"));
                 let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
                     script: &script_content,
                     job_name: &format!("ox_{}_{}", job.rule, job_id),
                     config: &self.config,
-                    stdout_path: &out_path.display().to_string(),
-                    stderr_path: &err_path.display().to_string(),
+                    log_path: &log_path.display().to_string(),
                     excluded_nodes: &excluded,
                     working_dir: &ctx.project_dir.display().to_string(),
                     env_vars: &std::collections::HashMap::new(),
                 });
                 client.submit_job_with_deps(request, &dep_slurm_ids).await?
             } else {
-                slurm_cli::sbatch_with_deps(&script_path, &dep_slurm_ids).await?
+                match slurm_cli::sbatch_with_deps(&script_path, &dep_slurm_ids).await {
+                    Err(refusal) if !dep_slurm_ids.is_empty() => {
+                        let remaining = self.unfinished(&dep_slurm_ids).await?;
+                        if remaining.len() == dep_slurm_ids.len() {
+                            return Err(refusal);
+                        }
+                        dep_slurm_ids = remaining;
+                        slurm_cli::sbatch_with_deps(&script_path, &dep_slurm_ids).await?
+                    }
+                    submitted => submitted?,
+                }
             };
+
+            if let Some(on_submitted) = &context.on_submitted {
+                on_submitted(&Submission {
+                    job_id: (*job_id).clone(),
+                    slurm_job_id,
+                    log_path: job_staging.join(job_script::log_name(slurm_job_id)),
+                })
+                .map_err(|e| {
+                    SlurmError::SubmitFailed(format!(
+                        "SLURM accepted {job_id} as job {slurm_job_id}, which could not be recorded: {e}; cancel it with 'scancel {slurm_job_id}'"
+                    ))
+                })?;
+            }
 
             if dep_slurm_ids.is_empty() {
                 submitted_roots += 1;
@@ -865,6 +934,8 @@ impl Executor for SlurmExecutor {
         }
 
         // Write run metadata so `ox status` can detect the executor type.
+        // The submission IDs are not repeated here: state.db holds them, and
+        // it is what every command reads.
         let meta = serde_json::json!({
             "executor": "slurm",
             "version": 1,
@@ -872,14 +943,15 @@ impl Executor for SlurmExecutor {
             "total_jobs": total_jobs,
             "active_jobs": active_count,
             "skipped_jobs": skipped_count,
-            "job_mapping": &job_submissions,
         });
         let meta_path = run_staging.join("meta.json");
         let _ = tokio::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).await;
 
         self.emit_message(format!(
             "DAG submission complete: {} jobs submitted ({} roots, {} with dependencies)",
-            active_count, submitted_roots, pending_deps
+            submitted_roots + pending_deps,
+            submitted_roots,
+            pending_deps
         ));
 
         Ok(DagSubmission {
@@ -913,7 +985,7 @@ fn record_to_job_result(
     JobResult {
         job_id: job_id.clone(),
         exit_code,
-        duration: record.elapsed,
+        duration: record.elapsed.unwrap_or_default(),
         peak_memory_bytes: record.peak_memory_bytes,
         cpu_time: None,
         log_path: Some(log_path),
@@ -967,8 +1039,10 @@ mod tests {
             state: state.into(),
             exit_code,
             peak_memory_bytes: Some(1024),
-            elapsed: Duration::from_secs(3),
+            elapsed: Some(Duration::from_secs(3)),
             node: "c1".into(),
+            started_at: None,
+            ended_at: None,
         }
     }
 
@@ -1032,6 +1106,24 @@ mod tests {
         assert!(config.partition.is_none());
         assert_eq!(config.poll_interval_min, Duration::from_secs(5));
         assert_eq!(config.poll_interval_max, Duration::from_secs(60));
+        // `/tmp` is local to one host on most clusters, so a detached run's
+        // scripts and logs went where the submitting host could not read them.
+        assert_eq!(config.staging_dir, PathBuf::from(".oxymake/runs"));
+    }
+
+    /// `scontrol token`, the command the guide gives, prints
+    /// `SLURM_JWT=<token>`. Sent verbatim it makes a malformed header.
+    #[test]
+    fn a_token_command_may_print_the_variable_it_sets() {
+        assert_eq!(
+            resolve_token(&Some("echo SLURM_JWT=abc".into())),
+            Some("abc".into())
+        );
+    }
+
+    #[test]
+    fn a_bare_token_is_passed_through() {
+        assert_eq!(resolve_token(&Some("echo abc".into())), Some("abc".into()));
     }
 
     #[test]

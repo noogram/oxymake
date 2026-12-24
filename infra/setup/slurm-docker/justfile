@@ -78,19 +78,13 @@ demo-slurm-ci:
 
 # --- Test --------------------------------------------------------------------
 
-# Run SLURM end-to-end integration tests (mock SLURM, automated assertions)
-[group('test')]
-test-slurm-e2e:
-    cd {{oxymake_root}} && cargo build --bin ox
-    OX="{{oxymake_root}}/target/debug/ox" bash {{oxymake_root}}/tests/slurm-docker/test-e2e.sh
-
-# Run SLURM end-to-end tests on a real Docker SLURM cluster (requires `just slurm-up` first)
-[group('test')]
-test-slurm-docker: build-linux
-    bash {{oxymake_root}}/tests/slurm-docker/test-docker-e2e.sh
-
-# Run SLURM Docker shim E2E test (host ox + Docker shims, no cross-compile needed)
-[group('test')]
-test-slurm-shim:
-    cd {{oxymake_root}} && cargo build --bin ox
-    OX="{{oxymake_root}}/target/debug/ox" bash {{oxymake_root}}/tests/slurm-docker/test-shim-e2e.sh
+# The end-to-end scripts that lived here are gone. What replaced them:
+#   - against fake SLURM commands: `cargo test -p ox-cli --test slurm_detached`,
+#     which runs on every pull request;
+#   - against a real controller, slurmd and accounting database:
+#     `tests/slurm-ci/`, run by .github/workflows/slurm.yml on the SLURM
+#     backend's pull requests, every night, and on demand. To run it by hand on
+#     a machine you can install SLURM on:
+#       tests/slurm-ci/cluster-up.sh
+#       OX=target/debug/ox tests/slurm-ci/scenario.sh
+#   - on a real cluster, by hand: docs/book/src/cookbook/slurm-validation.md.
