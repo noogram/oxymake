@@ -22,6 +22,8 @@ of one node, nothing downloaded on a compute node.
   feature you can constrain on. Replace `PART`, `ACCT` and `FEAT` below; if
   your site has no feature worth naming, drop the `extra_flags` line and skip
   step 6.
+- Some sites refuse `--mem` and give memory with the cores; Jean Zay is one. There,
+  leave `mem_mb` out of the rules, or every submission is rejected.
 - `sacct` must answer. The controller forgets an ended job after a few minutes
   (`MinJobAge`), and accounting is where its state is read from then on.
 - `jq`, for the commands below that read `ox status --json`.
