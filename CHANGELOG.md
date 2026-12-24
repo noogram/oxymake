@@ -26,36 +26,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rather than submitting them again, and makes the new jobs that need them
   depend on them. With `--json`, `run_submitted` counts them as
   `in_flight_jobs` (#68).
-- `ox cancel` cancels the SLURM allocations with `scancel` before it marks
-  anything locally, so a refused `scancel` fails the command and leaves the
-  jobs findable. It reports how many it cancelled, as `slurm_cancelled` with
-  `--json` (#68).
+- `ox cancel` records the jobs SLURM has already finished, then cancels the
+  rest with `scancel` before it marks any job cancelled locally, so a refused
+  `scancel` fails the command and leaves the jobs findable. It reports how many
+  it cancelled, as `slurm_cancelled` with `--json` (#68).
 - `ox logs <job>` shows a SLURM job's own output, while it runs and after it
   ends, and `ox logs -f` follows it (#68).
 - `staging_dir` expands a leading `~` and each `$VAR` or `${VAR}`. A name that
   is not set is an error reported before anything is submitted, instead of a
   directory literally named `$VAR` (#68).
+- `ox clean` refuses to clear the execution state while `state.db` holds jobs
+  submitted to SLURM that have not ended: it names them and points to
+  `ox status` and `ox cancel`. No cluster is queried to decide it. `--force`
+  clears them anyway — the way out for a copy of a project that no longer
+  belongs to that cluster. `ox clean --state`, the escape hatch for a corrupt
+  database, is unchanged (#67).
 
 ### Changed
 
 - The default SLURM staging directory moves from `/tmp/oxymake-slurm` to
-  `.oxymake/runs` inside the project. `/tmp` is local to one host on most
-  clusters, which put a detached run's scripts and logs where the submitting
-  host could not read them. **After upgrading**, check that the compute nodes
-  can read the project directory; if they cannot, set `staging_dir` to a path
-  they can (#68).
+  `.oxymake/runs`. `ox` resolves it against the project directory;
+  `SlurmConfig::default()` now carries the same relative path, which a library
+  user resolves against the working directory. `/tmp` is local to one host on most clusters, which put a detached
+  run's scripts and logs where the submitting host could not read them.
+  **After upgrading**, check that the compute nodes can read the project
+  directory; if they cannot, set `staging_dir` to a path they can (#68).
 - A SLURM job now writes one log, `slurm-<slurm-job-id>.log`, holding standard
   output and standard error together, where it used to write
   `slurm-<slurm-job-id>.out` and `.err` side by side. `ox logs` reads it through
   the path recorded at submission (#68).
-- `ox run --executor slurm` stops instead of submitting when it cannot read
-  SLURM and a job of the graph may still be out there; the error names those
-  jobs. Resubmitting them blind would have put two writers on the same outputs.
-  A run with another executor warns in that situation and goes on; it refuses to
-  start only when SLURM answers that it still has a job of the graph. A run
-  that would re-run a job still in flight — because of `--forcerun`, a changed
-  rule, an input changed after the job started, or an upstream job that has to
-  run again — stops before submitting anything and names the job and
+- When SLURM cannot be read and a job of the graph may still be out there,
+  `ox run` runs nothing and changes nothing in `state.db`, whatever executor it
+  was asked for. Those jobs will still write their outputs, and the submission
+  IDs in `state.db` are the only way back to them. The error names the jobs and
+  `ox clean --state-only --force`, which forgets them for a copy of the project
+  that no longer belongs to that cluster. A run with another executor also
+  refuses when SLURM answers that it still has a job of the graph. A run that
+  would re-run a job still in flight — because of `--forcerun`, a changed rule,
+  an input changed after the job started, or an upstream job that has to run
+  again — stops before submitting anything and names the job and
   `ox cancel <job>` (#67, #68).
 - The dependents of a failed job are cancelled by SLURM
   (`--kill-on-invalid-dep=yes`) instead of waiting in the queue for ever with
@@ -67,6 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The SLURM guide no longer documents job arrays, `[executor.slurm.job_array]`,
   `max_submit`, `poll_interval_min` or `poll_interval_max`: `ox run` submits one
   job per wildcard instance and reads none of those keys (#75).
+
+### Removed
+
+- `SlurmExecutor::poll_status_with_record` is folded into `poll_status`, its
+  only caller. `meta.json` no longer carries `job_mapping`: submission IDs live
+  in `state.db`, which is what every command reads (#67).
 
 ### Fixed
 
@@ -82,11 +97,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`1.50G`, `1536.50M`) and the node name from `sacct` are recorded correctly
   in `ox history`. Durations past a day were off by orders of magnitude,
   decimal memory was dropped, and the node was never stored (#74).
-- A rule whose environment the SLURM backend does not apply (`docker`,
-  `apptainer`, `nix`, a `uv` project) is no longer silent: `ox run` warns once
-  per rule, and such a job is never recorded in the cache, since its command did
-  not run in the environment the cache key describes. Those jobs are therefore
-  submitted again on every run (#67, #73).
+- Two `ox run --executor slurm` of the same project no longer submit every job
+  twice. A run holds `.oxymake/slurm-submit.lock` from the moment it asks SLURM
+  what it still has until the whole graph is submitted; a second one prints
+  `Waiting for another 'ox' process to finish submitting to SLURM…` and then
+  adopts the jobs the first submitted. `ox cancel` takes the same lock, so a
+  job submitted while it works is cancelled with the others instead of being
+  left running with a row that says `cancelled`. A filesystem on which the lock
+  cannot be taken is an error raised before anything is submitted (#67).
+- A job submitted by 0.9.2 left no log path in `state.db`, so the record it
+  wrote on the compute node cannot be found. `ox status` still settles such a
+  job correctly, but the first `ox run --executor slurm` after the upgrade
+  submits it once more instead of taking its outputs into the cache (#68).
+- A rule whose environment the SLURM backend does not apply is no longer
+  silent: `ox run` warns once per rule, and such a job is never recorded in the
+  cache, since its command did not run in the environment the cache key
+  describes. Those jobs are therefore submitted again on every run. Every
+  environment but `conda` is in this state: `docker`, `apptainer`, `nix`, and
+  `uv` whether it names a project or a requirements file — the job script
+  installs the requirements without creating or activating an environment to
+  install them into (#67, #73).
+- `token_cmd` output of the form `SLURM_JWT=<token>`, which is what the
+  documented `scontrol token lifespan=3600` prints, is read as the token. It
+  used to be sent verbatim, making a malformed `X-SLURM-USER-TOKEN` header on
+  every REST submission. A command that prints a bare token is unaffected.
 
 ### Security
 

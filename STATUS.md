@@ -387,9 +387,8 @@ Explicit `ResolveRequest::existing_files` remain source leaves in these APIs.
 shared, unstable workflow-relative discovery and cache-provenance policy used by
 CLI, MCP and `SessionBuilder`.
 
-SLURM's Rust API is **unstable**: `SlurmExecutor::observe` and
-`poll_status_with_record`, `SubmissionContext`, `Submission` and the
-`job_trace` module. So are `StateDb::record_submission`, `settle_submissions`,
+SLURM's Rust API is **unstable**: `SlurmExecutor::observe`,
+`SubmissionContext`, `Submission` and the `job_trace` module. So are `StateDb::record_submission`, `settle_submissions`,
 `close_finished_submissions`, `reset_rows_for_submission` and
 `forget_submissions` with their types in `ox_state::db`. The CLI uses them to
 submit a run, leave it, and record later how its jobs ended.

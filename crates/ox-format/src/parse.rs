@@ -89,10 +89,10 @@ pub struct ExecutorConfig {
 /// Mode auto-detection: if `api_url` is set → REST mode, otherwise → CLI mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlurmExecutorToml {
-    /// Explicit mode override: `"rest"` or `"cli"`. Auto-detected if omitted.
+    /// Parsed and then dropped: the executor has no mode of its own.
     pub mode: Option<String>,
     /// slurmrestd API URL (e.g., `http://localhost:6820`).
-    /// Setting this implies REST mode unless `mode = "cli"`.
+    /// Setting this selects REST mode, with or without `mode`.
     pub api_url: Option<String>,
     /// Command to execute to obtain a JWT token before each submission.
     /// The command's stdout (trimmed) is used as the token value.

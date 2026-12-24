@@ -866,7 +866,14 @@ fn a_cancellation_slurm_does_not_carry_out(flag: &str) {
 
     let output = fake.output(&["cancel"]);
     assert!(!output.status.success(), "{}", stderr(&output));
-    assert!(stderr(&output).contains("cancel"), "{}", stderr(&output));
+    // The message must be the one `scancel` refused with, not any error that
+    // the word "cancel" happens to appear in.
+    let message = stderr(&output);
+    assert!(message.contains("could not cancel SLURM jobs"), "{message}");
+    assert!(
+        message.contains(&format!("Kill job error on job id {}", jobs["a"])),
+        "scancel's own refusal is not reported: {message}"
+    );
     assert_eq!(fake.state(jobs["a"]), "RUNNING");
     assert_eq!(fake.statuses()["a"], "pending", "the row was changed");
 }

@@ -55,7 +55,7 @@ impl Default for SlurmConfig {
             partition: None,
             account: None,
             max_submit: None,
-            staging_dir: PathBuf::from("/tmp/oxymake-slurm"),
+            staging_dir: PathBuf::from(".oxymake/runs"),
             poll_interval_min: Duration::from_secs(5),
             poll_interval_max: Duration::from_secs(60),
             extra_flags: vec![],
@@ -165,7 +165,14 @@ fn resolve_token(token_cmd: &Option<String>) -> Option<String> {
     if let Some(cmd) = token_cmd {
         match std::process::Command::new("sh").args(["-c", cmd]).output() {
             Ok(output) if output.status.success() => {
+                // `scontrol token`, the documented command, prints
+                // `SLURM_JWT=<token>`; sent verbatim that makes a malformed
+                // header. A command that prints a bare token is unchanged.
                 let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let token = token
+                    .strip_prefix("SLURM_JWT=")
+                    .unwrap_or(&token)
+                    .to_string();
                 if !token.is_empty() {
                     return Some(token);
                 }
@@ -187,34 +194,6 @@ fn resolve_token(token_cmd: &Option<String>) -> Option<String> {
 }
 
 impl SlurmExecutor {
-    /// Poll status while preserving accounting from the same response.
-    ///
-    /// The CLI DAG follow loop uses this without entering the core scheduler.
-    /// A record from the queue or from REST lacks usage and times.
-    pub async fn poll_status_with_record(
-        &self,
-        job_id: &JobId,
-    ) -> Result<(JobStatus, Option<slurm_cli::SacctRecord>), SlurmError> {
-        let running = self.running_jobs.lock().await;
-        let info = running
-            .get(job_id.as_str())
-            .ok_or_else(|| SlurmError::JobNotTracked {
-                job_id: job_id.to_string(),
-            })?;
-        let slurm_job_id = info.slurm_job_id;
-        drop(running); // Release lock before I/O.
-
-        let record = self
-            .observe(&[slurm_job_id])
-            .await?
-            .remove(&slurm_job_id)
-            .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
-        Ok((
-            status_parser::slurm_state_to_job_status(&record.state),
-            Some(record),
-        ))
-    }
-
     /// Current state of each of `slurm_job_ids`, in as few queries as the
     /// interface allows. A job absent from the result is known neither to
     /// accounting nor to the queue; an error means nothing may be concluded
@@ -736,9 +715,22 @@ impl Executor for SlurmExecutor {
     }
 
     async fn poll_status(&self, job_id: &JobId) -> Result<JobStatus, Self::Error> {
-        self.poll_status_with_record(job_id)
-            .await
-            .map(|(status, _)| status)
+        let slurm_job_id = {
+            let running = self.running_jobs.lock().await;
+            running
+                .get(job_id.as_str())
+                .ok_or_else(|| SlurmError::JobNotTracked {
+                    job_id: job_id.to_string(),
+                })?
+                .slurm_job_id
+            // The lock is released before the query.
+        };
+        let record = self
+            .observe(&[slurm_job_id])
+            .await?
+            .remove(&slurm_job_id)
+            .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
+        Ok(status_parser::slurm_state_to_job_status(&record.state))
     }
 
     async fn submit_dag(
@@ -942,6 +934,8 @@ impl Executor for SlurmExecutor {
         }
 
         // Write run metadata so `ox status` can detect the executor type.
+        // The submission IDs are not repeated here: state.db holds them, and
+        // it is what every command reads.
         let meta = serde_json::json!({
             "executor": "slurm",
             "version": 1,
@@ -949,7 +943,6 @@ impl Executor for SlurmExecutor {
             "total_jobs": total_jobs,
             "active_jobs": active_count,
             "skipped_jobs": skipped_count,
-            "job_mapping": &job_submissions,
         });
         let meta_path = run_staging.join("meta.json");
         let _ = tokio::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).await;
@@ -1113,6 +1106,24 @@ mod tests {
         assert!(config.partition.is_none());
         assert_eq!(config.poll_interval_min, Duration::from_secs(5));
         assert_eq!(config.poll_interval_max, Duration::from_secs(60));
+        // `/tmp` is local to one host on most clusters, so a detached run's
+        // scripts and logs went where the submitting host could not read them.
+        assert_eq!(config.staging_dir, PathBuf::from(".oxymake/runs"));
+    }
+
+    /// `scontrol token`, the command the guide gives, prints
+    /// `SLURM_JWT=<token>`. Sent verbatim it makes a malformed header.
+    #[test]
+    fn a_token_command_may_print_the_variable_it_sets() {
+        assert_eq!(
+            resolve_token(&Some("echo SLURM_JWT=abc".into())),
+            Some("abc".into())
+        );
+    }
+
+    #[test]
+    fn a_bare_token_is_passed_through() {
+        assert_eq!(resolve_token(&Some("echo abc".into())), Some("abc".into()));
     }
 
     #[test]
