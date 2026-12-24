@@ -213,12 +213,22 @@ impl Fingerprint {
         })
     }
 
-    /// Lustre keeps whole seconds, and the host that wrote a file may still
-    /// report the fraction the others do not see.
+    /// Two readings of one file match when their times differ by less than a
+    /// microsecond. The Rust coreutils `stat` of Ubuntu 26.04 prints `%.9Y`
+    /// through a double, so its nanoseconds differ from the real ones by up to
+    /// 238 ns and the rounding can land in the next second; the times are
+    /// therefore compared whole, seconds and nanoseconds together. Lustre keeps
+    /// whole seconds, and the host that wrote a file may still report the
+    /// fraction the others do not see.
     fn matches(&self, other: &Self) -> bool {
-        self.size == other.size
-            && self.seconds == other.seconds
-            && (self.nanos == other.nanos || self.nanos == 0 || other.nanos == 0)
+        if self.size != other.size {
+            return false;
+        }
+        let whole = |fingerprint: &Self| {
+            u128::from(fingerprint.seconds) * 1_000_000_000 + u128::from(fingerprint.nanos)
+        };
+        whole(self).abs_diff(whole(other)) < 1_000
+            || (self.seconds == other.seconds && (self.nanos == 0 || other.nanos == 0))
     }
 }
 
@@ -312,8 +322,40 @@ mod tests {
         let exact = fingerprint(12, 100, 500);
         assert!(exact.matches(&fingerprint(12, 100, 500)));
         assert!(exact.matches(&fingerprint(12, 100, 0)));
-        assert!(!exact.matches(&fingerprint(12, 100, 501)));
+        // A nanosecond apart is within the tolerance a rounded `stat` needs.
+        assert!(exact.matches(&fingerprint(12, 100, 501)));
         assert!(!exact.matches(&fingerprint(12, 101, 500)));
         assert!(!exact.matches(&fingerprint(13, 100, 500)));
+    }
+
+    /// Each pair is one file read twice in an Ubuntu 26.04 container: what
+    /// `stat -L --printf '%s %.9Y %n'` printed, and the `st_mtime_ns` of the
+    /// same file. There the printed time was 67 ns above the real one, then
+    /// 90 ns below it.
+    #[test]
+    fn a_printed_time_matches_the_exact_one_it_rounds() {
+        let printed = fingerprint(3, 1_798_128_952, 758_014_400);
+        assert!(printed.matches(&fingerprint(3, 1_798_128_952, 758_014_333)));
+        let printed = fingerprint(12, 1_798_128_913, 44_149_900);
+        assert!(printed.matches(&fingerprint(12, 1_798_128_913, 44_149_990)));
+    }
+
+    /// Rounding carried the printed time into the next second: the same
+    /// container printed 1798114476.000000000 for a file whose `st_mtime_ns`
+    /// ended in 999999900.
+    #[test]
+    fn a_time_rounded_into_the_next_second_still_matches() {
+        let printed = fingerprint(12, 1_798_114_476, 0);
+        let exact = fingerprint(12, 1_798_114_475, 999_999_900);
+        assert!(printed.matches(&exact));
+        assert!(exact.matches(&printed));
+    }
+
+    #[test]
+    fn a_file_rewritten_a_millisecond_later_does_not_match() {
+        let before = fingerprint(4, 1_798_114_475, 123_456_000);
+        assert!(!before.matches(&fingerprint(4, 1_798_114_475, 124_456_000)));
+        let before = fingerprint(4, 1_798_114_475, 999_500_000);
+        assert!(!before.matches(&fingerprint(4, 1_798_114_476, 500_000)));
     }
 }
