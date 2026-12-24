@@ -10,7 +10,7 @@
 //! and the cascade follows the edges that were submitted rather than the
 //! graph the workflow would build today.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -171,8 +171,7 @@ fn select_by_names(args: &CancelArgs, db: &ox_state::db::StateDb) -> Result<Vec<
         }
     }
 
-    let edges = db.job_edges()?;
-    Ok(downstream_closure(&edges, roots))
+    Ok(downstream_closure(&db.job_edges()?, &roots))
 }
 
 /// What to tell someone whose name matched nothing.
@@ -238,17 +237,21 @@ fn find_target_job(job_graph: &JobGraph, target: &str) -> Result<JobId> {
 
 /// The roots and everything that depends on them, as `state.db` recorded the
 /// graph when it was submitted.
-fn downstream_closure(edges: &[(String, String)], roots: Vec<String>) -> Vec<String> {
-    let mut visited: HashSet<String> = roots.iter().cloned().collect();
-    let mut queue: VecDeque<String> = roots.into_iter().collect();
-    while let Some(current) = queue.pop_front() {
-        for (from, to) in edges {
-            if *from == current && visited.insert(to.clone()) {
-                queue.push_back(to.clone());
+fn downstream_closure(edges: &[(String, String)], roots: &[String]) -> Vec<String> {
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (from, to) in edges {
+        dependents.entry(from).or_default().push(to);
+    }
+    let mut selected: HashSet<&str> = roots.iter().map(String::as_str).collect();
+    let mut queue: Vec<&str> = selected.iter().copied().collect();
+    while let Some(job) = queue.pop() {
+        for &dependent in dependents.get(job).into_iter().flatten() {
+            if selected.insert(dependent) {
+                queue.push(dependent);
             }
         }
     }
-    visited.into_iter().collect()
+    selected.into_iter().map(String::from).collect()
 }
 
 // ---------------------------------------------------------------------------
