@@ -122,7 +122,9 @@ impl EndedJob {
 
     fn node(&self) -> Option<String> {
         let node = &self.record.as_ref()?.node;
-        (!node.is_empty()).then(|| node.clone())
+        // What `sacct` prints for a job that never reached a node — a
+        // cancellation, or a dependent SLURM killed.
+        (!node.is_empty() && node != "None assigned").then(|| node.clone())
     }
 
     fn event(&self) -> Event {
@@ -253,6 +255,12 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
                 .filter(|job| job.status == JobStatus::Completed)
                 .map(|job| (job.submission.job_id.clone(), job))
         };
+        // The node, though, is recorded for every job that ended: it is the
+        // first thing one looks for after a failure on a cluster.
+        let nodes = jobs
+            .iter()
+            .filter_map(|job| Some((job.submission.job_id.clone(), job.node()?)))
+            .collect();
         db.record_synced_job_history(
             &run,
             &jobs
@@ -268,9 +276,7 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
                 .filter_map(|(id, job)| Some((id, job.peak_memory_bytes()?)))
                 .collect(),
             &HashMap::new(),
-            &completed()
-                .filter_map(|(id, job)| Some((id, job.node()?)))
-                .collect(),
+            &nodes,
         )?;
         events.insert(run, jobs.iter().map(|job| job.event()).collect());
     }

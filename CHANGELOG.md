@@ -103,6 +103,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded at submission. Registering a graph replaces the edges into its own
   jobs, so a dependency the workflow no longer declares stops making the
   cascade reach a job that never waited for it (#67).
+- A failed job carries the node it ran on, in `ox status --json --units` and
+  in `ox history`: the node was recorded for completed jobs only, so the first
+  thing one looks for after a failure on a cluster was missing (#67).
 - A SLURM state of `CANCELLED by <uid>`, which is what a real `sacct` prints, is
   read as cancelled. It used to read as running, so `--follow` never ended (#68).
 - `ox history` no longer closes a detached SLURM run a second after submission

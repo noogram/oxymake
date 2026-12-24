@@ -942,6 +942,28 @@ shell = "cat a.txt > b.txt"
     let statuses = fake.statuses();
     assert_eq!(statuses["a"], "failed", "{statuses:?}");
     assert_eq!(statuses["b"], "cancelled", "{statuses:?}");
+
+    // History names the node a job failed on, and names none for the
+    // dependent that never reached one.
+    let run: String = fake
+        .db()
+        .query_row("SELECT run_id FROM job_history", [], |row| row.get(0))
+        .expect("the ends left no row in job_history");
+    let listed = fake.output(&["history", "--run-id", &run, "--json"]);
+    // One job per line.
+    let rows: Vec<Value> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect(line))
+        .collect();
+    for row in &rows {
+        let expected = match row["job_id"].as_str() {
+            Some("a") => Value::String("c1".into()),
+            _ => Value::Null,
+        };
+        assert_eq!(row["node"], expected, "{row}");
+    }
+    assert_eq!(rows.len(), 2, "{rows:?}");
 }
 
 /// Rule 8: the staging directory is under the project unless the workflow
@@ -1763,6 +1785,13 @@ shell = "echo the-node-spoke >&2; exit 9"
     assert_ne!(closed["completed_at"], Value::Null, "{closed}");
     assert_eq!(closed["failed"], 1, "{closed}");
     assert_eq!(closed["succeeded"], 0, "{closed}");
+
+    // The node a job failed on is the first thing one looks for on a cluster.
+    let run = closed["run_id"]
+        .as_str()
+        .expect("the run has no id: {closed}");
+    let row = json(&fake.output(&["history", "--run-id", run, "--json"]).stdout);
+    assert_eq!(row["node"], "c1", "a failed job must name its node: {row}");
 }
 
 /// Row 8 with `--follow`: the log the node wrote is where `ox logs` looks.
