@@ -2283,13 +2283,26 @@ impl StateDb {
     // Job edges (DAG visualization)
     // -------------------------------------------------------------------
 
-    /// Register job-to-job dependency edges for DAG visualization.
+    /// Register the dependency edges of one graph: what each of its jobs
+    /// waits for, and what `ox cancel` must cascade to.
     ///
     /// Each tuple is `(from_job, to_job)` where `from_job` is upstream of
-    /// `to_job`. Existing edges are silently skipped via `INSERT OR IGNORE`.
-    pub fn register_edges(&self, edges: &[(String, String)]) -> Result<(), StateError> {
+    /// `to_job`. `job_ids` is every job of the graph being registered: the
+    /// edges *into* those jobs are replaced, so a dependency the workflow no
+    /// longer has stops being one. Edges into any other job are left alone —
+    /// two graphs of one project are registered separately and neither owns
+    /// the other's edges.
+    pub fn register_edges(
+        &self,
+        job_ids: &[String],
+        edges: &[(String, String)],
+    ) -> Result<(), StateError> {
         let tx = self.conn.unchecked_transaction()?;
         {
+            let mut clear = tx.prepare("DELETE FROM job_edges WHERE to_job = ?1")?;
+            for job in job_ids {
+                clear.execute(rusqlite::params![job])?;
+            }
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO job_edges (from_job, to_job, edge_type)
                  VALUES (?1, ?2, 'dependency')",
@@ -2767,8 +2780,12 @@ impl StateBackend for StateDb {
         self.jobs_with_logs(rule, failed_only)
     }
 
-    fn register_edges(&self, edges: &[(String, String)]) -> Result<(), StateError> {
-        self.register_edges(edges)
+    fn register_edges(
+        &self,
+        job_ids: &[String],
+        edges: &[(String, String)],
+    ) -> Result<(), StateError> {
+        self.register_edges(job_ids, edges)
     }
 
     fn job_edges(&self) -> Result<Vec<(String, String)>, StateError> {
@@ -3808,7 +3825,8 @@ mod tests {
             ("build".to_string(), "test".to_string()),
             ("test".to_string(), "deploy".to_string()),
         ];
-        db.register_edges(&edges).unwrap();
+        db.register_edges(&["test".into(), "deploy".into()], &edges)
+            .unwrap();
 
         let result = db.job_edges().unwrap();
         assert_eq!(result.len(), 2);
@@ -3820,9 +3838,36 @@ mod tests {
     fn register_edges_is_idempotent() {
         let (_tmp, db) = temp_db();
         let edges = vec![("a".to_string(), "b".to_string())];
-        db.register_edges(&edges).unwrap();
-        db.register_edges(&edges).unwrap(); // should not fail
+        let jobs = vec!["b".to_string()];
+        db.register_edges(&jobs, &edges).unwrap();
+        db.register_edges(&jobs, &edges).unwrap(); // should not fail
         assert_eq!(db.job_edges().unwrap().len(), 1);
+    }
+
+    /// Registering a graph again replaces the edges into *its* jobs, so a
+    /// dependency the workflow no longer has stops making `ox cancel` cascade
+    /// to a job that never waited for it. Another graph's edges stay (#67).
+    #[test]
+    fn registering_a_graph_replaces_only_the_edges_into_its_own_jobs() {
+        let (_tmp, db) = temp_db();
+        db.register_edges(&["b".into()], &[("a".into(), "b".into())])
+            .unwrap();
+        db.register_edges(&["d".into()], &[("c".into(), "d".into())])
+            .unwrap();
+
+        // `b` now reads from `e` instead of `a`.
+        db.register_edges(&["b".into()], &[("e".into(), "b".into())])
+            .unwrap();
+
+        let mut edges = db.job_edges().unwrap();
+        edges.sort();
+        assert_eq!(
+            edges,
+            vec![
+                ("c".to_string(), "d".to_string()),
+                ("e".to_string(), "b".to_string()),
+            ],
+        );
     }
 
     /// Verify that `StateDb` can be used through the `StateBackend` trait.
@@ -4125,7 +4170,8 @@ mod tests {
             ("build".to_string(), "test".to_string()),
             ("test".to_string(), "deploy".to_string()),
         ];
-        db.register_edges(&edges).unwrap();
+        db.register_edges(&["test".into(), "deploy".into()], &edges)
+            .unwrap();
 
         // Initially all pending: test blocked by build, deploy blocked by test.
         let pending = db.pending_jobs_with_blockers().unwrap();

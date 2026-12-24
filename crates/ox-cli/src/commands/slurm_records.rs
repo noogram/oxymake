@@ -122,7 +122,9 @@ impl EndedJob {
 
     fn node(&self) -> Option<String> {
         let node = &self.record.as_ref()?.node;
-        (!node.is_empty()).then(|| node.clone())
+        // What `sacct` prints for a job that never reached a node — a
+        // cancellation, or a dependent SLURM killed.
+        (!node.is_empty() && node != "None assigned").then(|| node.clone())
     }
 
     fn event(&self) -> Event {
@@ -253,6 +255,12 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
                 .filter(|job| job.status == JobStatus::Completed)
                 .map(|job| (job.submission.job_id.clone(), job))
         };
+        // The node, though, is recorded for every job that ended: it is the
+        // first thing one looks for after a failure on a cluster.
+        let nodes = jobs
+            .iter()
+            .filter_map(|job| Some((job.submission.job_id.clone(), job.node()?)))
+            .collect();
         db.record_synced_job_history(
             &run,
             &jobs
@@ -268,9 +276,7 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
                 .filter_map(|(id, job)| Some((id, job.peak_memory_bytes()?)))
                 .collect(),
             &HashMap::new(),
-            &completed()
-                .filter_map(|(id, job)| Some((id, job.node()?)))
-                .collect(),
+            &nodes,
         )?;
         events.insert(run, jobs.iter().map(|job| job.event()).collect());
     }
@@ -346,9 +352,11 @@ pub(super) struct EarlierJobs {
 }
 
 /// Learn from SLURM and state.db what earlier runs did with the jobs of
-/// `graph`. When SLURM cannot say whether it still has some of them, a run
-/// that would submit them (`submitting`) stops: two jobs would write the same
-/// outputs. Any other run only warns.
+/// `graph`. When SLURM cannot say whether it still has some of them, the run
+/// stops whatever its executor: those jobs will write their outputs, so no
+/// other process may write them too, and the submission IDs in state.db are
+/// the only way back to them. `submitting` says whether the run would submit
+/// to SLURM itself, which is the case where state.db must also be readable.
 pub(super) fn earlier_jobs(
     state_db: &Path,
     graph: &JobGraph,
@@ -397,14 +405,14 @@ pub(super) fn earlier_jobs(
                     jobs.len(),
                     jobs.join(", ")
                 );
-                if submitting {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "nothing was submitted: SLURM did not say whether it still has {jobs}"
-                        )
-                    });
-                }
-                eprintln!("warning: SLURM did not say whether it still has {jobs}: {e:#}");
+                return Err(e).with_context(|| {
+                    format!(
+                        "nothing was run: SLURM did not say whether it still has {jobs}. \
+                         Run the same command again once SLURM answers; if this project no \
+                         longer belongs to that cluster, forget those jobs with \
+                         'ox clean --state-only --force'"
+                    )
+                });
             }
         }
     }

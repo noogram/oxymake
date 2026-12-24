@@ -161,14 +161,25 @@ observes the last one closes it with the real counts.
 
 The start of every `ox run --executor slurm` asks SLURM about the jobs
 `state.db` still has as submitted. A job SLURM completed is recorded in the
-cache and skipped; a job SLURM still has is adopted and never submitted twice;
-and if SLURM cannot be read while a job of the graph may still be out there,
-nothing is submitted and the error says so. `ox run` with any other executor
-refuses to start when SLURM answers that it still has a job of the graph, and
-only warns when SLURM cannot be read at all. A job in flight that
+cache and skipped; a job SLURM still has is adopted and never submitted twice.
+If SLURM cannot be read while a job of the graph may still be out there, `ox
+run` runs nothing and changes nothing in `state.db` — whatever executor it was
+asked for, since the jobs out there will write the same outputs. The error
+names those jobs and `ox clean --state-only --force`, which forgets them for a
+copy of the project that no longer belongs to that cluster. `ox run` with any
+other executor also refuses when SLURM *answers* that it still has a job of the
+graph. A job in flight that
 `--forcerun` selects, whose rule changed, whose input changed after it started,
 or that depends on a job which has to run again, stops the run before any
-submission, naming the job and `ox cancel <job>`. See
+submission, naming the job and `ox cancel <job>`.
+
+`ox run --executor slurm` holds an exclusive lock on
+`.oxymake/slurm-submit.lock` from that first question until the whole graph is
+submitted — before `--follow` begins to poll, and before a run with a local
+override hands over to the scheduler. A second submission prints `Waiting for
+another 'ox' process to finish submitting to SLURM…`, then adopts what the
+first one submitted. A filesystem on which the lock cannot be taken is an error
+raised before anything is submitted. See
 [OxyMake × SLURM](../concepts/slurm-integration.md#submit-disconnect-resume).
 
 **Local interruption.** The first Ctrl+C (or `SIGTERM`, which is what
@@ -600,6 +611,15 @@ ox clean --events --dry-run # Review retained NDJSON event logs
 ox clean --events --yes     # Remove retained NDJSON event logs
 ```
 
+`ox clean` refuses to clear the execution state while `state.db` holds jobs
+that were submitted to SLURM and have not ended: forgetting their submission
+IDs would leave the allocations running with nothing able to find them. The
+refusal names the jobs and points to `ox status` and `ox cancel`; no cluster is
+queried to decide it. `--force` clears them anyway, which is what a copy of a
+project that no longer belongs to that cluster needs. `--state`, the escape
+hatch for a corrupt database, deletes the file without opening it and is not
+affected.
+
 `--events` is the explicit retention control for `.oxymake/events/*.ndjson`.
 It follows the command's normal confirmation, `--dry-run`, and `--json`
 behaviour. A live session blocks removal unless `--force` is supplied, using
@@ -626,15 +646,26 @@ under [`ox run`](#ox-run).
 It has no run selector: job/output selection and sibling-driver cancellation
 retain their existing meanings.
 
-Jobs with SLURM are cancelled with `scancel` **before** any local row changes,
-so a refused `scancel` fails the command and leaves `state.db` naming the jobs:
-a retry still finds them. A job that has already ended is not an error. Before
-selecting, `ox cancel` asks SLURM which jobs have ended and records them; when
-SLURM cannot be read it warns and tries `scancel` anyway. The summary line adds
+`ox cancel` first asks SLURM which jobs have already ended and records those
+ends; when SLURM cannot be read it warns and tries `scancel` anyway. It then
+cancels the jobs SLURM may still have with `scancel` **before** it marks any
+job cancelled locally, so a refused `scancel` fails the command and leaves
+`state.db` naming the jobs: a retry still finds them. A job that has already
+ended is not an error. Before any of this it takes the same lock as
+`ox run --executor slurm`, waiting for a submission in progress to finish:
+a job submitted while `ox cancel` worked would otherwise be left with SLURM
+while its row said `cancelled`. The summary line adds
 `, N SLURM job(s) cancelled`, and `--json` adds `slurm_cancelled` beside
-`cancelled`, `signalled` and `job_ids`. Cancelling a job also cancels its
-downstream dependents, and SLURM itself cancels the dependents of a job that
-fails (`--kill-on-invalid-dep=yes`).
+`cancelled`, `signalled` and `job_ids`.
+
+Cancelling a job also cancels its downstream dependents, and SLURM itself
+cancels the dependents of a job that fails (`--kill-on-invalid-dep=yes`). A
+name is read against `state.db` first: a job it holds is that job, whatever
+the workflow's default targets select and even if the Oxymakefile no longer
+has it. Any other name is an output path, resolved by asking the workflow for
+that target. The dependents come from the edges `state.db` recorded when the
+graph was submitted, so the cascade follows what is out there rather than what
+the workflow would build today.
 
 ### `ox top`
 

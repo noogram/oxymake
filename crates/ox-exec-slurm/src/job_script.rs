@@ -400,11 +400,13 @@ pub(crate) fn shell_quote(value: &str) -> String {
 pub fn unapplied_environment(job: &ConcreteJob) -> Option<&'static str> {
     match &job.environment {
         None | Some(EnvSpec::System | EnvSpec::Conda { .. }) => None,
-        // A requirements file is installed; a project is not.
+        // The script installs a requirements file, but creates and activates
+        // no environment to install it into, so the command does not run in
+        // the one the rule declares (#73).
         Some(EnvSpec::Uv {
             requirements: Some(_),
             ..
-        }) => None,
+        }) => Some("uv requirements"),
         Some(EnvSpec::Uv { .. }) => Some("uv project"),
         Some(EnvSpec::Docker { .. }) => Some("docker"),
         Some(EnvSpec::Apptainer { .. }) => Some("apptainer"),
@@ -749,7 +751,7 @@ mod tests {
                     project: None,
                     requirements: Some("requirements.txt".into()),
                 },
-                None,
+                Some("uv requirements"),
             ),
             (
                 EnvSpec::Uv {

@@ -5,8 +5,10 @@
 //! - `ox cancel --all` — cancel every running/pending job
 //! - `ox cancel --rule <name>` — cancel all jobs for a rule (legacy)
 //!
-//! When job names are given, the Oxymakefile is loaded to build the dependency
-//! graph so that downstream cascade can be computed.
+//! A name is read against `state.db` first and the Oxymakefile only after, so
+//! a running job is reachable whatever the workflow's default targets select,
+//! and the cascade follows the edges that were submitted rather than the
+//! graph the workflow would build today.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use ox_core::job_graph::JobGraph;
 use ox_core::model::{JobId, OutputRef};
 use ox_core::resolver::ResolveRequest;
 
-use super::{common, slurm_records};
+use super::{common, slurm_records, submit_lock};
 
 // ---------------------------------------------------------------------------
 // Args
@@ -65,6 +67,11 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         anyhow::bail!("No OxyMake state found. Run 'ox run' first.");
     }
 
+    // A job submitted while this command works would be left with SLURM while
+    // its row said `cancelled`: wait for a submission in progress to finish
+    // before reading state.db at all.
+    let _submitting = submit_lock::SubmitLock::take(Path::new(".oxymake"))?;
+
     let db = ox_state::db::StateDb::open(db_path).context("failed to open state database")?;
 
     // Jobs that have ended are not cancelled. When SLURM cannot say, the
@@ -78,7 +85,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     // Determine which job IDs to cancel.
     let selected = if !args.names.is_empty() {
-        select_by_names(&args)?
+        select_by_names(&args, &db)?
     } else {
         let session_id = resolve_session_id(&db, args.session)?;
         db.cancellable_job_ids(args.rule.as_deref(), session_id.as_deref())?
@@ -137,16 +144,58 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
 /// Select specific jobs by name and include their downstream dependents.
 ///
-/// Loads the Oxymakefile to build the job graph, resolves each name to a
-/// `JobId`, computes the transitive downstream closure, then cancels every
-/// matching ID in the state database.
-fn select_by_names(args: &CancelArgs) -> Result<Vec<String>> {
+/// A name that `state.db` holds as a job is that job: no workflow is loaded
+/// for it, so a job submitted through an explicit target — or one the
+/// Oxymakefile no longer has — is still reachable. Any other name is an
+/// output path, resolved by asking the workflow for *that* target rather than
+/// for its defaults.
+///
+/// The cascade then follows the edges `state.db` recorded when the graph was
+/// submitted, which is what is out there, not what the workflow would build
+/// today.
+fn select_by_names(args: &CancelArgs, db: &ox_state::db::StateDb) -> Result<Vec<String>> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut paths: Vec<&String> = Vec::new();
+    for name in &args.names {
+        if db.job_status(name)?.is_some() {
+            roots.push(name.clone());
+        } else {
+            paths.push(name);
+        }
+    }
+
+    if !paths.is_empty() {
+        let job_graph = graph_for(args, &paths).with_context(|| unknown_names(&paths))?;
+        for name in &paths {
+            roots.push(find_target_job(&job_graph, name)?.to_string());
+        }
+    }
+
+    let edges = db.job_edges()?;
+    Ok(downstream_closure(&edges, roots))
+}
+
+/// What to tell someone whose name matched nothing.
+fn unknown_names<S: AsRef<str>>(names: &[S]) -> String {
+    let list = names
+        .iter()
+        .map(|name| format!("'{}'", name.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no job found matching {list}. `ox status` lists the jobs OxyMake has, \
+         `ox plan` the targets of this workflow"
+    )
+}
+
+/// Resolve the workflow for the given target paths and build their graph.
+fn graph_for(args: &CancelArgs, paths: &[&String]) -> Result<JobGraph> {
     let file_path = PathBuf::from(&args.file);
     let workflow = common::load_workflow(&file_path)?;
     let config = common::workflow_config(&workflow);
-    let targets = common::resolve_targets(&workflow, &[]);
+    let wanted: Vec<String> = paths.iter().map(|name| (*name).clone()).collect();
+    let targets = common::resolve_targets(&workflow, &wanted);
 
-    // Build full graph so we can traverse dependencies.
     let existing_files = common::discover_source_files(&file_path, &workflow, &config, true);
     let request = ResolveRequest {
         targets,
@@ -155,19 +204,7 @@ fn select_by_names(args: &CancelArgs) -> Result<Vec<String>> {
     };
     let resolve_result = common::resolve(&file_path, &workflow.rules, &request)
         .context("failed to resolve targets")?;
-    let job_graph = JobGraph::build(resolve_result.jobs).context("failed to build JobGraph")?;
-
-    // Resolve each name → JobId, collect IDs + downstream closure.
-    let mut to_cancel: HashSet<JobId> = HashSet::new();
-    for name in &args.names {
-        let job_id = find_target_job(&job_graph, name)?;
-        let closure = downstream_closure(&job_graph, &job_id);
-        to_cancel.extend(closure);
-    }
-
-    // Return the selected IDs; remote cancellation happens before database updates.
-    let id_strings: Vec<String> = to_cancel.iter().map(|id| id.to_string()).collect();
-    Ok(id_strings)
+    JobGraph::build(resolve_result.jobs).context("failed to build JobGraph")
 }
 
 /// Find the job that produces the given target (job ID or output file path).
@@ -196,26 +233,22 @@ fn find_target_job(job_graph: &JobGraph, target: &str) -> Result<JobId> {
         }
     }
 
-    anyhow::bail!(
-        "no job found matching '{}'. Use `ox plan` to see available targets.",
-        target
-    )
+    anyhow::bail!("{}", unknown_names(&[target]))
 }
 
-/// Collect a job and all its transitive downstream dependents.
-fn downstream_closure(job_graph: &JobGraph, root: &JobId) -> HashSet<JobId> {
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(root.clone());
-    queue.push_back(root.clone());
+/// The roots and everything that depends on them, as `state.db` recorded the
+/// graph when it was submitted.
+fn downstream_closure(edges: &[(String, String)], roots: Vec<String>) -> Vec<String> {
+    let mut visited: HashSet<String> = roots.iter().cloned().collect();
+    let mut queue: VecDeque<String> = roots.into_iter().collect();
     while let Some(current) = queue.pop_front() {
-        for downstream in job_graph.downstream(&current) {
-            if visited.insert(downstream.clone()) {
-                queue.push_back(downstream.clone());
+        for (from, to) in edges {
+            if *from == current && visited.insert(to.clone()) {
+                queue.push_back(to.clone());
             }
         }
     }
-    visited
+    visited.into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------

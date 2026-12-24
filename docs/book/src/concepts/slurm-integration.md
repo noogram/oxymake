@@ -114,19 +114,37 @@ a change made while the job waits raises no error and is simply the input the
 job uses.
 
 **SLURM unreachable.** When neither `sacct` nor `squeue` answers and a job of
-the graph may still be out there, `ox run --executor slurm` submits nothing:
+the graph may still be out there, `ox run` runs nothing and changes nothing in
+`state.db` — whatever executor it was asked for:
 
 ```
-nothing was submitted: SLURM did not say whether it still has 3 job(s)
-submitted earlier (merge, train-s01, train-s02)
+nothing was run: SLURM did not say whether it still has 3 job(s) submitted
+earlier (merge, train-s01, train-s02). Run the same command again once SLURM
+answers; if this project no longer belongs to that cluster, forget those jobs
+with 'ox clean --state-only --force'
 ```
+
+The jobs are still out there and will still write their outputs, so no run of
+any executor may write them too, and the record that reaches them must survive.
+Once SLURM answers again, `ox status`, `ox cancel` and `ox run --executor
+slurm` each find the jobs where they were left. The way out named in the
+message is for the other case: a copy of the project that no longer belongs to
+that cluster, where no answer is ever coming.
 
 `ox status` prints `Warning: failed to read SLURM: …` and shows what `state.db`
 holds; with `--run <id>`, when that run has jobs in flight, it fails instead
 (`run_remote_unavailable` in `--json`). `ox cancel` warns and tries `scancel`
-anyway. A run with another executor only warns here and goes on — the refusal is
-reserved for the case where SLURM *answers* and says it still has a job of the
-graph, which is the one where a second writer is certain.
+anyway.
+
+**Two `ox` processes at once.** `ox run --executor slurm` holds a lock on
+`.oxymake/slurm-submit.lock` from the moment it asks SLURM what it still has
+until the whole graph is submitted; `ox cancel` takes the same lock before it
+reads `state.db`. A second submission says `Waiting for another 'ox' process to
+finish submitting to SLURM…`, then finds the jobs the first one submitted and
+submits none of them again. The lock is held by the operating system, so it is
+released whether the process exits, is killed, or dies. A filesystem that
+cannot lock — some network filesystems do not — is an error raised before
+anything is submitted.
 
 **A submission refused half-way.** Sites cap how many jobs one user may submit.
 The jobs SLURM already accepted are recorded and keep running; the error says
@@ -147,12 +165,13 @@ Each submitted job gets `<staging_dir>/<run-id>/<job-id>/`:
 |------|-----------|----------|
 | `job.sh` | `ox`, at submission | the `sbatch` script; its last line is `# ox-definition: <hash>`, the identity of what the job computes |
 | `started` | the job, when it first starts | the current time, then one `size mtime path` line per file the job reads: the rule's file inputs, its param files, and its script |
-| `ended` | the job, when it ends | the exit code and the time, then one line per declared file output |
+| `ended` | the job, when it ends | the exit code and the time, then one `size mtime path` line per declared file output **that exists** |
 | `slurm-<id>.log` | SLURM | standard output and standard error, together |
 
 No `ox` process is alive while the job runs, so the job records what only it can
-see. `started` and `ended` let a later command decide whether the outputs still
-belong to the inputs: it compares two observations of the same file reported by
+see. A declared output the job did not write leaves no line, and a missing line is
+how the check knows it is missing. `started` and `ended` let a later command
+decide whether the outputs still belong to the inputs: it compares two observations of the same file reported by
 the same filesystem, never the clocks of two hosts. A completed job enters the
 cache only when `job.sh` still carries the definition the run would submit, the
 inputs match `started`, the outputs match `ended`, and the script applied the
@@ -183,10 +202,11 @@ Plainly, before you plan a campaign around this:
   that completed on a compute node is computed when a later `ox` command reads
   its outputs, not on the node. For large outputs on a shared filesystem that
   read is the slow part of the next `ox run`.
-- **Some environments are not applied in job scripts.** `docker`, `apptainer`,
-  `nix` and `uv` projects have no effect: the command runs in the job's own
-  environment. `ox run` warns once per rule, and those jobs are never cached, so
-  they are submitted again on every run
+- **Environments are not applied in job scripts**, apart from `conda`.
+  `docker`, `apptainer`, `nix` and `uv` — both a project and a requirements
+  file — have no effect: the command runs in the job's own environment.
+  `ox run` warns once per rule, and those jobs are never cached, so they are
+  submitted again on every run
   ([#73](https://github.com/noogram/oxymake/issues/73)). See
   [Environments the SLURM backend does not apply](#environments-the-slurm-backend-does-not-apply).
 - **A time limit is a failure.** Nothing requeues a `TIMEOUT` job and `retries`
@@ -197,6 +217,9 @@ Plainly, before you plan a campaign around this:
 - **The project must be where both sides can reach it**, and a project on a
   network filesystem is not officially supported yet
   ([#71](https://github.com/noogram/oxymake/issues/71)).
+- **A local run and a SLURM run of the same jobs, started at the same time, do
+  not see each other.** The submission lock holds two SLURM submissions apart,
+  not a SLURM submission and a local run.
 
 
 ## Running a rule on the submitting host
@@ -736,23 +759,29 @@ eval "$(conda shell.bash hook)"
 conda activate torch-env
 ```
 
-`conda activate` changes the script's own shell, so it takes effect. A `uv`
-environment with a `requirements` file emits `uv pip install -r <file>`, which
-also takes effect — but it needs network access on the compute node, which many
-sites do not give.
+`conda activate` changes the script's own shell, so it takes effect. It is the
+only environment that does. A `uv` environment with a `requirements` file emits
+`uv pip install -r <file>` without creating or activating a virtual environment
+to install into, so the rule's command does not run in the environment the rule
+declares; it is treated as unapplied, like the others below, until
+[#73](https://github.com/noogram/oxymake/issues/73).
 
 ### Environments the SLURM backend does not apply
 
 > **Known limitation**
 > ([#73](https://github.com/noogram/oxymake/issues/73)). `docker`, `apptainer`,
-> `nix` and a `uv` **project** have no effect on a SLURM job. The command runs
-> in the environment of the job itself.
+> `nix` and `uv` — a project and a requirements file alike — have no effect on
+> a SLURM job. The command runs in the environment of the job itself.
 
 The local executor wraps the command (`docker run`, `apptainer exec`, `nix
 develop -c`, `uv run`); the SLURM job script does not. A `docker` or
 `apptainer` environment assigns `OXYMAKE_CONTAINER_CMD` in the script, and
 nothing expands it; `nix` emits no setup at all; a `uv` project emits only
-`module load uv`, so the interpreter on `PATH` is unchanged.
+`module load uv`, so the interpreter on `PATH` is unchanged. A `uv`
+requirements file emits `uv pip install -r <file>` with no `uv venv` and no
+activation, so the packages go wherever `uv` finds an environment — or the
+install fails outright when it finds none — and either way the command does not
+run in the environment the rule names.
 
 Because the cache key covers the declared environment, a job that ran outside
 its environment must not be stored under a key that says otherwise. So such a
@@ -958,14 +987,15 @@ automatically: `slurmctld` generates the key at startup and shares it through a
 volume with `slurmdbd` and `slurmrestd`. Get a token with
 `docker exec slurmctld scontrol token lifespan=3600`.
 
-Run the lifecycle demo with `demo-slurm` from the same justfile, run the
-end-to-end tests with `test-slurm-docker`, and tear the cluster down with
-`slurm-down`.
+Run the lifecycle demo with `demo-slurm` from the same justfile, and tear the
+cluster down with `slurm-down`.
 
 Stub `sbatch`, `sacct`, `squeue`, `scancel` and `sinfo` scripts live in
 `tests/mock-slurm/` for tests that need no cluster at all. They are stubs, not
-SLURM: a procedure for validating OxyMake against a real cluster is
-[#69](https://github.com/noogram/oxymake/issues/69).
+SLURM. `tests/slurm-ci/` is the opposite: it runs `ox` against a real SLURM on
+every pull request that touches the backend. For a site of your own,
+[Validate on a Real Cluster](../cookbook/slurm-validation.md) gives the
+procedure.
 
 
 ## Common Pitfalls
@@ -973,11 +1003,13 @@ SLURM: a procedure for validating OxyMake against a real cluster is
 | Pitfall | Solution |
 |---------|----------|
 | **A second run while jobs are queued** | Nothing is resubmitted; but a changed rule or input makes `ox run` stop. Cancel the job or wait for it. |
+| **Two `ox run --executor slurm` at once** | The second waits for the first to finish submitting, then adopts its jobs. A SLURM run and a *local* run started together do not see each other. |
+| **SLURM unreachable with jobs in flight** | Every executor refuses, so nothing writes the outputs twice. Run again when SLURM answers; `ox clean --state-only --force` forgets the jobs for good. |
 | **Expecting `ox plan` to know the queue** | `ox plan` and `ox run --dry-run` never ask SLURM. Use `ox status`. |
 | **state.db on NFS** | Run `ox run` on a node with local disk. SQLite WAL mode fails on network filesystems ([#71](https://github.com/noogram/oxymake/issues/71)). |
 | **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
 | **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
-| **Containers on HPC** | `docker`/`apptainer`/`nix`/`uv` projects are **not applied**, and such jobs are never cached. Put the `apptainer exec …` invocation in the rule command. |
+| **Containers and interpreters on HPC** | Every environment but `conda` is **not applied** — `docker`, `apptainer`, `nix`, and `uv` whether it names a project or a requirements file — and such jobs are never cached. Put the `apptainer exec …` or `uv run …` invocation in the rule command. |
 | **Rewriting an input with the same size and time** | A job's record compares size and modification time, so such a change is invisible to it. |
 | **Job name too long** | Truncated automatically to 255 bytes. |
 | **mem + mem_per_cpu conflict** | OxyMake validates mutual exclusion at submission time with a clear error. |

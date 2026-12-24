@@ -2416,8 +2416,11 @@ fn status_reports_an_interrupted_sessions_row_as_orphaned_not_running() {
         },
     ])
     .unwrap();
-    db.register_edges(&[("substrate_tests".into(), "repro_spheres".into())])
-        .unwrap();
+    db.register_edges(
+        &["repro_spheres".into()],
+        &[("substrate_tests".into(), "repro_spheres".into())],
+    )
+    .unwrap();
 
     // A session claims the job and is then interrupted, leaving the row
     // at 'running' with nobody executing it.
