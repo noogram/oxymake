@@ -2443,7 +2443,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             .into_iter()
             .map(|(from, to)| (from.as_str().to_string(), to.as_str().to_string()))
             .collect();
-        let _ = db.register_edges(&edge_records);
+        let edge_jobs: Vec<String> = records.iter().map(|job| job.id.clone()).collect();
+        let _ = db.register_edges(&edge_jobs, &edge_records);
     }
 
     timer.mark("state_db_register");

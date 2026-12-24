@@ -2013,3 +2013,118 @@ fn requeued(change_input: bool) -> Fake {
     assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
     fake
 }
+
+// --------------------------------------------------------------------------
+// Cancelling a job the default targets do not select (#67)
+// --------------------------------------------------------------------------
+
+/// Submit the chain through an explicit target, then cancel under `name` and
+/// check that exactly `cancelled` ends up cancelled, locally and with SLURM.
+///
+/// The graph is submitted for `b.txt`, which the Oxymakefile's default targets
+/// do not select: with no `all` rule the default is the first rule by name,
+/// `a`. Selecting by name used to rebuild that default graph, which holds `a`
+/// alone — so `b` could not be named at all, and cancelling `a` left `b`
+/// pending with SLURM.
+fn cancelled_by_name(name: &str, cancelled: &[&str]) {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+
+    let output = fake.output(&["cancel", name]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let statuses = fake.statuses();
+    for job in ["a", "b"] {
+        let expected = if cancelled.contains(&job) {
+            ("cancelled", "CANCELLED by 1000")
+        } else {
+            ("pending", "PENDING")
+        };
+        assert_eq!(statuses[job], expected.0, "{statuses:?}");
+        assert_eq!(
+            fake.state(jobs[job]),
+            expected.1,
+            "SLURM job {} ({job}) is not as '{name}' should have left it",
+            jobs[job],
+        );
+    }
+}
+
+/// A job state.db holds is that job, whatever the workflow's default targets:
+/// the dependent of the chain is only reachable this way.
+#[test]
+fn a_job_outside_the_default_targets_is_cancelled_by_its_id() {
+    cancelled_by_name("b", &["b"]);
+}
+
+/// The same job, named by the output it produces.
+#[test]
+fn a_job_outside_the_default_targets_is_cancelled_by_its_output() {
+    cancelled_by_name("b.txt", &["b"]);
+}
+
+/// Cancelling a job cascades to the dependents that were submitted with it,
+/// which the default graph does not hold either.
+#[test]
+fn cancelling_a_job_cancels_the_dependent_submitted_with_it() {
+    cancelled_by_name("a", &["a", "b"]);
+    cancelled_by_name("a.txt", &["a", "b"]);
+}
+
+/// The case a run against a real cluster reported: a chain submitted through
+/// an explicit target while the workflow's default target is another rule
+/// entirely. Neither job of the chain is in the default graph, so naming the
+/// first used to answer `no job found` and leave both with the cluster.
+#[test]
+fn a_chain_no_default_target_selects_is_cancelled_by_name() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.aa]
+output = ["aa.txt"]
+shell = "echo other > aa.txt"
+[rule.gen]
+input = ["in.txt"]
+output = ["gen.txt"]
+shell = "cat in.txt > gen.txt"
+[rule.sum]
+input = ["gen.txt"]
+output = ["sum.txt"]
+shell = "cat gen.txt > sum.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["sum.txt"]);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+
+    let output = fake.output(&["cancel", "gen"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let statuses = fake.statuses();
+    for job in ["gen", "sum"] {
+        assert_eq!(statuses[job], "cancelled", "{statuses:?}");
+        assert_eq!(
+            fake.state(jobs[job]),
+            "CANCELLED by 1000",
+            "SLURM job {} ({job}) was left with the cluster",
+            jobs[job],
+        );
+    }
+}
+
+/// A name that is neither a job of state.db nor an output of this workflow
+/// must say where the jobs OxyMake has are listed.
+#[test]
+fn a_name_that_matches_no_job_points_at_ox_status() {
+    let fake = one_rule(None);
+    submit(&fake, &[]);
+
+    let output = fake.output(&["cancel", "no-such-job"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("ox status"),
+        "the error must point at the command that lists the jobs: {}",
+        stderr(&output),
+    );
+}

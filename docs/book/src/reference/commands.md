@@ -656,9 +656,16 @@ ended is not an error. Before any of this it takes the same lock as
 a job submitted while `ox cancel` worked would otherwise be left with SLURM
 while its row said `cancelled`. The summary line adds
 `, N SLURM job(s) cancelled`, and `--json` adds `slurm_cancelled` beside
-`cancelled`, `signalled` and `job_ids`. Cancelling a job also cancels its
-downstream dependents, and SLURM itself cancels the dependents of a job that
-fails (`--kill-on-invalid-dep=yes`).
+`cancelled`, `signalled` and `job_ids`.
+
+Cancelling a job also cancels its downstream dependents, and SLURM itself
+cancels the dependents of a job that fails (`--kill-on-invalid-dep=yes`). A
+name is read against `state.db` first: a job it holds is that job, whatever
+the workflow's default targets select and even if the Oxymakefile no longer
+has it. Any other name is an output path, resolved by asking the workflow for
+that target. The dependents come from the edges `state.db` recorded when the
+graph was submitted, so the cascade follows what is out there rather than what
+the workflow would build today.
 
 ### `ox top`
 

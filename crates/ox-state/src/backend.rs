@@ -180,8 +180,14 @@ pub trait StateBackend {
     // Job edges (DAG visualization)
     // -----------------------------------------------------------------
 
-    /// Register job-to-job dependency edges. Each tuple is `(from_job, to_job)`.
-    fn register_edges(&self, edges: &[(String, String)]) -> Result<(), StateError>;
+    /// Register the dependency edges of one graph. Each tuple is
+    /// `(from_job, to_job)`; `job_ids` is every job of that graph, whose
+    /// incoming edges are replaced.
+    fn register_edges(
+        &self,
+        job_ids: &[String],
+        edges: &[(String, String)],
+    ) -> Result<(), StateError>;
 
     /// Query all job-to-job edges. Returns `(from_job, to_job)` pairs.
     fn job_edges(&self) -> Result<Vec<(String, String)>, StateError>;

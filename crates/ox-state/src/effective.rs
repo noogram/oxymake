@@ -908,8 +908,11 @@ mod tests {
             },
         ])
         .unwrap();
-        db.register_edges(&[("substrate_tests".into(), "repro_spheres".into())])
-            .unwrap();
+        db.register_edges(
+            &["repro_spheres".into()],
+            &[("substrate_tests".into(), "repro_spheres".into())],
+        )
+        .unwrap();
         (tmp, db)
     }
 

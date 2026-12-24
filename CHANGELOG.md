@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `StateBackend::register_edges` (unstable) takes the jobs of the graph being
+  registered as well as its edges, and replaces the edges into those jobs. An
+  implementation keeps the insert and adds the delete; a caller passes the job
+  ids it registered (#67).
 - The default SLURM staging directory moves from `/tmp/oxymake-slurm` to
   `.oxymake/runs`. `ox` resolves it against the project directory;
   `SlurmConfig::default()` now carries the same relative path, which a library
@@ -88,6 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ox status` reads SLURM whatever `staging_dir` is set to, and shows a job as
   running or as queued with its SLURM job ID. It used to leave every job of a
   detached run `pending` for ever, whatever the cluster said (#68).
+- `ox cancel <job>` reaches a job whatever the workflow's default targets
+  select, and cancels the dependents that were submitted with it. Selecting by
+  name used to rebuild the graph of the default targets alone: a job submitted
+  through an explicit target could not be cancelled by name at all, and a job
+  inside that graph was cancelled while its dependents outside it stayed
+  queued — with SLURM, an allocation left in the queue that nothing could
+  reach. A name is now read against `state.db` first, any other name resolved
+  with that path as the target, and the cascade follows the edges `state.db`
+  recorded at submission. Registering a graph replaces the edges into its own
+  jobs, so a dependency the workflow no longer declares stops making the
+  cascade reach a job that never waited for it (#67).
 - A SLURM state of `CANCELLED by <uid>`, which is what a real `sacct` prints, is
   read as cancelled. It used to read as running, so `--follow` never ended (#68).
 - `ox history` no longer closes a detached SLURM run a second after submission
