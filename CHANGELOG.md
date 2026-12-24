@@ -49,12 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation keeps the insert and adds the delete; a caller passes the job
   ids it registered (#67).
 - The default SLURM staging directory moves from `/tmp/oxymake-slurm` to
-  `.oxymake/runs`. `ox` resolves it against the project directory;
-  `SlurmConfig::default()` now carries the same relative path, which a library
-  user resolves against the working directory. `/tmp` is local to one host on most clusters, which put a detached
-  run's scripts and logs where the submitting host could not read them.
-  **After upgrading**, check that the compute nodes can read the project
-  directory; if they cannot, set `staging_dir` to a path they can (#68).
+  `.oxymake/runs` inside the project. `/tmp` is local to one host on most
+  clusters, which put a detached run's scripts and logs where the submitting
+  host could not read them. `SlurmConfig::default()` carries the same path,
+  relative to the working directory. **After upgrading**, check that the compute
+  nodes can read the project directory; if they cannot, set `staging_dir` to a
+  path they can (#68).
 - A SLURM job now writes one log, `slurm-<slurm-job-id>.log`, holding standard
   output and standard error together, where it used to write
   `slurm-<slurm-job-id>.out` and `.err` side by side. `ox logs` reads it through
