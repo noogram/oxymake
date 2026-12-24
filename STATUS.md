@@ -387,9 +387,12 @@ Explicit `ResolveRequest::existing_files` remain source leaves in these APIs.
 shared, unstable workflow-relative discovery and cache-provenance policy used by
 CLI, MCP and `SessionBuilder`.
 
-SLURM's `SlurmExecutor::poll_status_with_record` is an **unstable** Rust API.
-It returns allocation status with optional accounting from the same poll;
-squeue fallback has no record. The CLI follow loop uses it to persist history.
+SLURM's Rust API is **unstable**: `SlurmExecutor::observe` and
+`poll_status_with_record`, `SubmissionContext`, `Submission` and the
+`job_trace` module. So are `StateDb::record_submission`, `settle_submissions`,
+`close_finished_submissions`, `reset_rows_for_submission` and
+`forget_submissions` with their types in `ox_state::db`. The CLI uses them to
+submit a run, leave it, and record later how its jobs ended.
 
 The public `ox_exec_local::worker_pool` Rust API is **unstable**.
 `WorkerPool::dispatch` returns `DispatchUsage` rather than `()`, and
@@ -430,9 +433,10 @@ canonical list lives in `docs/format/env-vars.md`.
   `mtime+hash`, `hash`). Overridden by `--cache-validation`; overrides
   the Oxymakefile `[config]` and `~/.config/oxymake/config.toml`.
 - `OX_WC_<wildcard>` — expose the resolved wildcard value to scripts. Set
-  only by the SLURM job-array script today, not by the local, Ray, or
-  non-array SLURM executors — see `docs/format/env-vars.md`.
-- `OX_JOB_ID` — same scope: set only by the SLURM job-array script today.
+  only by the SLURM job-array script, which no command submits today (#75),
+  not by the local, Ray, or non-array SLURM executors — see
+  `docs/format/env-vars.md`.
+- `OX_JOB_ID` — same scope: set only by the SLURM job-array script.
 
 ### Honoured external conventions (stable)
 

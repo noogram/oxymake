@@ -7,6 +7,198 @@ memory. This page explains how the two systems fit together — from job
 packaging through monitoring to real-cluster deployment.
 
 
+## Submit, disconnect, resume
+
+`ox run --executor slurm` submits the whole graph and returns. No `ox` process
+stays alive while the jobs wait in the queue or run, so you can close the
+session. Every later command — `ox status`, `ox cancel`, the next `ox run` —
+asks SLURM what became of the jobs it finds in `.oxymake/state.db`, records
+their ends, and takes it from there.
+
+Coming back on a different login node needs that node to see the same project
+directory, because everything a command reads is in `state.db` and in the job
+directories. **A project on a network filesystem is not officially supported
+yet** ([#71](https://github.com/noogram/oxymake/issues/71)): `state.db` is
+opened in SQLite WAL mode on every filesystem, and OxyMake neither detects the
+filesystem nor warns. One measurement exists — on a Lustre filesystem mounted
+with `flock`, between two login nodes of one site, four processes writing the
+same SQLite database produced no lost update, no stale read and no error
+(2026-12-24) — and that is one measurement on one mount, not a supported
+configuration.
+
+### The commands, in order
+
+```bash
+ox run --executor slurm        # submit, then return
+# log out
+ox status                      # what SLURM says now
+ox logs <job>                  # that job's output, as it is being written
+ox run --executor slurm        # cache what finished, submit what is left
+ox cancel <job>                # scancel that job and its dependents
+```
+
+**`ox run --executor slurm`** writes one `sbatch` script per job, submits in
+topological order with `--dependency=afterok` on the upstream jobs, and records
+each SLURM job ID in `state.db` as soon as `sbatch` returns. It prints the
+counts and `Use 'ox status' to check progress.`, then exits. With `--follow` it
+stays and reports each job as it ends.
+
+**`ox status`** reads the SLURM job IDs from `state.db`, asks `sacct` for all of
+them in one call and `squeue` for those accounting does not list. Jobs SLURM
+still has are shown as running, or as `queued as SLURM job <id>`; those states
+are displayed, never written to `state.db`. Jobs that have ended are recorded:
+state, exit code, start and end, node and peak memory go to `state.db` and to
+job history, and the run is closed once none of its jobs is pending or running.
+`ox status` never writes a cache entry (ADR-022).
+
+**`ox logs <job>`** prints the job's SLURM output. Standard output and standard
+error go to one file, `slurm-<slurm-job-id>.log`, in the job's directory; `ox
+logs` reads the path recorded at submission, so it works while the job runs and
+after it ends. SLURM creates the file when the job starts: on a job still in the
+queue, `ox logs` says it has no log file yet, and prints its status.
+`ox logs --follow <job>` tails it.
+
+**The next `ox run --executor slurm`** starts with the same reconciliation. Then:
+
+- a job SLURM completed, whose definition is still the one submitted and whose
+  tracked files have not changed, is recorded in the cache and skipped;
+- a job SLURM still has is adopted by the new run, never submitted a second
+  time, and the new jobs that need it get `--dependency=afterok:<its id>`;
+- everything else is submitted.
+
+**`ox cancel <job>`** calls `scancel` on that job and its dependents before it
+touches `state.db`. If `scancel` fails, the command fails and the rows are left
+as they were, so a retry still finds the jobs. `ox cancel --all` takes every
+running and pending job. It prints how many SLURM jobs it cancelled.
+
+### Cases worth knowing
+
+**A second `ox run` while jobs are running.** Nothing already with SLURM is
+submitted again. A job of the graph that you now ask to run anyway is refused
+rather than started twice:
+
+```
+job 'train-s01' is still with SLURM (job 12345), but its rule has changed since
+it was submitted; cancel it with 'ox cancel train-s01' or wait for its end, then
+run again
+```
+
+The same refusal names `--forcerun`, an input that changed after the job
+started, or an upstream job that has to run again. Two writers on one set of
+outputs is the failure this prevents; cancel the job or wait for it.
+
+**A failed job and its dependents.** Dependents are submitted with
+`--kill-on-invalid-dep=yes`, so SLURM cancels them as soon as the dependency
+fails instead of leaving them queued for ever with
+`DependencyNeverSatisfied`. The next `ox status` records the failure and the
+cancellations. The next `ox run` submits the failed job and its dependents
+again, and skips the jobs that succeeded.
+
+**An input changed while a job is in flight.** Same refusal, naming the file:
+
+```
+job 'train-s01' is still with SLURM (job 12345), but data/s01.csv changed after
+the job started; cancel it with 'ox cancel train-s01' or wait for its end, then
+run again
+```
+
+The way out is one of the two the message gives. Cancel it and run again, and
+the job is submitted with the new input. Or wait for it to end: it finishes with
+the input it read, and because that file no longer matches what it recorded, its
+outputs are **not** taken into the cache — the next run submits it again with
+the new input. Either way nothing is cached under the wrong inputs, and no two
+jobs write the same outputs at once. Note *after the job started*: a job that is
+still queued has
+recorded nothing yet, and will read the input as it stands when it starts — so
+a change made while the job waits raises no error and is simply the input the
+job uses.
+
+**SLURM unreachable.** When neither `sacct` nor `squeue` answers and a job of
+the graph may still be out there, `ox run --executor slurm` submits nothing:
+
+```
+nothing was submitted: SLURM did not say whether it still has 3 job(s)
+submitted earlier (merge, train-s01, train-s02)
+```
+
+`ox status` prints `Warning: failed to read SLURM: …` and shows what `state.db`
+holds; with `--run <id>`, when that run has jobs in flight, it fails instead
+(`run_remote_unavailable` in `--json`). `ox cancel` warns and tries `scancel`
+anyway. A run with another executor only warns here and goes on — the refusal is
+reserved for the case where SLURM *answers* and says it still has a job of the
+graph, which is the one where a second writer is certain.
+
+**A submission refused half-way.** Sites cap how many jobs one user may submit.
+The jobs SLURM already accepted are recorded and keep running; the error says
+how many, and the next `ox run` submits only the others:
+
+```
+SLURM DAG submission failed: … . 12 job(s) had already been submitted and are
+not cancelled: run the same command again to submit the others, or
+'ox cancel --all'
+```
+
+
+## What a job leaves in its directory
+
+Each submitted job gets `<staging_dir>/<run-id>/<job-id>/`:
+
+| File | Written by | Contents |
+|------|-----------|----------|
+| `job.sh` | `ox`, at submission | the `sbatch` script; its last line is `# ox-definition: <hash>`, the identity of what the job computes |
+| `started` | the job, when it first starts | the current time, then one `size mtime path` line per file the job reads: the rule's file inputs, its param files, and its script |
+| `ended` | the job, when it ends | the exit code and the time, then one line per declared file output |
+| `slurm-<id>.log` | SLURM | standard output and standard error, together |
+
+No `ox` process is alive while the job runs, so the job records what only it can
+see. `started` and `ended` let a later command decide whether the outputs still
+belong to the inputs: it compares two observations of the same file reported by
+the same filesystem, never the clocks of two hosts. A completed job enters the
+cache only when `job.sh` still carries the definition the run would submit, the
+inputs match `started`, the outputs match `ended`, and the script applied the
+environment the rule declares.
+
+This recognises a file by its **size and modification time**, which has two
+consequences:
+
+- A file rewritten with the same size and the same modification time is not
+  seen as changed. Content hashing happens on the host that runs `ox`, for the
+  cache key; the job itself hashes nothing.
+- `started` is written when the job starts, not when it is submitted. An input
+  changed while the job waits in the queue is read by the job as it is at that
+  moment, and counts as unchanged.
+
+A requeued job keeps the `started` of its first attempt, because what it
+resumes was computed from those files.
+
+
+## Known limits
+
+Plainly, before you plan a campaign around this:
+
+- **`ox plan` and `ox run --dry-run` do not ask SLURM.** They report what the
+  cache and the files say, so a job that is queued or running on the cluster is
+  listed as work to do. `ox status` is the command that knows.
+- **Output hashing happens on the host that runs `ox`.** The cache key of a job
+  that completed on a compute node is computed when a later `ox` command reads
+  its outputs, not on the node. For large outputs on a shared filesystem that
+  read is the slow part of the next `ox run`.
+- **Some environments are not applied in job scripts.** `docker`, `apptainer`,
+  `nix` and `uv` projects have no effect: the command runs in the job's own
+  environment. `ox run` warns once per rule, and those jobs are never cached, so
+  they are submitted again on every run
+  ([#73](https://github.com/noogram/oxymake/issues/73)). See
+  [Environments the SLURM backend does not apply](#environments-the-slurm-backend-does-not-apply).
+- **A time limit is a failure.** Nothing requeues a `TIMEOUT` job and `retries`
+  is not applied on SLURM
+  ([#72](https://github.com/noogram/oxymake/issues/72)).
+- **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
+  whole run back on the scheduler, which needs the `ox` process to stay alive.
+- **The project must be where both sides can reach it**, and a project on a
+  network filesystem is not officially supported yet
+  ([#71](https://github.com/noogram/oxymake/issues/71)).
+
+
 ## Running a rule on the submitting host
 
 Set `executor = "local"` on a rule that must run on the host running `ox`:
@@ -23,10 +215,9 @@ slurm` uses scheduler dispatch instead of DAG submission and waits for
 completion, including without `--follow`. Other rules still use SLURM.
 `--jobs N` bounds concurrent jobs, including cluster submissions, and defaults
 to **1**: with default flags, independent cluster jobs run one at a time.
-Increase `--jobs` to allow concurrent submissions. **The `ox` process must stay
-alive until the run completes.** A notice at run start explains this switch
-and prints the current job limit. Native DAG submission and job arrays are
-not used for mixed runs.
+**The `ox` process must stay alive until the run completes** — such a run
+cannot be detached and resumed. A notice at run start explains the switch and
+prints the current job limit.
 
 `--resource-budget` is allowed in a mixed SLURM run and applies only to jobs
 routed locally. For example, `--jobs 8 --resource-budget cpu=2` permits up to
@@ -48,13 +239,11 @@ checks neither block Ray nor switch SLURM away from DAG submission. Forced
 reruns count as active work. Site placement and multiple remote executors
 within one run are outside this feature's scope.
 
+
 ## The Three Graphs Meet SLURM
 
 Before any executor sees a job, OxyMake transforms the user's declarations
-through three graph representations. Understanding this pipeline is essential
-for understanding what SLURM actually receives.
-
-### Graph Transformation Pipeline
+through three graph representations.
 
 ```mermaid
 flowchart TD
@@ -62,15 +251,13 @@ flowchart TD
     B -->|"Wildcard resolution<br/>+ guard evaluation"| C["JobGraph<br/><i>Concrete: every job instance</i>"]
     C -->|"Optimization passes"| D["Optimized JobGraph"]
     D -->|"Cache pruning removes<br/>up-to-date jobs"| E["Uncached Subgraph"]
-    E -->|"submit_dag()"| F["sbatch scripts<br/><i>Per-job or job arrays<br/>with --dependency chains</i>"]
+    E -->|"submit_dag()"| F["sbatch scripts<br/><i>One per job, with<br/>--dependency chains</i>"]
     F -->|"sbatch --parsable<br/>+ --dependency=afterok"| G["SLURM Scheduler<br/><i>slurmctld</i>"]
 
     style A fill:#f9f,stroke:#333
     style F fill:#ff9,stroke:#333
     style G fill:#9ff,stroke:#333
 ```
-
-### Optimization Before Submission
 
 Before any executor sees the graph, OxyMake runs optimization passes:
 
@@ -81,62 +268,62 @@ Before any executor sees the graph, OxyMake runs optimization passes:
 | **Materialization elimination** | Removes unnecessary disk I/O |
 | **Critical path analysis** | Annotates the longest chain for priority |
 
-Only the **uncached subgraph** is submitted to SLURM. After pruning, `ox plan`
-reports the jobs that remain, in the standard plan format -- for a large,
-mostly-cached pipeline:
-
-```
-Plan: 12 rules, 847 jobs, 1203 source files
-```
+Only the **uncached subgraph** is submitted to SLURM. `ox plan` and
+`ox run --dry-run` report what remains after pruning. Neither asks SLURM
+anything: a job that is queued or running on the cluster does not appear in a
+plan as such. Use `ox status` for that.
 
 
 ## SLURM Job Packaging
 
-### Two Submission Modes
+### One sbatch per job, chained with `--dependency=afterok`
 
-OxyMake supports two SLURM submission strategies, chosen automatically:
+Each job gets its own `sbatch` script. Upstream dependencies are encoded as
+`--dependency=afterok:JOBID1:JOBID2`, with `--kill-on-invalid-dep=yes` so that
+dependents of a failed job are cancelled rather than left in the queue. Jobs are
+submitted in topological order, so upstream SLURM IDs are known before
+downstream jobs reference them. Cached upstream jobs are omitted — their
+outputs already exist on the shared filesystem — and so is a job of an earlier
+run that SLURM still has: the new jobs depend on its existing SLURM ID.
 
 ```mermaid
-flowchart TB
-    subgraph "OxyMake (Rust)"
-        A["Optimized JobGraph<br/>847 uncached jobs"]
+flowchart LR
+    subgraph "OxyMake DAG"
+        direction TB
+        A["generate-s01"]
+        B["generate-s02"]
+        C["process-s01"]
+        D["process-s02"]
+        E["merge"]
+        A --> C
+        B --> D
+        C --> E
+        D --> E
     end
 
-    A --> DECIDE{"Same rule,<br/>many wildcards?"}
-
-    DECIDE -->|"Yes"| ARRAY["Job Array<br/><i>1 sbatch + N tasks</i>"]
-    DECIDE -->|"No"| INDIVIDUAL["Individual Jobs<br/><i>N sbatch calls with<br/>--dependency=afterok chains</i>"]
-
-    subgraph "SLURM Cluster"
-        ARRAY --> SC["slurmctld"]
-        INDIVIDUAL --> SC
-        SC --> C1["c1"]
-        SC --> C2["c2"]
-        SC --> CN["..."]
+    subgraph "SLURM Submission"
+        direction TB
+        SA["sbatch generate-s01.sh<br/>→ SLURM 100"]
+        SB["sbatch generate-s02.sh<br/>→ SLURM 101"]
+        SC["sbatch --dependency=afterok:100<br/>process-s01.sh → SLURM 102"]
+        SD["sbatch --dependency=afterok:101<br/>process-s02.sh → SLURM 103"]
+        SE["sbatch --dependency=afterok:102:103<br/>merge.sh → SLURM 104"]
     end
 
-    style A fill:#ff9,stroke:#333
-    style SC fill:#9ff,stroke:#333
+    A -.-> SA
+    B -.-> SB
+    C -.-> SC
+    D -.-> SD
+    E -.-> SE
 ```
 
-**Mode 1: Individual jobs with `--dependency=afterok` chains.**
-Each job gets its own `sbatch` script. Upstream dependencies are encoded
-as `--dependency=afterok:JOBID1:JOBID2`. Jobs are submitted in
-topological order so that upstream SLURM IDs are known before downstream
-jobs reference them. Cached upstream jobs are omitted — their outputs
-already exist on the shared filesystem, so no SLURM dependency is needed.
+SLURM forgets a job some minutes after its end (`MinJobAge`) and then refuses it
+as a dependency, although accounting still reports its success. When `sbatch`
+refuses a submission that carries dependencies, OxyMake asks which of them have
+in fact completed and retries once without those.
 
-**Mode 2: Job arrays for wildcard-expanded rules.**
-When a single rule (e.g., `process`) expands to many concrete jobs via
-wildcards, OxyMake packages them as a single SLURM job array. One
-`sbatch` call submits all tasks. Each task reads its parameters from a
-JSON-lines file indexed by `SLURM_ARRAY_TASK_ID`.
-
-### Why `--dependency=afterok` Chains?
-
-Unlike the Ray executor (which generates a single driver script), the
-SLURM executor submits one `sbatch` per job (or job array) and lets
-SLURM's own scheduler enforce ordering:
+Why let SLURM enforce the ordering, rather than a long-running driver as the Ray
+executor does:
 
 | Benefit | Why |
 |---------|-----|
@@ -144,18 +331,19 @@ SLURM's own scheduler enforce ordering:
 | **Cluster-native visibility** | Every job appears in `squeue` and `sacct` |
 | **Granular accounting** | Per-job CPU time, memory, node assignment |
 | **Standard cancellation** | `scancel` works on individual jobs |
-| **Fair-share integration** | Jobs participate in the cluster's fair-share scheduler |
+| **Detachable** | Nothing has to stay alive on the login node |
 
-### Generated Job Script Structure
+`ox run` never submits a job array: a rule with N wildcard instances becomes N
+`sbatch` calls ([#75](https://github.com/noogram/oxymake/issues/75)).
 
-The Rust code in `ox-exec-slurm/src/job_script.rs` generates bash scripts
-that look like this:
+### Generated job script
+
+`ox-exec-slurm/src/job_script.rs` generates one bash script per job:
 
 ```bash
 #!/bin/bash
 #SBATCH --job-name=ox_process_j-042
-#SBATCH --output=/scratch/staging/run-550e8400-e29b-41d4-a716-446655440000/j-042/slurm-%j.out
-#SBATCH --error=/scratch/staging/run-550e8400-e29b-41d4-a716-446655440000/j-042/slurm-%j.err
+#SBATCH --output=/scratch/staging/run-550e8400/j-042/slurm-%j.log
 #SBATCH --partition=gpu
 #SBATCH --account=my-lab
 #SBATCH --cpus-per-task=4
@@ -165,6 +353,7 @@ that look like this:
 
 # --- Environment setup ---
 set -euo pipefail
+# Conda environment
 module load conda 2>/dev/null || true
 eval "$(conda shell.bash hook)"
 conda activate ml-env
@@ -172,85 +361,82 @@ conda activate ml-env
 # --- Working directory ---
 cd "/data/projects/my-pipeline"
 
+# --- Create output directories ---
+mkdir -p "results"
+
+# --- Record the inputs for ox ---
+ox_dir='/scratch/staging/run-550e8400/j-042'
+if stat --version > /dev/null 2>&1; then
+    ox_stat() { printf '%s\0' "$@" | LC_ALL=C xargs -0 stat -L --printf '%s %.9Y %n\n'; }
+else
+    ox_stat() { printf '%s\0' "$@" | LC_ALL=C xargs -0 stat -L -f '%z %Fm %N'; }
+fi
+rm -f "$ox_dir/ended"
+if [ ! -e "$ox_dir/started" ]; then
+    { date +%s; ox_stat 'data/s01.csv'; } > "$ox_dir/started.part" 2> /dev/null || true
+    mv -f "$ox_dir/started.part" "$ox_dir/started" 2> /dev/null || true
+fi
+
 # --- Execute command ---
+(
+trap - INT QUIT
 python train.py --sample=s01 --output=results/s01.parquet
+) <&0 &
+ox_command=$!
+for ox_signal in HUP INT QUIT USR1 USR2 TERM; do
+    trap "kill -s $ox_signal $ox_command 2> /dev/null || true" "$ox_signal"
+done
+while :; do
+    ox_status=0
+    wait "$ox_command" || ox_status=$?
+    [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
+done
+
+# --- Record the outputs for ox ---
+{ echo "$ox_status $(date +%s)"; ox_stat 'results/s01.parquet'; } > "$ox_dir/ended.part" 2> /dev/null || true
+mv -f "$ox_dir/ended.part" "$ox_dir/ended" 2> /dev/null || true
+exit "$ox_status"
+# ox-definition: 9f1c…
 ```
 
-Key design decisions:
-- **`cd` to project directory** (not staging dir) so that relative output
-  paths resolve to the same locations as the local executor — essential
-  for cache correctness.
-- **Job name truncated** to 255 characters (SLURM's limit).
-- **`set -euo pipefail`** so failures propagate immediately.
-- **`--time` derived from job timeout** with a 10% buffer if not
-  explicitly set via the `time` resource.
+Key points:
 
-
-### Job Array Script Structure
-
-For wildcard-expanded rules, OxyMake generates an array script with a
-parameter file:
-
-```bash
-#!/bin/bash
-#SBATCH --job-name=ox_array_align
-#SBATCH --array=0-4%2
-#SBATCH --output=/scratch/staging/slurm-%A_%a.out
-#SBATCH --error=/scratch/staging/slurm-%A_%a.err
-#SBATCH --partition=gpu
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=16G
-
-# --- Environment setup ---
-set -euo pipefail
-
-# --- Working directory ---
-cd "/data/projects/pipeline"
-
-# --- Array task dispatch ---
-PARAMS_FILE="$(dirname "$0")/array_params.jsonl"
-TASK_LINE=$(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$PARAMS_FILE")
-
-# Export wildcard values as environment variables
-export OX_JOB_ID=$(echo "$TASK_LINE" | python3 -c 'import sys,json; print(json.load(sys.stdin)["job_id"])')
-export OX_WC_sample=$(echo "$TASK_LINE" | python3 -c 'import sys,json; print(json.load(sys.stdin)["wildcards"]["sample"])')
-
-# --- Execute command ---
-TASK_CMD=$(echo "$TASK_LINE" | python3 -c 'import sys,json; print(json.load(sys.stdin)["command"])')
-eval "$TASK_CMD"
-```
-
-The companion `array_params.jsonl`:
-
-```json
-{"index":0,"job_id":"j-1","wildcards":{"sample":"A"},"command":"bwa mem -t 8 ref.fa data/A.fq > results/A.bam"}
-{"index":1,"job_id":"j-2","wildcards":{"sample":"B"},"command":"bwa mem -t 8 ref.fa data/B.fq > results/B.bam"}
-{"index":2,"job_id":"j-3","wildcards":{"sample":"C"},"command":"bwa mem -t 8 ref.fa data/C.fq > results/C.bam"}
-```
-
-The `%2` suffix in `--array=0-4%2` throttles to 2 concurrent tasks
-(configurable via `job_array.max_concurrent`).
+- **One log.** There is no `--error` directive, so SLURM writes standard error
+  to the `--output` file. `%j` becomes the SLURM job ID.
+- **`cd` to the project directory**, not to the staging directory, so relative
+  output paths resolve where the local executor would put them — required for
+  cache correctness.
+- **The command runs in a subshell, in the background**, and the script waits
+  for it. A `trap`, an `exec` or an `exit` inside the command therefore cannot
+  end the script before it has recorded the outputs, and a signal sent to the
+  batch shell alone is forwarded to the command at once. The command's exit
+  code is kept in `$ox_status` and is the script's own.
+- **The definition line is last**, after `exit`, so it is never executed. A
+  later `ox run` reads it to tell whether a job in flight is still the job it
+  would submit.
+- **Job name truncated** to 255 bytes (SLURM's limit), on a character boundary.
+- **`--time` derived from the job timeout** with a 10% buffer when the `time`
+  resource is not set. A 1-hour timeout becomes `--time=01:06:00`.
 
 
 ## The Bridge (ADR-008)
 
-The `Executor` trait formalizes the separation between OxyMake's
-scheduler and remote executors. The SLURM executor implements these
-communication directions:
+The `Executor` trait formalizes the separation between OxyMake's scheduler and
+remote executors:
 
 ```mermaid
 flowchart LR
     subgraph "OxyMake (Rust)"
         S["Scheduler<br/><i>DAG owner, cache, gates</i>"]
-        ST["ox status"]
+        ST["ox status / ox run / ox cancel<br/><i>reconciliation</i>"]
     end
 
     subgraph "Executor Trait"
         direction TB
         INIT["INIT<br/><i>init(), health_check()</i>"]
         SUB["SUBMIT<br/><i>submit_dag(), execute()</i>"]
-        MON["MONITOR<br/><i>poll_status()</i>"]
-        CTL["CONTROL<br/><i>cancel(), cleanup()</i>"]
+        MON["MONITOR<br/><i>observe()</i>"]
+        CTL["CONTROL<br/><i>cancel_slurm_jobs()</i>"]
     end
 
     subgraph "SLURM Cluster"
@@ -261,12 +447,10 @@ flowchart LR
     SUB -->|"sbatch --parsable"| R
     R -->|"sacct/squeue"| MON
     MON -->|"JobStatus"| ST
-    S -->|"cancel"| CTL
+    ST -->|"cancel"| CTL
     CTL -->|"scancel"| R
     INIT -->|"sinfo --version"| R
 ```
-
-### Separation of Concerns
 
 | Concern | OxyMake (Scheduler) | SLURM (Executor) |
 |---------|--------------------|----|
@@ -277,72 +461,70 @@ flowchart LR
 | **Task placement** | -- | Which node, backfill scheduling |
 | **Resource allocation** | -- | CPU, memory, GPU, GRES scheduling |
 | **Fair-share** | -- | Multi-user priority, QOS enforcement |
-| **Node management** | Failed node exclusion list | Node health, drain/resume |
+| **Ordering** | Topological submission order | `afterok` enforcement, dependent cancellation |
 
 
-### State Synchronization
+### State synchronization
 
-After submission, OxyMake stays connected via adaptive polling:
+`ox status`, `ox cancel` and the start of `ox run` share one reconciliation
+step. It begins from the submission IDs in `state.db` — not from any file in
+the staging directory — and ends with `state.db` and job history agreeing with
+SLURM:
 
 ```mermaid
 sequenceDiagram
-    participant OX as OxyMake Scheduler
-    participant FS as Shared Filesystem
+    participant OX as ox status / ox run / ox cancel
+    participant DB as .oxymake/state.db
     participant SC as slurmctld
-    participant C as Compute Nodes
+    participant FS as Job directories
 
-    OX->>FS: Write sbatch scripts to staging_dir
-    OX->>SC: sbatch --parsable job.sh
-    SC-->>OX: 12345 (SLURM job ID)
-    OX->>FS: Write meta.json
-
-    loop Adaptive Polling (5s-60s)
-        OX->>SC: sacct -j 12345 --parsable2
-        SC-->>OX: 12345|RUNNING|0:0|512M|00:05:30|c1
-        Note over OX: State change → reset backoff
-    end
-
-    alt sacct unavailable
-        OX->>SC: squeue -j 12345 -h -o %T
-        SC-->>OX: RUNNING
-    end
-
-    alt Job terminal (COMPLETED/FAILED)
-        OX->>OX: Map SLURM state → JobResult
-        OX->>FS: Collect slurm-*.out/err logs
-        OX->>FS: Clean staging directory
-    end
+    OX->>DB: SLURM job IDs of jobs not yet ended
+    OX->>SC: sacct -j id1,id2,…,idN
+    SC-->>OX: state, exit code, MaxRSS, elapsed, node, start, end
+    OX->>SC: squeue, for the jobs it did not list
+    SC-->>OX: state of those still in the queue
+    OX->>FS: the end record, for a job SLURM no longer knows
+    OX->>DB: record each end, once, and its history row
+    OX->>DB: close the run when no job is pending or running
 ```
 
-**Adaptive backoff** prevents overloading `slurmctld`:
-- Start at 5 seconds (configurable via `poll_interval_min`)
-- Multiply by 1.5× each poll with no state change
-- Cap at 60 seconds (configurable via `poll_interval_max`)
-- **Reset to minimum** on any state change
-- **Batch queries**: `sacct -j id1,id2,...,idN` — one call for all jobs
+Details that matter on a cluster:
 
-The `meta.json` contract:
+- **One query per round on the CLI.** Job IDs are batched into a single `sacct`
+  call, and a single `squeue` call for what it did not list, up to 1000 IDs per
+  call. REST mode has no batch endpoint here: it asks for one job per request.
+- **A job absent from both is gone.** SLURM forgets jobs after `MinJobAge`;
+  the job's own `ended` record then supplies its exit code and times. A job
+  absent from both with no `ended` record is reported as failed, saying SLURM
+  no longer knows it.
+- **An error is not an empty queue.** If the controller cannot be read, nothing
+  is concluded about the jobs it was asked about; see *SLURM unreachable* above.
+- **An end is recorded once.** The row must still carry the same SLURM job ID,
+  so a job that has since been submitted again is left alone, and the end goes
+  to whichever run owns the job by then. Any `ox` process may record it: the
+  session that submitted the job is usually gone.
+- **`ox status` persists no live state.** Queued and running states are overlaid
+  on what it prints; only ends are written, and no cache entry is ever written
+  from `ox status` (ADR-022).
 
-```json
-{
-  "executor": "slurm",
-  "version": 1,
-  "run_id": "run-550e8400-e29b-41d4-a716-446655440000",
-  "total_jobs": 847,
-  "active_jobs": 847,
-  "skipped_jobs": 102582,
-  "job_mapping": {
-    "align-A": "12345",
-    "align-B": "12346",
-    "sort-A": "12347"
-  }
-}
-```
+With `--follow`, the same reconciliation runs in a loop. The follow loop takes a
+round every 5 seconds, and each round asks SLURM at most once: that query starts
+at 5 seconds and grows by 1.5× up to 60 seconds while no job changes state,
+back to 5 seconds as soon as one does or a query fails. A cluster scheduler
+shared by hundreds of users should not be asked every few seconds about a job
+that runs for ten hours. As each job ends, `--follow` records what a completed
+job computed in the cache.
+
+The executor still writes `meta.json` in `<staging_dir>/<run-id>/` with the job
+mapping. Nothing requires it: `ox status` reads the executor and the submission
+IDs from `state.db`, and only falls back to `.oxymake/runs/<run-id>/meta.json`
+for a run with no record there.
 
 
 ## Resource Mapping
 
-OxyMake resources map to SLURM `#SBATCH` directives via `resource_mapper.rs`:
+In CLI mode, OxyMake resources map to SLURM `#SBATCH` directives
+(`resource_mapper.rs`). [REST mode](#mode-2-rest-api-slurmrestd) does not send them.
 
 | OxyMake | SLURM | Notes |
 |---------|-------|-------|
@@ -359,12 +541,13 @@ OxyMake resources map to SLURM `#SBATCH` directives via `resource_mapper.rs`:
 | `time` | `--time` | Wall time limit (HH:MM:SS) |
 | `qos` | `--qos` | Quality of Service |
 
+A key that is not in this table is ignored without a message — `constraint`,
+`account` and `hint` among them
+([#70](https://github.com/noogram/oxymake/issues/70)). Until that is fixed, pass
+them to every job of the workflow with `extra_flags` under `[executor.slurm]`.
+
 **Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
 OxyMake validates this at submission time and returns a clear error.
-
-**Timeout derivation**: If no explicit `time` resource is set but the job
-has a `timeout`, OxyMake derives `--time` with a 10% buffer. A 1-hour
-timeout becomes `--time=01:06:00`.
 
 ```toml
 [rule.train]
@@ -402,6 +585,7 @@ stateDiagram-v2
         RUNNING_STATE: RUNNING
         COMPLETING
         RESIZING
+        STAGE_OUT
     }
 
     state Failed {
@@ -420,393 +604,169 @@ stateDiagram-v2
     }
 ```
 
-### Failed Node Exclusion
+The state decides before the exit code: SLURM reports `0:0` for many of the
+jobs it kills, so any terminal state other than `COMPLETED` is a failure
+whatever the exit code. A state OxyMake does not know is treated as running,
+which keeps a command from recording an end it cannot describe.
 
-When a job reports `NODE_FAIL` or `BOOT_FAIL`, OxyMake:
-1. Queries `sacct` for the failing node's hostname
-2. Adds it to an in-memory exclusion set
-3. Passes `--exclude=node1,node2` on all future `sbatch` submissions
-4. Reports excluded nodes when the workflow completes
+A **time limit is a failure**, not a pause. Nothing requeues the job and
+`retries` is not applied on SLURM; a long computation that needs more wall time
+than the queue allows has to checkpoint and be resubmitted by hand. See
+[#72](https://github.com/noogram/oxymake/issues/72).
 
-This prevents cascading failures from bad hardware without requiring
-manual intervention.
+### Failed node exclusion
+
+When a job reports `NODE_FAIL` or `BOOT_FAIL`, the node is added to an
+in-memory exclusion set and later submissions of the **same `ox` process** carry
+`--exclude=node1,node2`. The set is not persisted, and a detached DAG
+submission sends every job before any of them runs, so this only has an effect
+in a mixed run, where the `ox` process stays alive and submits jobs one by one.
 
 
-## Monitoring: `sacct` Primary, `squeue` Fallback
-
-Status polling uses a two-tier strategy:
+## Monitoring: `sacct` first, `squeue` for the rest
 
 ```mermaid
 flowchart TD
-    START["Poll job status"] --> SACCT["sacct -j ID --parsable2"]
-    SACCT --> SACCT_OK{"Records<br/>found?"}
-    SACCT_OK -->|"Yes"| PARSE["Parse state,<br/>exit code, memory,<br/>elapsed, node"]
-    SACCT_OK -->|"No (empty or failed)"| SQUEUE["squeue -j ID -h -o %T"]
-    SQUEUE --> SQ_OK{"Job in<br/>queue?"}
-    SQ_OK -->|"Yes"| RUNNING["Report as<br/>Running/Queued"]
-    SQ_OK -->|"No"| RETRY["Wait 2s,<br/>retry sacct"]
-    RETRY --> RETRY_OK{"Found<br/>now?"}
-    RETRY_OK -->|"Yes"| PARSE
-    RETRY_OK -->|"No"| LOST["Report as<br/>JobNotFound"]
-    PARSE --> TERMINAL{"Terminal<br/>state?"}
-    TERMINAL -->|"Yes"| RESULT["Return JobResult<br/>(exit code, duration,<br/>peak memory, node)"]
-    TERMINAL -->|"No"| BACKOFF["Adaptive backoff<br/>(5s → 60s)"]
-    BACKOFF --> START
+    START["Jobs to observe"] --> SACCT["sacct -j id1,…,idN --parsable2<br/>SLURM_TIME_FORMAT=%s"]
+    SACCT --> MISSING{"Any job not<br/>listed?"}
+    MISSING -->|"No"| DONE["State, exit code, MaxRSS,<br/>elapsed, node, start, end"]
+    MISSING -->|"Yes"| SQUEUE["squeue, for those job IDs only<br/>-h -t all"]
+    SQUEUE --> SQ_OK{"In the<br/>queue?"}
+    SQ_OK -->|"Yes"| STATE["State only<br/><i>no usage, no times</i>"]
+    SQ_OK -->|"No"| GONE["SLURM no longer knows it:<br/>read the end the job recorded"]
+    SQUEUE -->|"error"| UNKNOWN["Nothing is known:<br/>submit nothing, warn or fail"]
 ```
 
-**Why the fallback?** Some HPC clusters don't have `slurmdbd`
-(the SLURM accounting daemon) configured, making `sacct` unavailable.
-`squeue` always works but provides less information (no exit codes,
-no memory stats, no elapsed time for completed jobs).
+**Why the fallback.** Some clusters run no `slurmdbd`, so `sacct` says nothing;
+and a job just submitted may not be in accounting yet. `squeue -t all` also
+covers a job that ended less than `MinJobAge` ago, which on such a cluster is
+the only source of its final state.
 
-**The 2-second retry** handles a race condition: a job can vanish from
-`squeue` (it finished) before `sacct` has ingested the accounting record.
-
-
-## Docker Setup: Containerized SLURM Cluster
-
-OxyMake ships a Docker Compose setup for local testing and CI:
-
-```mermaid
-graph TB
-    subgraph "docker-compose.yml"
-        MYSQL["mysql<br/><i>MariaDB 10.11</i><br/>Port 3306"]
-        DBD["slurmdbd<br/><i>Accounting daemon</i><br/>Port 6819"]
-        CTL["slurmctld<br/><i>Controller</i><br/>Port 6817"]
-        REST["slurmrestd<br/><i>REST API gateway</i><br/>Port 6820"]
-        C1["c1<br/><i>Compute node</i>"]
-        C2["c2<br/><i>Compute node</i>"]
-    end
-
-    SHARED[("/work<br/><i>Shared volume</i>")]
-    DATA[("/data/lab<br/><i>Host bind mount</i>")]
-    JWT[("shared-slurm<br/><i>JWT key volume</i>")]
-
-    MYSQL --> DBD
-    DBD --> CTL
-    CTL --> REST
-    CTL --> C1
-    CTL --> C2
-
-    JWT --- CTL
-    JWT --- REST
-    JWT --- DBD
-    SHARED --- CTL
-    SHARED --- C1
-    SHARED --- C2
-    DATA --- CTL
-    DATA --- C1
-    DATA --- C2
-
-    style SHARED fill:#cfc,stroke:#333
-    style DATA fill:#cfc,stroke:#333
-    style JWT fill:#ff9,stroke:#333
-    style REST fill:#9ff,stroke:#333
-```
-
-### Start the Cluster
-
-```bash
-cd tests/slurm-docker
-docker compose up -d
-
-# Wait ~20 seconds for all services to initialize
-docker compose exec slurmctld sinfo -N -h
-# Output:
-#   c1  normal  idle
-#   c2  normal  idle
-```
-
-### Cluster Configuration
-
-The `slurm.conf` defines a minimal 2-node cluster:
-
-```
-ClusterName=oxymake-demo
-SchedulerType=sched/backfill
-SelectType=select/cons_tres
-SelectTypeParameters=CR_Core
-AccountingStorageType=accounting_storage/slurmdbd
-NodeName=c[1-2] CPUs=2 RealMemory=2048 State=UNKNOWN
-PartitionName=normal Nodes=c[1-2] Default=YES MaxTime=INFINITE State=UP
-```
-
-Key settings:
-- **`select/cons_tres`** with **`CR_Core`**: Consumable resources at the
-  core level — each job gets exactly the cores it requests.
-- **`sched/backfill`**: Allows smaller jobs to start while larger jobs
-  wait for resources, improving utilization.
-- **`slurmdbd`** with MariaDB: Full accounting so `sacct` works.
-
-### JWT Authentication Setup
-
-The Docker cluster configures JWT authentication automatically:
-
-1. **slurmctld** generates a random 256-bit key at startup
-   (`/etc/slurm/jwt_hs256.key`)
-2. The key is shared via the `shared-slurm` Docker volume
-3. **slurmdbd** and **slurmrestd** pick up the key and add
-   `AuthAltTypes=auth/jwt` to their configuration
-4. Clients authenticate with `X-SLURM-USER-TOKEN` (JWT) and
-   `X-SLURM-USER-NAME` headers
-
-Generate a token for local testing:
-
-```bash
-# Generate a JWT token for user "root" (valid 1 hour)
-docker compose exec slurmctld scontrol token lifespan=3600
-# Output: SLURM_JWT=eyJhbGciOi...
-
-export SLURM_JWT=eyJhbGciOi...
-```
-
-### Port Mapping
-
-| Port | Service | Purpose |
-|------|---------|---------|
-| 6817 | `slurmctld` | SLURM controller API |
-| 6819 | `slurmdbd` | Accounting database daemon |
-| 6820 | `slurmrestd` | REST API gateway (HTTP/JSON) |
-| 3306 | `mysql` | MariaDB (slurmdbd backend) |
-
-### Submit a Test Job
-
-```bash
-docker compose exec slurmctld bash -c '
-  echo "#!/bin/bash
-hostname
-date
-sleep 5
-echo done" > /work/test.sh && sbatch /work/test.sh'
-# Output: Submitted batch job 1
-
-# Check status:
-docker compose exec slurmctld sacct --parsable2 --noheader -o JobID,State,ExitCode
-# Output: 1|COMPLETED|0:0
-```
-
-### Teardown
-
-```bash
-docker compose down -v   # Remove containers and volumes
-```
+**What is parsed.** `sacct --parsable2 --noheader -o
+JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End`, with
+`SLURM_TIME_FORMAT=%s` so that times come back as epoch seconds whatever the
+site's time zone. Array tasks (`12_3`) and heterogeneous components (`12+0`) are
+not jobs OxyMake tracks, so their rows are ignored and cannot hide another
+job's state. A step row (`12.batch`, `12.0`) carries no state of its own but
+contributes its `MaxRSS`, and the largest across a job's steps becomes the
+job's peak. `CANCELLED
+by <uid>` is read as `CANCELLED`, a truncated `COMPLETED+` as `COMPLETED`.
+Elapsed times with a day field (`1-02:03:04`) and decimal memory (`1.50G`) are
+read correctly; a `MaxRSS` of zero means accounting measured nothing, not a job
+that used no memory.
 
 
 ## Two Modes: CLI vs REST API
 
 ### Mode 1: CLI (`sbatch` / `sacct`)
 
-The default and most common mode. OxyMake shells out to SLURM CLI
-commands. This works on any cluster where the user has SLURM in their
-`$PATH`:
+The default. OxyMake shells out to the SLURM CLI, which works on any cluster
+where the user has SLURM on `$PATH`:
 
 ```bash
 # OxyMake internally runs:
-sbatch --parsable job.sh                    # Submit → returns job ID
-sacct -j 12345 --parsable2 -o JobID,State   # Poll status
-scancel 12345                                # Cancel if needed
+sbatch --parsable --dependency=afterok:100 --kill-on-invalid-dep=yes job.sh
+sacct -j 12345,12346 --parsable2 --noheader -o JobID,State,…
+squeue -j 12347 -h -t all -o '%i|%T'
+scancel 12345 12346
+sinfo --version
 ```
 
-**Pros**: Works everywhere, no extra setup, respects Munge auth.
-**Cons**: One process spawn per command, rate limiting required at scale.
+**Pros**: works everywhere, no extra setup, respects Munge auth.
+**Cons**: one process spawn per command, rate limiting required at scale.
 
 ### Mode 2: REST API (`slurmrestd`)
 
-For programmatic access, SLURM provides `slurmrestd` — an HTTP/JSON
-gateway to the same operations:
+For programmatic access, SLURM provides `slurmrestd`, an HTTP/JSON gateway to
+the same operations. Pass `--slurm-api http://host:6820`, or set `api_url`
+under `[executor.slurm]`; setting it is what selects REST mode. Requests carry
+`X-SLURM-USER-NAME` (from `$USER`, else `$SLURM_USER`, else `root`) and
+`X-SLURM-USER-TOKEN`.
+
+The token comes from `token_cmd` if that key is set and its command prints
+something; otherwise from `SLURM_JWT`; otherwise requests go unauthenticated.
+`token_cmd` is run once, when the executor is built.
 
 ```bash
-# Start slurmrestd (typically done by the cluster admin)
-slurmrestd -a rest_auth/local 0.0.0.0:6820
-
-# Submit a job via HTTP
-curl -X POST http://slurmctld:6820/slurm/v0.0.44/job/submit \
-  -H "Content-Type: application/json" \
-  -H "X-SLURM-USER-NAME: $USER" \
-  -H "X-SLURM-USER-TOKEN: $SLURM_JWT" \
-  -d '{
-    "script": "#!/bin/bash\nhostname\ndate",
-    "job": {
-      "name": "ox_test",
-      "partition": "normal",
-      "cpus_per_task": 4,
-      "memory_per_node": { "number": 8, "set": true, "infinite": false },
-      "tasks": 1
-    }
-  }'
-
-# Poll status
-curl http://slurmctld:6820/slurm/v0.0.44/job/12345 \
-  -H "X-SLURM-USER-NAME: $USER" \
-  -H "X-SLURM-USER-TOKEN: $SLURM_JWT"
-
-# Cancel
-curl -X DELETE http://slurmctld:6820/slurm/v0.0.44/job/12345 \
-  -H "X-SLURM-USER-NAME: $USER" \
-  -H "X-SLURM-USER-TOKEN: $SLURM_JWT"
+# Obtain a token for the current user (valid 1 hour)
+scontrol token lifespan=3600
+# Output: SLURM_JWT=eyJhbGciOi...
 ```
 
-**Pros**: No process spawning, structured JSON responses, lower latency
-at scale.
-**Cons**: Requires `slurmrestd` to be running, JWT authentication setup,
-not universally available.
-
-> **Both modes are supported.** CLI mode is the default. To use REST mode,
-> pass `--slurm-api http://host:6820` (or set `SlurmConfig::api_url`).
-> Authentication uses `X-SLURM-USER-NAME` (from `$USER`) and
-> `X-SLURM-USER-TOKEN` (from `$SLURM_JWT`, optional).
-
-### REST API Flow
-
-The full lifecycle of a job submitted via REST mode:
-
-```mermaid
-sequenceDiagram
-    participant OX as OxyMake<br/>(Rust)
-    participant REST as slurmrestd<br/>:6820
-    participant CTL as slurmctld
-    participant C as Compute Nodes<br/>(c1, c2)
-
-    Note over OX: Generate job script<br/>+ write to staging_dir
-
-    OX->>REST: POST /slurm/v0.0.44/job/submit<br/>Headers: X-SLURM-USER-NAME, X-SLURM-USER-TOKEN<br/>Body: {script, job: {name, partition, cpus, mem}}
-    REST->>CTL: Internal SLURM protocol
-    CTL-->>REST: job_id: 12345
-    REST-->>OX: {"job_id": 12345}
-
-    loop Adaptive Polling (5s–60s)
-        OX->>REST: GET /slurm/v0.0.44/job/12345
-        REST->>CTL: Query job state
-        CTL-->>REST: Job state + metadata
-        REST-->>OX: {"job_state": "RUNNING", ...}
-    end
-
-    CTL->>C: Dispatch job to node
-    C->>C: Execute sbatch script
-    C-->>CTL: Exit code 0
-
-    OX->>REST: GET /slurm/v0.0.44/job/12345
-    REST-->>OX: {"job_state": "COMPLETED", "exit_code": 0}
-
-    alt Cancel needed
-        OX->>REST: DELETE /slurm/v0.0.44/job/12345
-        REST->>CTL: scancel 12345
-    end
+```toml
+[executor.slurm]
+api_url = "http://slurmctld:6820"
+token_cmd = "scontrol token lifespan=3600"
 ```
 
-**Environment requirement**: Unlike CLI `sbatch` (which inherits the
-submitter's shell environment), the REST API starts with an empty
-environment. OxyMake injects default `PATH` and `HOME` variables to
-ensure scripts can find basic utilities.
+REST submissions carry the same contract as `sbatch`: one log file (no separate
+standard-error path) and `KILL_INVALID_DEPENDENCY` on a dependent job. Three
+differences are worth planning for:
 
-
-## The Bridge: OxyMake DAG → sbatch Dependency Chain
-
-The core translation from OxyMake's DAG to SLURM's execution model:
-
-```mermaid
-flowchart LR
-    subgraph "OxyMake DAG"
-        direction TB
-        A["generate-s01"]
-        B["generate-s02"]
-        C["process-s01"]
-        D["process-s02"]
-        E["merge"]
-        F["report"]
-        A --> C
-        B --> D
-        C --> E
-        D --> E
-        E --> F
-    end
-
-    subgraph "SLURM Submission"
-        direction TB
-        SA["sbatch generate-s01.sh<br/>→ SLURM 100"]
-        SB["sbatch generate-s02.sh<br/>→ SLURM 101"]
-        SC["sbatch --dependency=afterok:100<br/>process-s01.sh → SLURM 102"]
-        SD["sbatch --dependency=afterok:101<br/>process-s02.sh → SLURM 103"]
-        SE["sbatch --dependency=afterok:102:103<br/>merge.sh → SLURM 104"]
-        SF["sbatch --dependency=afterok:104<br/>report.sh → SLURM 105"]
-    end
-
-    A -.-> SA
-    B -.-> SB
-    C -.-> SC
-    D -.-> SD
-    E -.-> SE
-    F -.-> SF
-```
-
-**Topological submission**: Jobs are submitted in topological order.
-When OxyMake submits `process-s01`, it already knows that `generate-s01`
-was assigned SLURM ID 100, so it can add `--dependency=afterok:100`.
-
-**Cached jobs are transparent**: If `generate-s01` is cached (outputs
-exist and are up-to-date), it is never submitted to SLURM. When
-`process-s01` is submitted, its dependency list omits the cached job
-entirely — the outputs are already on the shared filesystem.
+- **A rule's resources are not sent.** The request carries the partition, account
+  and QoS of `[executor.slurm]`. `cpu`, `mem`, `gpu`, `time` and `extra_flags` are
+  only written as `#SBATCH` lines, which `sbatch` reads and `slurmrestd` does not:
+  the job runs with the partition's defaults
+  ([#70](https://github.com/noogram/oxymake/issues/70)). Use the CLI mode for a
+  workflow that declares resources.
+- **No usage from the job endpoint.** State, exit code and node come back; peak
+  memory does not, so `ox history` shows `-` (`null` in JSON) for it. Times are
+  not read from the endpoint either, but a job that wrote its own end record
+  supplies its start, end and elapsed time from there.
+- **An empty environment.** Unlike `sbatch`, which inherits the submitter's
+  shell environment, the REST API starts with none; OxyMake injects a default
+  `PATH` and `HOME` so scripts find basic utilities.
 
 
 ## Environment Support on HPC
 
-SLURM clusters have unique environment constraints:
+### Conda / module system
 
-### Conda / Module System
-
-HPC clusters use `module load` for software management. OxyMake generates
-the appropriate setup:
+HPC clusters use `module load` for software management. OxyMake generates the
+matching setup:
 
 ```toml
 [rule.train.environment]
 conda = "torch-env"
 ```
 
-Generates:
 ```bash
 module load conda 2>/dev/null || true
 eval "$(conda shell.bash hook)"
 conda activate torch-env
 ```
 
-### Containers are not applied by the SLURM backend
+`conda activate` changes the script's own shell, so it takes effect. A `uv`
+environment with a `requirements` file emits `uv pip install -r <file>`, which
+also takes effect — but it needs network access on the compute node, which many
+sites do not give.
 
-> **Known limitation.** `docker`, `apptainer` and `nix` environments have **no
-> effect** on the SLURM executor, and `uv` has only a partial one. The local
-> executor wraps the command (`docker run`, `apptainer exec`, `nix develop -c`,
-> `uv run`); the SLURM backend does not.
+### Environments the SLURM backend does not apply
 
-Most HPC clusters prohibit Docker (requires root), so a `docker` environment is
-rewritten to an Apptainer invocation in the generated sbatch script:
+> **Known limitation**
+> ([#73](https://github.com/noogram/oxymake/issues/73)). `docker`, `apptainer`,
+> `nix` and a `uv` **project** have no effect on a SLURM job. The command runs
+> in the environment of the job itself.
 
-```toml
-[rule.inference.environment]
-docker = "nvcr.io/nvidia/pytorch:24.01-py3"
+The local executor wraps the command (`docker run`, `apptainer exec`, `nix
+develop -c`, `uv run`); the SLURM job script does not. A `docker` or
+`apptainer` environment assigns `OXYMAKE_CONTAINER_CMD` in the script, and
+nothing expands it; `nix` emits no setup at all; a `uv` project emits only
+`module load uv`, so the interpreter on `PATH` is unchanged.
+
+Because the cache key covers the declared environment, a job that ran outside
+its environment must not be stored under a key that says otherwise. So such a
+job is **not cached**: `ox run --executor slurm` warns once per rule, and the
+job is submitted again on every run, even after it succeeds.
+
+```
+Warning: rule 'inference' declares a docker environment that SLURM job scripts
+do not apply: its command runs in the environment of the job, and its outputs
+are not cached
 ```
 
-Generates:
-```bash
-# WARNING: Docker not supported on most HPC clusters.
-# Consider using Apptainer (environment = { apptainer = "..." }).
-OXYMAKE_CONTAINER_CMD="apptainer exec nvcr.io/nvidia/pytorch:24.01-py3"
-```
-
-`OXYMAKE_CONTAINER_CMD` is assigned but never expanded: the rule command is
-appended to the script verbatim, so the job runs **outside** the container. The
-same holds for an explicit `apptainer` environment, and for `nix`, which emits
-no setup at all. A `uv` environment emits `uv sync -r <requirements>` but does
-not run the command under `uv run`, so the interpreter on `PATH` is unchanged.
-Only `conda` takes effect, because `conda activate` mutates the script's own
-shell.
-
-This matters beyond the missing isolation: the cache key hashes the declared
-environment regardless of backend, so a SLURM job that ran uncontained is
-stored under a key that records the container, and a later local run of the
-same rule — which *does* apply the container — reads it as a hit.
-
-Until this is fixed, put the container invocation in the rule command itself
-on SLURM:
+Until the backend applies these environments, put the invocation in the rule
+command itself on SLURM, which both caches and isolates correctly:
 
 ```toml
 [rule.inference]
@@ -817,7 +777,7 @@ shell = "apptainer exec /shared/images/pytorch-24.01.sif python infer.py"
 ## Shared Filesystem Constraint
 
 Job scripts, inputs and outputs must live on a filesystem visible to both the
-scheduling node and the compute nodes — while `state.db` must **not**:
+submitting node and the compute nodes — while `state.db` must **not**:
 
 ```mermaid
 flowchart LR
@@ -827,7 +787,7 @@ flowchart LR
     end
 
     subgraph "Shared Filesystem<br/>(NFS / Lustre / GPFS)"
-        STAGE["staging_dir/<br/><i>sbatch scripts</i>"]
+        STAGE["staging_dir/<br/><i>scripts, logs, records</i>"]
     end
 
     subgraph "Compute Nodes"
@@ -859,52 +819,60 @@ are resolved against that same directory. So the database cannot be kept on
 local disk while the project tree sits on shared storage: the entire workspace
 has to be on local disk, and the compute nodes must be able to reach it. On a
 cluster where `$HOME` is the only path visible to compute nodes and is itself
-NFS, there is no supported configuration; that is a known limitation, not a
-tuning question.
+NFS, there is no supported configuration; that is a known limitation
+([#71](https://github.com/noogram/oxymake/issues/71)), not a tuning question.
 
-Only `staging_dir` is independently configurable, and it must be on the shared
-filesystem so compute nodes can read the generated scripts.
+`staging_dir` defaults to `.oxymake/runs` inside the project, so by default it
+inherits that constraint. Point it at a path the compute nodes can read if the
+project tree is not one.
 
 
 ## Configuration
 
-Configure the SLURM executor in `.oxymake/config.toml` or `Oxymakefile.toml`:
+Configure the SLURM executor under `[executor.slurm]` in `Oxymakefile.toml`:
 
 ```toml
 [executor.slurm]
 partition = "gpu"
 account = "my-lab"
 qos = "high"
-staging_dir = "/scratch/oxymake"
-max_submit = 100
-poll_interval_min = "5s"
-poll_interval_max = "60s"
+staging_dir = "$SCRATCH/oxymake"
 extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
-
-[executor.slurm.job_array]
-enabled = true
-max_array_size = 1000
-max_concurrent = 50
 ```
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `partition` | cluster default | SLURM partition |
-| `account` | none | Account for resource accounting |
-| `qos` | none | Quality of Service |
-| `staging_dir` | `/tmp/oxymake-slurm` | Directory for scripts + logs (must be shared) |
-| `max_submit` | unlimited | Max concurrent submitted jobs (rate limiting) |
-| `poll_interval_min` | `5s` | Minimum adaptive poll interval |
-| `poll_interval_max` | `60s` | Maximum adaptive poll interval |
-| `extra_flags` | `[]` | Additional `#SBATCH` flags (passed through verbatim) |
-| `job_array.enabled` | `true` | Use job arrays for wildcard expansions |
-| `job_array.max_array_size` | unlimited | Maximum tasks per array |
-| `job_array.max_concurrent` | unlimited | Max concurrent array tasks (`%N` throttle) |
+| `partition` | cluster default | SLURM partition (`--partition`) |
+| `account` | none | Account for resource accounting (`--account`) |
+| `qos` | none | Quality of Service (`--qos`) |
+| `staging_dir` | `.oxymake/runs` | Where job directories go; must be readable by the compute nodes |
+| `extra_flags` | `[]` | Additional `#SBATCH` flags, passed through verbatim |
+| `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
+| `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
+
+`ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
+
+`staging_dir` is expanded before use: a leading `~`, and each `$NAME` or
+`${NAME}`, is replaced by its value in the environment. **A variable that is
+not set is an error**, reported before anything is submitted. A relative path is
+taken relative to the project directory, an absolute one as given, so both of
+these are valid:
+
+```toml
+staging_dir = "runs"                   # <project>/runs
+staging_dir = "$WORK/oxymake-staging"  # as $WORK says
+```
+
+Those seven keys are the whole surface. `mode`, `max_submit`,
+`poll_interval_min`, `poll_interval_max` and the `[executor.slurm.job_array]`
+table are **not read**: a workflow in format 1 ignores them in silence, format 2
+rejects the unknown ones. Polling intervals are the fixed 5 to 60 seconds
+described above; nothing caps how many jobs OxyMake submits at once beyond the
+site's own limit; and `api_url` alone selects REST mode, with or without
+`mode`.
 
 
 ## Switching to a Real Cluster
-
-Moving from the Docker test cluster to a production HPC environment:
 
 ### Grid'5000
 
@@ -919,7 +887,7 @@ extra_flags = ["--reservation=my-reservation"]
 # On a Grid'5000 frontend:
 oarsub -I -t deploy -l nodes=4,walltime=2:00:00
 # Then inside the reservation:
-ox run --executor slurm -j 16
+ox run --executor slurm
 ```
 
 ### IDRIS (Jean Zay)
@@ -934,7 +902,6 @@ extra_flags = ["--hint=nomultithread"]
 ```
 
 ```bash
-# On Jean Zay:
 module load python/3.11 cuda/12.1
 ox run --executor slurm
 ```
@@ -947,12 +914,6 @@ executor = "slurm"
 partition = "batch"
 account = "default"
 jobs = 100
-
-[profile.gcloud-gpu]
-executor = "slurm"
-partition = "gpu"
-account = "default"
-jobs = 20
 ```
 
 ```bash
@@ -962,44 +923,70 @@ ox run --profile gcloud
 Google Cloud's [HPC Toolkit](https://cloud.google.com/hpc-toolkit/docs/slurm)
 deploys a SLURM cluster with autoscaling — nodes spin up on demand when jobs
 enter the queue and spin down when idle. The Filestore NFS mount provides the
-shared filesystem required by OxyMake's SLURM executor.
+shared filesystem the SLURM executor needs.
 
 For a full setup guide including cluster provisioning, SSH tunneling, and cost
 control, see the [Cloud HPC cookbook](../cookbook/gcloud-hpc.md), which works a
 Google Cloud cluster as one concrete example.
 
 
+## Docker test cluster
+
+`tests/slurm-docker/` brings up a two-node cluster (`slurmctld`, `slurmdbd`
+with MariaDB, `slurmrestd`, compute nodes `c1` and `c2`) sharing a `/work`
+volume, for local testing and CI:
+
+```bash
+just -f infra/setup/slurm-docker/justfile slurm-up      # start and wait
+just -f infra/setup/slurm-docker/justfile slurm-status  # nodes, partitions, queue
+```
+
+The recipes wrap `docker compose -f tests/slurm-docker/docker-compose.yml`;
+`just -f infra/setup/slurm-docker/justfile --list` shows them all.
+
+| Port | Service |
+|------|---------|
+| 6817 | `slurmctld` |
+| 6819 | `slurmdbd` |
+| 6820 | `slurmrestd` |
+| 3306 | `mysql` (slurmdbd backend) |
+
+`slurm.conf` configures `select/cons_tres` with `CR_Core` (each job gets the
+cores it asks for), `sched/backfill`, and full accounting through `slurmdbd`,
+so `sacct` behaves as it does on a real site. JWT authentication is set up
+automatically: `slurmctld` generates the key at startup and shares it through a
+volume with `slurmdbd` and `slurmrestd`. Get a token with
+`docker exec slurmctld scontrol token lifespan=3600`.
+
+Run the lifecycle demo with `demo-slurm` from the same justfile, run the
+end-to-end tests with `test-slurm-docker`, and tear the cluster down with
+`slurm-down`.
+
+Stub `sbatch`, `sacct`, `squeue`, `scancel` and `sinfo` scripts live in
+`tests/mock-slurm/` for tests that need no cluster at all. They are stubs, not
+SLURM: a procedure for validating OxyMake against a real cluster is
+[#69](https://github.com/noogram/oxymake/issues/69).
+
+
 ## Common Pitfalls
 
 | Pitfall | Solution |
 |---------|----------|
-| **Polling too fast** | Use adaptive backoff (5s minimum). Aggressive 1s polls can get you rate-limited or banned from HPC clusters. |
-| **state.db on NFS** | Run `ox run` on a node with local disk. SQLite WAL mode fails on network filesystems. |
-| **Forgetting `--parsable`** | OxyMake always uses `sbatch --parsable` — raw output format varies by SLURM version and locale. |
-| **Job name too long** | Truncated automatically to 255 characters. |
-| **Containers on HPC** | `docker`/`apptainer`/`nix` environments are **not applied** by the SLURM backend. Put the `apptainer exec ...` invocation in the rule command itself. |
-| **sacct field truncation** | OxyMake uses `--parsable2` which avoids field-width truncation. |
-| **sacct job step noise** | OxyMake filters to main job entries only (skips `12345.batch`, `12345.0`). |
-| **Exit code format** | sacct returns `exit:signal` (e.g., `137:9`). OxyMake parses only the first number. |
+| **A second run while jobs are queued** | Nothing is resubmitted; but a changed rule or input makes `ox run` stop. Cancel the job or wait for it. |
+| **Expecting `ox plan` to know the queue** | `ox plan` and `ox run --dry-run` never ask SLURM. Use `ox status`. |
+| **state.db on NFS** | Run `ox run` on a node with local disk. SQLite WAL mode fails on network filesystems ([#71](https://github.com/noogram/oxymake/issues/71)). |
+| **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
+| **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
+| **Containers on HPC** | `docker`/`apptainer`/`nix`/`uv` projects are **not applied**, and such jobs are never cached. Put the `apptainer exec …` invocation in the rule command. |
+| **Rewriting an input with the same size and time** | A job's record compares size and modification time, so such a change is invisible to it. |
+| **Job name too long** | Truncated automatically to 255 bytes. |
 | **mem + mem_per_cpu conflict** | OxyMake validates mutual exclusion at submission time with a clear error. |
 
+What is missing rather than easy to get wrong is listed under
+[Known limits](#known-limits).
 
-## Philosophy: Complementary, Not Overlapping
 
-OxyMake and SLURM solve orthogonal problems:
-
-| Dimension | OxyMake | SLURM |
-|-----------|---------|-------|
-| **Core question** | What to run? | Where to run it? |
-| **Key innovation** | Content-addressable cache | Fair-share batch scheduler |
-| **Configuration** | Declarative TOML | slurm.conf + sbatch flags |
-| **DAG model** | Three-level (Rule → Job → Exec) | Flat job queue + dependencies |
-| **Cache** | blake3 content hashing | None (execution-only) |
-| **Scheduling** | Topological + priorities + gates | Backfill + fair-share + QOS |
-| **State** | Persistent (state.db, cache) | Transient (job lifetime) |
-| **Data model** | Shared filesystem + optional object store | Shared filesystem only |
-
-### SLURM vs Ray: When to Use Which
+## SLURM vs Ray: When to Use Which
 
 | Dimension | SLURM | Ray |
 |-----------|-------|-----|
@@ -1008,71 +995,48 @@ OxyMake and SLURM solve orthogonal problems:
 | **Scheduling** | Fair-share + backfill + QOS | First-come + autoscaler |
 | **GPU support** | GRES (`--gres=gpu:2`) | First-class (`num_gpus=0.5`) |
 | **Data passing** | Shared filesystem only | Object store (zero-copy) |
-| **Job arrays** | Native (`--array=0-N`) | N/A (individual tasks) |
 | **Latency** | 1–5s per submission | ~100ms per submission |
-| **Scaling model** | Fixed cluster, admin-managed | Elastic, autoscaler |
 | **Multi-user** | Fair-share, preemption, QOS | Single-tenant by default |
 | **Best for** | Batch HPC, multi-user clusters, GPU scheduling | ML pipelines, interactive, cloud-native |
 
-**Rule of thumb**: Use SLURM when you have a shared HPC cluster with
-existing SLURM infrastructure. Use Ray when you need elastic scaling,
-fast job turnaround, or in-memory data passing between tasks.
+**Rule of thumb**: use SLURM when you have a shared HPC cluster with existing
+SLURM infrastructure. Use Ray when you need elastic scaling, fast job
+turnaround, or in-memory data passing between tasks.
 
-### Why Not Snakemake + SLURM?
-
-Snakemake also integrates with SLURM, but with important differences:
-
-**Snakemake**: Manages the DAG from a long-running process. Submits jobs
-one at a time as dependencies complete. Uses file timestamps for caching.
-Cannot do task fusion or materialization elimination.
-
-**OxyMake**: Submits the **entire dependency chain** up front via
-`--dependency=afterok`. SLURM sees the full picture and can backfill
-more aggressively. Uses content hashes (not timestamps) for caching.
-Optimization passes (fusion, materialization elimination) reduce the
-number of jobs before submission.
+Compared with Snakemake, which also submits to SLURM: Snakemake manages the DAG
+from a long-running process and submits jobs one at a time as dependencies
+complete, keyed on file timestamps. OxyMake submits the whole dependency chain
+up front with `--dependency=afterok`, so SLURM sees the full picture and can
+backfill more aggressively, and keys the cache on content hashes.
 
 
-## Quick Start
+## Peak memory and node in run history
 
-### 1. Configure the executor
+An end recorded from `sacct` carries the maximum `MaxRSS` across the job's
+steps — not their sum — together with the elapsed time and the node. These
+reach `ox history` for completed jobs, whether the run was followed or
+reconciled later by `ox status` or by the next `ox run`. A zero or missing
+`MaxRSS` means accounting supplied no usable observation; `ox history` shows
+`-` (`null` in JSON). A measurement appears in whole MiB rounded up. Failed
+jobs and cancellations record no memory, and neither the `squeue` fallback nor
+the REST backend supplies any.
 
-```toml
-# Oxymakefile.toml
-[executor.slurm]
-partition = "normal"
-staging_dir = "/scratch/$USER/oxymake"
-```
+See [history](../reference/commands.md#ox-history) for attempt semantics and
+its rounding difference from benchmark TSV. Mock SLURM commands cover
+persistence; verification on a live cluster remains with a cluster operator
+([#69](https://github.com/noogram/oxymake/issues/69)).
 
-### 2. Run your workflow on SLURM
 
-```bash
-ox run --executor slurm
-```
+## Stopping remote follow
 
-OxyMake handles caching, DAG optimization, and sbatch generation.
-SLURM handles task placement, resource allocation, and scheduling.
-Your workflow file does not change.
-
-### 3. Monitor execution
-
-```bash
-ox status                   # OxyMake's view (aggregated)
-squeue -u $USER             # SLURM's view (per-job)
-sacct -j <id> --format=...  # Detailed job accounting
-```
-
-### 4. Run the demo (Docker)
-
-```bash
-# Build OxyMake
-cargo build --bin ox
-
-# Start the test cluster and run the full demo
-just demo-slurm
-# Or manually:
-bash tests/slurm-docker/run-demo.sh
-```
+With `--follow`, the first Ctrl+C or `SIGTERM` stops the client promptly with
+exit code `130`. It does **not** cancel submitted SLURM allocations — that is
+the point of a detachable run. Use `ox status` to check them, `ox run` again to
+resume, and `ox cancel` to cancel them. Three consecutive poll rounds with
+errors end follow with exit code `1`, naming the REST endpoint (or local
+`sacct`/`squeue` scheduler access) and the last error. An error-free round
+resets the counter. Both stopped outcomes report last known counts without
+claiming the run completed. See [remote follow](../reference/commands.md#ox-run).
 
 
 ## Further Reading
@@ -1082,27 +1046,3 @@ bash tests/slurm-docker/run-demo.sh
 - [The Three Graphs](./three-graphs.md) -- RuleGraph, JobGraph, ExecGraph
 - [OxyMake × Ray Deep Dive](./ray-integration.md) -- the Ray executor
 - [Content-Addressable Cache](./cache.md) -- how cache keys work
-
-### Peak memory in run history
-
-With `ox run --executor slurm --follow`, OxyMake records allocation status and
-elapsed time together with the maximum `sacct` MaxRSS across the job's steps.
-It does not sum step peaks. A zero or missing MaxRSS means accounting supplied
-no usable observation; `ox history` shows `-` (`null` in JSON). A successful
-finishing attempt with a positive measurement appears in whole MiB rounded up.
-Failed jobs and cancellations do not record memory. Submission without
-`--follow`, squeue fallback, and the REST backend do not supply memory.
-
-See [history](../reference/commands.md#ox-history) for attempt semantics and
-its rounding difference from benchmark TSV. Persistence is covered by mock
-SLURM commands; verification on a live cluster remains with a cluster operator.
-
-### Stopping remote follow
-
-With `--follow`, the first Ctrl+C or `SIGTERM` stops the client promptly with exit
-code `130`. It does **not** cancel submitted SLURM allocations. Use `ox status`
-to check them and `ox cancel` to cancel them. Three consecutive poll rounds with
-errors end follow with exit code `1`, naming the REST endpoint (or local
-`sacct`/`squeue` scheduler access) and last error. An error-free round resets the
-counter. Both stopped outcomes report last known counts without claiming the
-run completed. See [remote follow](../reference/commands.md#ox-run).

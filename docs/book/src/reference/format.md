@@ -161,8 +161,11 @@ the local scheduler for the selected graph: local rules execute on this host,
 other rules use SLURM, and `ox run` waits for completion even without
 `--follow`. Dependencies, cache checks, retries, logs, cancellation and
 the `--jobs` limit still go through the scheduler. This limit also bounds
-cluster submissions and defaults to 1; `ox` must stay alive. Both hosts must already
-see the input and output files through a shared filesystem.
+cluster submissions and defaults to 1; `ox` must stay alive, so such a run
+cannot be submitted and resumed later the way a pure SLURM run can. A run with
+this override also refuses to start while a job of its graph is still with
+SLURM from an earlier run. Both hosts must already see the input and output
+files through a shared filesystem.
 
 Ray's whole-DAG driver cannot execute a task on the submitting host.
 An active job declaring `executor = "local"` is therefore rejected
@@ -371,9 +374,9 @@ of what was declared.
 | Local, `--resource-budget` | Yes | **Yes**, for canonical resources present in the budget — OxyMake will not start more concurrent work than the budget allows (a budgeted `cpu` also constrains `cpus`; an unbudgeted key, e.g. `mem` with no `mem` capacity configured, is not interpreted at all) | **No** — a job declaring `cpu = 1` may spawn any number of threads, and nothing sets a `ulimit` or kills it for exceeding declared memory | Same as above |
 | Ray, native DAG | Yes | **Yes** — becomes a real Ray task request (`num_cpus`, `num_gpus`, `memory`, custom resources via `.options()`) checked against live node capacity before submission (`crates/ox-exec-ray/src/driver_script.rs:239-255`, `crates/ox-exec-ray/src/feasibility.rs:58`, called from `crates/ox-exec-ray/src/executor.rs:701`) | Partial — Ray's own scheduler will not co-place tasks whose declared totals exceed a node's advertised capacity, but a task using more than it reserved is not stopped (logical scheduling, not containment) | Ray dashboard node/task stats, not surfaced by OxyMake |
 | Ray, Jobs API and arrays | Yes | **Partial** — CPU/GPU/custom resources are requested at the *entrypoint* (driver) level, shared across the jobs the entrypoint runs, not admitted per job; memory is **not** reserved at all — it only becomes an `OXYMAKE_MEMORY_LIMIT_BYTES` environment hint (`crates/ox-exec-ray/src/runtime_env.rs:91-98`) that nothing in OxyMake reads back | **No** | Not measured by OxyMake |
-| SLURM, CLI/REST, single job | Yes — mapped to `#SBATCH` directives (`crates/ox-exec-slurm/src/resource_mapper.rs`) | **Depends on cluster configuration** — SLURM itself can enforce (cgroups) or merely record, depending on how the cluster is configured; OxyMake does not control or detect this | Depends on cluster configuration, same caveat | Whatever `sacct`/`seff` reports on that cluster; OxyMake does not read it back |
-| SLURM, CLI/REST, array | Yes — same directive mapping, shared across array tasks | Same as single job | Same as single job | Same as single job |
-| SLURM, CLI/REST, DAG (`--dependency` chain) | Yes — each step is its own single-job script with its own directives | Same as single job, per step | Same as single job, per step | Same as single job, per step |
+| SLURM through `sbatch`, single job | Yes — mapped to `#SBATCH` directives (`crates/ox-exec-slurm/src/resource_mapper.rs`) | **Depends on cluster configuration** — SLURM itself can enforce (cgroups) or merely record, depending on how the cluster is configured; OxyMake does not control or detect this | Depends on cluster configuration, same caveat | Whatever `sacct`/`seff` reports on that cluster; of it OxyMake reads back the state, exit code, peak memory, elapsed time and node |
+| SLURM through `sbatch`, DAG (`--dependency` chain) — what `ox run --executor slurm` does | Yes — each job is its own single-job script with its own directives | Same as single job, per job | Same as single job, per job | Same as single job, per job; the peak memory, elapsed time and node that `sacct` reports do reach `ox history` |
+| SLURM through `slurmrestd` | **Not sent** — the request carries only the partition, account and QoS of `[executor.slurm]` ([#70](https://github.com/noogram/oxymake/issues/70)) | Partition defaults | Partition defaults | State, exit code and node; no peak memory |
 | Mixed SLURM+local (`executor = "local"` override) | Yes | Locally routed jobs go through the local admission row above (opt-in `--resource-budget`); remote jobs keep their SLURM request and its cluster-dependent admission | Per the relevant row above | Per the relevant row above |
 
 The portable resource vocabulary shared by Ray and local scheduler
@@ -401,7 +404,10 @@ errors. These checks normalize a declaration without rewriting the original
 `time`, retain the vocabulary documented by that executor. `time = 60`
 is a SLURM time limit; on Ray it would request a custom token named `time`
 and the default feasibility check rejects it unless a node advertises 60 units.
-Do not copy SLURM-only keys into a Ray workflow.
+Do not copy SLURM-only keys into a Ray workflow. A resource key the SLURM
+backend does not map is dropped without a message
+([#70](https://github.com/noogram/oxymake/issues/70)); the keys it maps are
+listed in [OxyMake × SLURM](../concepts/slurm-integration.md#resource-mapping).
 
 Ray rejects custom names with leading or trailing whitespace, and names
 colliding (case-insensitively) with `cpu`, `cpus`, `gpu`, `gpus`, `memory`,

@@ -42,6 +42,30 @@ There is no project-level settings file. `ox init` creates `Oxymakefile.toml`
 and an empty `.oxymake/` directory; it does not write a `config.toml`, and no
 `.oxymake/config.toml` is read if you create one by hand.
 
+## SLURM Executor Configuration
+
+`[executor.slurm]` in the Oxymakefile configures the SLURM backend. It reads
+these keys:
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `partition` | cluster default | `#SBATCH --partition` |
+| `account` | none | `#SBATCH --account` |
+| `qos` | none | `#SBATCH --qos` |
+| `staging_dir` | `.oxymake/runs` | Where each job's directory goes |
+| `extra_flags` | `[]` | Extra `#SBATCH` lines, verbatim |
+| `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
+| `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT |
+
+`--partition`, `--account`, `--qos` and `--slurm-api` on `ox run` override the
+file. In `staging_dir`, a leading `~` and each `$NAME` or `${NAME}` is replaced
+from the environment, and a name that is not set is an error reported before
+anything is submitted; a relative path is taken relative to the project
+directory. `mode`, `max_submit`, `poll_interval_min`, `poll_interval_max` and
+`[executor.slurm.job_array]` are **not read** — format 1 ignores them in
+silence, format 2 rejects the unknown ones. See
+[OxyMake × SLURM](../concepts/slurm-integration.md#configuration).
+
 ## User Global Config
 
 `$XDG_CONFIG_HOME/oxymake/config.toml` (or `~/.config/oxymake/config.toml`) is
@@ -84,6 +108,8 @@ The `.oxymake/` directory contains:
   cache/            # Content-addressable output cache
   logs/             # Per-rule stdout/stderr
   events/           # NDJSON run event streams
+  runs/             # Per-run staging: Ray drivers and task records,
+                    # SLURM job directories (scripts, records, job logs)
 ```
 
 `.oxymake/` is created in the directory `ox` is invoked from. Its location is

@@ -65,7 +65,8 @@ ox run --executor slurm
 ```
 
 Features:
-- Job arrays for wildcard expansions
+- The whole DAG submitted up front, one `sbatch` per job, chained with
+  `--dependency=afterok`; the run can be left and resumed
 - GPU scheduling via GRES
 - Resource mapping: `cpu`, `mem`, `gpu` map to SLURM `--cpus-per-task`,
   `--mem`, `--gres=gpu:N`
