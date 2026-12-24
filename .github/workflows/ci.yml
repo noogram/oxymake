@@ -39,6 +39,12 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/ox
           ldd target/x86_64-unknown-linux-musl/release/ox 2>&1 | tee /tmp/ldd.txt || true
           grep -qiE 'statically linked|not a dynamic executable' /tmp/ldd.txt
+      # So that a branch can be tried on a cluster before it is released.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ox-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/ox
+          retention-days: 14
 
   test:
     name: Test
