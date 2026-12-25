@@ -136,6 +136,9 @@ forgotten() { squeue -h -t all -j "$1" 2>&1 | grep -q 'Invalid job id'; }
 cgroup_tracked() {
     [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" = proctrack/cgroup ]
 }
+# Whether the processes of a stopped job have ended. Accounting says CANCELLED before
+# they have; until then the queue says COMPLETING.
+has_left() { [ "$(squeue -h -t all -j "$1" -o '%T' 2> /dev/null)" != COMPLETING ]; }
 queue_empty() { [ "$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l)" -eq 0 ]; }
 
 # Poll, never sleep for a fixed time.
@@ -1074,8 +1077,8 @@ fi
 # stops `tee` with the rest and `srun` kills its tasks: nothing to assert there.
 # =================================================================================
 say "scancel: a program behind a pipe and one started by srun save before the job ends"
-# It prints before it saves, so a reader stopped with it loses that line, and it
-# writes how many SIGTERM it was given.
+# It writes how many SIGTERM it was given, then prints: a reader stopped with it
+# loses that line.
 saving_program() {
     cat > "$1/save.py" <<'PY'
 import signal, sys, time
@@ -1085,9 +1088,9 @@ signal.signal(signal.SIGTERM, lambda *_: told.append(time.time()))
 open(output + '.ready', 'w').close()
 while not told or time.time() < told[0] + 2:
     time.sleep(0.1)
-print('saving', flush=True)
 with open(output + '.saved', 'w') as saved:
     saved.write('%d\n' % len(told))
+print('saved', flush=True)
 PY
 }
 stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
@@ -1122,10 +1125,9 @@ TOML
     saved_before_the_end() {
         local job seen
         job=$(job_named "$stop_before" "$2" || true)
-        # Accounting says CANCELLED before the processes of the job have ended.
-        until_true 30 test -s "$STOPDIR/$2.txt.saved" || true
+        until_true 60 has_left "$job" || echo "   job $job was still completing after 60 s"
         seen=$(cat "$STOPDIR/$2.txt.saved" 2> /dev/null || echo none)
-        if [ "$seen" = 1 ] && grep -q saving "$STOPDIR/$2.txt.log"; then
+        if [ "$seen" = 1 ] && grep -q saved "$STOPDIR/$2.txt.log"; then
             ok "$1"
         else
             ko "$1" "job ${job:-none} ($(state_of "${job:-}" || echo unknown)): it saved with '$seen' SIGTERM seen, tee read '$(tr '\n' ' ' < "$STOPDIR/$2.txt.log" 2> /dev/null)'"
@@ -1548,9 +1550,6 @@ if ! until_true 180 test -e "$NESTDIR/nested.txt.ready"; then
 fi
 (cd "$NESTDIR" && "$OX" cancel > cancel.log 2>&1) || true
 nest_job=$(job_named "$nest_before" nested || true)
-# Accounting says CANCELLED before the processes of the job have ended; the queue
-# says COMPLETING until they have.
-has_left() { [ "$(squeue -h -t all -j "$1" -o '%T' 2> /dev/null)" != COMPLETING ]; }
 until_true 60 has_left "$nest_job" || echo "   job $nest_job was still completing after 60 s"
 nest_saved=$(cat "$NESTDIR/nested.txt.saved" 2> /dev/null || echo none)
 nest_state=$(state_of "${nest_job:-}" || echo unknown)
@@ -1576,7 +1575,7 @@ else
         ko nested-exit-trap-copies-the-checkpoint \
             "job ${nest_job:-none} ($nest_state): the EXIT trap copied '$nest_back', not the finished checkpoint"
     fi
-    if grep -q saving "$NESTDIR/nested.txt.copy" 2> /dev/null; then
+    if grep -q saved "$NESTDIR/nested.txt.copy" 2> /dev/null; then
         ok nested-reader-reads-everything
     else
         ko nested-reader-reads-everything \

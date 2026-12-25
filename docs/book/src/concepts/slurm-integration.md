@@ -1170,8 +1170,10 @@ Three limits:
 - **A launcher that handles `SIGTERM` itself**, `mpirun` among them, **stops
   its processes in its own way**, often within seconds: save at the notice.
 - **Where SLURM tells every process**, a script's `trap … EXIT` runs at once,
-  `tee` is stopped too, and a program started through `timeout` inside a script
-  is not waited for — `timeout` puts it in a process group of its own.
+  and a program started through `timeout` inside a script is not waited for:
+  `timeout` puts it in a process group of its own. What reads a program's output
+  is stopped too, so a program behind a pipe must **save before it prints**: the
+  first line it prints after that fails with a broken pipe.
 
 The search reads `/proc`, which every Linux compute node has. On a host without
 one the signal reaches the command's own shell and goes no further.
