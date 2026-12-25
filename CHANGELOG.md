@@ -346,19 +346,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The submission identifier `ox` records for a SLURM job may be a job array
   task.** `state.db` has always stored it as text; it is now read as `1234` or
   as `1234_7`, which is how SLURM names one task of an array and what `sacct`,
-  `squeue -r`, `scancel`, `scontrol` and `--dependency=afterok:` all take. A
-  row of any other shape no longer passes as a job: `ox cancel` stops and names
-  the row rather than mark it cancelled without reaching SLURM. `ox` asks the
-  queue with `squeue -r`, so a task answers for itself instead of the range its
-  array still has pending. A task that an upstream failure removed from an
-  array — which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — or
-  one of an array cancelled before it started, is recorded as cancelled rather
-  than as a job SLURM lost. Accounting holds one row for a whole range of tasks
-  that never started, `36_[0-4]`, which a question about `36_1` never finds, so
-  `ox` asks `sacct --array` about the array of a task no query answered for; and
-  a task that answers none of them, whose directory holds neither its start nor
-  its end, was never created. A task that ran is judged on its own record,
-  exactly as a job of its own is (#75).
+  `squeue -r`, `scancel`, `scontrol` and `--dependency=afterok:` all take. A row
+  of any other shape no longer passes as a job: `ox cancel` stops and names the
+  row rather than mark it cancelled without reaching SLURM. `ox` asks the queue
+  with `squeue -r`, so a task answers for itself instead of the range its array
+  still has pending. A task that an upstream failure removed from an array —
+  which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — or one of
+  an array cancelled before it started, is recorded as cancelled rather than as
+  a job SLURM lost. Accounting holds one row for a whole range of tasks that
+  never started, `36_[0-4]`, which a question about `36_1` never finds, so `ox`
+  asks `sacct --array` about the array of a task no query answered for; and a
+  task that answers none of them, and whose log SLURM never opened, did not run.
+  A task that ran is judged on its own record, exactly as a job of its own is
+  (#75).
 
 ### Removed
 

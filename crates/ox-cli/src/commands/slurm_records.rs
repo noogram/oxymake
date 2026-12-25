@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use ox_core::event::EventBus;
 use ox_core::job_graph::JobGraph;
 use ox_core::model::{ConcreteJob, Event, JobId};
-use ox_core::output_visibility::OUTPUT_VISIBILITY_WAIT;
+use ox_core::output_visibility::{OUTPUT_VISIBILITY_WAIT, output_exists};
 use ox_core::traits::cache::CacheCheck;
 use ox_core::traits::executor::{DagSubmission, JobStatus};
 use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
@@ -88,16 +88,12 @@ impl EndedJob {
                 }
                 status => status,
             },
-            // A task of an array SLURM has no answer for, whose directory
-            // holds neither its start nor its end, was never created: the
-            // task it corresponded to failed, or its array was cancelled
-            // before it started. A task that ran left both behind, and is
-            // judged on them like any other job (#75).
-            None if slurm_job_id.task().is_some()
-                && !trace.as_ref().is_some_and(JobTrace::has_started) =>
-            {
-                JobStatus::Cancelled
-            }
+            // A task of an array SLURM has no answer for, and whose log it
+            // never opened, did not run: what it waited for failed, or it was
+            // cancelled before it started. A task that ran is judged like any
+            // other job, even one whose environment could not be prepared and
+            // that recorded nothing itself (#75).
+            None if slurm_job_id.task().is_some() && !has_log(&submission) => JobStatus::Cancelled,
             None => JobStatus::Failed(format!(
                 "SLURM no longer knows job {slurm_job_id}, which left no record of its end"
             )),
@@ -208,6 +204,14 @@ fn usage_of(record: &SacctRecord) -> JobUsage {
         completed_at: record.ended_at,
         executions: record.executions,
     }
+}
+
+/// Whether SLURM started the job: it opens the log before the script runs.
+fn has_log(submission: &RemoteJobSubmission) -> bool {
+    submission
+        .log_path
+        .as_deref()
+        .is_some_and(|log| output_exists(Path::new(log)))
 }
 
 /// The directory of a submitted job, found through its log.

@@ -3986,6 +3986,38 @@ fn a_task_that_ran_is_never_read_as_cancelled() {
     }
 }
 
+/// A task whose environment cannot be entered ends before it has recorded its
+/// start: only the log SLURM opened for it says that it ran. It failed, and was
+/// not cancelled.
+#[test]
+fn a_task_that_ended_before_recording_its_start_is_read_as_failed() {
+    let fake = sweep_project(
+        r#"[rule.sweep]
+input = ["in/{sample}.txt"]
+output = ["out/{sample}.txt"]
+environment = { conda = "ml" }
+shell = "cat {input} > {output}"
+"#,
+        &["a", "b", "c"],
+    );
+    fake.recording_stub(
+        "conda",
+        "if [ \"$1\" = shell.bash ]; then echo 'conda() { return 1; }'; fi\nexit 0\n",
+    );
+    let output = run_sweep(&fake, &["a", "b", "c"], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let (job, submission) = tasks_of(&fake, "sweep")[0].clone();
+    fake.run_job(&submission);
+    assert_eq!(fake.state(&submission), "FAILED");
+    assert!(!fake.job_dir(&job).join("started").exists());
+    fake.forget(&submission);
+    fake.flag("no_accounting", true);
+
+    let status = json(&fake.output(&["status", "--json", "--units"]).stdout);
+    assert_eq!(fake.statuses()[&job], "failed", "{status}");
+    assert_eq!(status["jobs"]["cancelled"], 0, "{status}");
+}
+
 /// An array cancelled before any of its tasks started: accounting holds one
 /// row for the whole range, `36_[0-2]`, which a question about one task never
 /// finds, and the queue has forgotten them. Each task is read as cancelled,

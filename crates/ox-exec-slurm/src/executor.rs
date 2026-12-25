@@ -194,15 +194,13 @@ impl Round {
 enum Absent<T> {
     /// It ended, and its own directory says how.
     Ended(T),
-    /// A task of an array SLURM never started: it was cancelled.
-    NeverRan,
     /// SLURM does not have it and it left no end behind.
     Lost,
     /// Nothing is concluded yet.
     Waiting,
 }
 
-/// What to do with a submission SLURM no longer answers for.
+/// What to do with a job SLURM no longer answers for.
 ///
 /// Its own end record settles it whatever the interface: `slurmrestd` forgets
 /// a finished job once `MinJobAge` has passed, so a round that misses the
@@ -210,17 +208,13 @@ enum Absent<T> {
 /// it lost — `sacct` knows every job of the day — while `slurmrestd` keeps
 /// waiting, because it may not show a job it has just accepted.
 ///
-/// A task of an array is the one case where absence may be read as a
-/// cancellation, and only when its directory holds neither its start nor its
-/// end: a task that ran left both, and is judged on them like any job, since
-/// a task SLURM forgot after `MinJobAge` answers no query either. `ran` says
-/// whether the task's directory holds anything of its own (#75).
-fn absent_outcome<T>(end: Option<T>, ran: bool, is_task: bool, cli: bool) -> Absent<T> {
-    match (end, is_task && !ran, cli) {
-        (Some(end), _, _) => Absent::Ended(end),
-        (None, true, _) => Absent::NeverRan,
-        (None, false, true) => Absent::Lost,
-        (None, false, false) => Absent::Waiting,
+/// This is never a task of an array: a run that waits for its jobs submits
+/// them one by one.
+fn absent_outcome<T>(end: Option<T>, cli: bool) -> Absent<T> {
+    match (end, cli) {
+        (Some(end), _) => Absent::Ended(end),
+        (None, true) => Absent::Lost,
+        (None, false) => Absent::Waiting,
     }
 }
 
@@ -749,33 +743,13 @@ impl Executor for SlurmExecutor {
                 // concluded.
                 Seen::Absent(rounds) if rounds > 1 => {
                     let trace = JobTrace::new(&workspace.work_dir);
-                    match absent_outcome(
-                        trace.end(),
-                        trace.has_started(),
-                        slurm_job_id.task().is_some(),
-                        self.rest_client.is_none(),
-                    ) {
+                    match absent_outcome(trace.end(), self.rest_client.is_none()) {
                         Absent::Ended(end) => {
                             self.running_jobs.lock().await.remove(job.id.as_str());
                             let log_path = ctx.log_dir.join(format!("{}.log", job.id));
                             return Ok(record_to_job_result(
                                 &job.id,
                                 &slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end),
-                                log_path,
-                            ));
-                        }
-                        // SLURM never created this task: the task it
-                        // corresponded to failed, or its array was cancelled
-                        // before it started.
-                        Absent::NeverRan => {
-                            self.running_jobs.lock().await.remove(job.id.as_str());
-                            let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                            return Ok(record_to_job_result(
-                                &job.id,
-                                &slurm_cli::SacctRecord::from_state(
-                                    slurm_job_id.clone(),
-                                    "CANCELLED".into(),
-                                ),
                                 log_path,
                             ));
                         }
@@ -1310,31 +1284,10 @@ mod tests {
     #[test]
     fn an_absent_job_is_ended_by_its_own_record_on_either_interface() {
         use super::{Absent, absent_outcome};
-        for task in [false, true] {
-            assert_eq!(absent_outcome(Some(7), true, task, true), Absent::Ended(7));
-            assert_eq!(absent_outcome(Some(7), true, task, false), Absent::Ended(7));
-            // A task that ran left its start behind, and is judged like any
-            // other job that SLURM no longer answers for.
-            assert_eq!(absent_outcome(None::<u32>, true, task, true), Absent::Lost);
-            assert_eq!(
-                absent_outcome(None::<u32>, true, task, false),
-                Absent::Waiting
-            );
-        }
-        // A job of its own that has not started may still be queued; a task
-        // of an array that is not queued either was never created (#75).
-        assert_eq!(
-            absent_outcome(None::<u32>, false, false, true),
-            Absent::Lost
-        );
-        assert_eq!(
-            absent_outcome(None::<u32>, false, true, true),
-            Absent::NeverRan
-        );
-        assert_eq!(
-            absent_outcome(None::<u32>, false, true, false),
-            Absent::NeverRan
-        );
+        assert_eq!(absent_outcome(Some(7), true), Absent::Ended(7));
+        assert_eq!(absent_outcome(Some(7), false), Absent::Ended(7));
+        assert_eq!(absent_outcome(None::<u32>, true), Absent::Lost);
+        assert_eq!(absent_outcome(None::<u32>, false), Absent::Waiting);
     }
 
     #[tokio::test]
