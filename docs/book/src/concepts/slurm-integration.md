@@ -369,8 +369,68 @@ executor does:
 | **Standard cancellation** | `scancel` works on individual jobs |
 | **Detachable** | Nothing has to stay alive on the login node |
 
-`ox run` never submits a job array: a rule with N wildcard instances becomes N
-`sbatch` calls ([#75](https://github.com/noogram/oxymake/issues/75)).
+### Job arrays
+
+A sweep — several instances of one rule, submitted in the same run, with the
+same `sbatch` options — goes to SLURM as **one job array**
+([#75](https://github.com/noogram/oxymake/issues/75)). Sites limit how many jobs
+one may submit and ask for arrays instead, and an array also caps how many of
+its tasks run at once.
+
+Nothing else about a job changes. Each task keeps its own directory, its own
+`job.sh` with the definition of what it computes, its `started`, its `ended`,
+its log, its row in `state.db` and its cache entry. An array only changes how
+the jobs reach SLURM.
+
+Jobs join one array when they are instances of one rule, with one option list,
+and
+
+- either they wait for exactly the same jobs — one training then its
+  evaluations is the usual case, and the array carries that one `afterok:` —
+  possibly for none, which is the plain sweep;
+- or each waits for one task of a single upstream array: the array takes the
+  upstream's indexes, holes included, and `aftercorr:` pairs them task for
+  task. Jobs they all wait for besides are added as `afterok:`.
+
+Everything else keeps one `sbatch` per job, with `afterok:<array>_<index>`
+where the upstream is a task of an array. An array needs at least two jobs, and
+a sweep longer than the site's `MaxArraySize` (read from `scontrol show
+config`) is cut into several arrays.
+
+The submission identifier of a task is `<array>_<index>`, which is what
+`state.db` records and what `sacct`, `squeue -r`, `scancel`, `scontrol` and
+`--dependency=afterok:` all take as it is. So `ox status`, `ox logs` and
+`ox cancel` work on one task: cancelling one leaves the others, and a run that
+follows submits again only the tasks that failed.
+
+```text
+#!/bin/bash
+#SBATCH --job-name=ox_train
+#SBATCH --array=0,1,2,3,4%2
+#SBATCH --output=/scratch/staging/run-550e8400/arrays/0/%a/slurm-%A_%a.log
+#SBATCH --cpus-per-task=4
+#SBATCH --time=01:06:00
+
+# The task's own job.sh, through the link named by its index.
+exec bash '/scratch/staging/run-550e8400/arrays/0'/"$SLURM_ARRAY_TASK_ID"/job.sh
+```
+
+`<array dir>/<index>` is a symbolic link to the task's own directory, so SLURM
+itself writes the log there, under the name `ox logs` reads, with its own
+messages — the time limit, the memory. The script holds one line of body and
+`exec`s it, so a signal sent to the batch shell alone (`--signal=B:USR1`)
+reaches the task's own handlers. There is no JSON and no Python on the node.
+
+Two limits: `--slurm-api` keeps one submission per job, because the array
+surface of `slurmrestd` is not wired; and the tasks of one array share one
+option list, so instances of a rule whose resources differ are submitted
+separately.
+
+```toml
+[executor.slurm.job_array]
+enabled = true        # the default; false keeps one sbatch per job
+max_concurrent = 10   # --array=0,1,2,…%10
+```
 
 ### Generated job script
 
@@ -1128,9 +1188,12 @@ Three more things to know:
   time limit; the script tells the two apart by the job's end time, and a job
   stopped before it records its end like any other.
 
-Three things `resume` does not do: it is not retries of an ordinary failure
-(one before the notice fails at once, as always), it chooses no checkpoint
-format, and it does not apply to a job array yet (#75).
+Two things `resume` does not do: it is not retries of an ordinary failure (one
+before the notice fails at once, as always), and it chooses no checkpoint
+format. It works inside a job array: a task asks for its next execution by its
+own name, `<array>_<index>`, since one task of every array has `SLURM_JOB_ID`
+equal to the array's own number, and requeueing that number would restart every
+task (#75).
 
 ### What a resumed job looks like from outside
 
@@ -1240,6 +1303,8 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd`, for the address this file names |
 | `poll_interval` | `30` | Seconds between two questions to SLURM, 1 to 86 400 |
+| `job_array.enabled` | `true` | Whether a sweep of one rule is submitted as one [job array](#job-arrays) |
+| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1 |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
 
@@ -1260,12 +1325,15 @@ staging_dir = "runs"                   # <project>/runs
 staging_dir = "$WORK/oxymake-staging"  # as $WORK says
 ```
 
-Those nine keys are the whole surface. `mode`, `max_submit`,
-`poll_interval_min`, `poll_interval_max` and the `[executor.slurm.job_array]`
-table are **not read**: a workflow in format 1 ignores them in silence, format 2
-rejects the unknown ones. Nothing caps how many jobs OxyMake submits at once
-beyond the site's own limit, and `api_url` alone selects REST mode, with or
-without `mode`.
+Those keys are the whole surface. `mode` is parsed and dropped — `api_url`
+alone selects REST mode, with or without it. `max_submit`, `poll_interval_min`
+and `poll_interval_max` are **not read**, and each now says what replaces it:
+a workflow in format 1 is warned, and format 2 refuses the key by the name of
+its replacement. `max_submit` became `[executor.slurm.job_array]
+max_concurrent`, which caps the tasks of one array rather than the submissions
+of a run; `poll_interval_min` and `poll_interval_max` became `poll_interval`.
+Nothing else caps how many jobs OxyMake submits at once beyond the site's own
+limit.
 
 `poll_interval` is a whole number of seconds, between 1 and 86 400; anything
 else is an error when the file is read. It is the shortest time between two questions one
