@@ -421,10 +421,11 @@ messages — the time limit, the memory. The script holds one line of body and
 `exec`s it, so a signal sent to the batch shell alone (`--signal=B:USR1`)
 reaches the task's own handlers. There is no JSON and no Python on the node.
 
-Two limits: `--slurm-api` keeps one submission per job, because the array
-surface of `slurmrestd` is not wired; and the tasks of one array share one
-option list, so instances of a rule whose resources differ are submitted
-separately.
+Three limits. `--slurm-api` keeps one submission per job, because the array
+surface of `slurmrestd` is not wired. The tasks of one array share one option
+list, so instances of a rule whose resources differ are submitted separately.
+And a run that mixes `executor = "local"` rules with SLURM ones submits as it
+goes, job by job, so its sweeps are not arrays.
 
 ```toml
 [executor.slurm.job_array]

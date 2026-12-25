@@ -1056,7 +1056,12 @@ done
 arrays_of() {
     local id name grouped=''
     for id in $(added "$1"); do
-        [ "$(field_of "$id" JobName %j)" = "$2" ] || continue
+        # An array takes the rule's name alone; a job of its own carries the
+        # identifier `ox` gave it as well.
+        case "$(field_of "$id" JobName %j)" in
+            "$2" | "$2"_*) ;;
+            *) continue ;;
+        esac
         name=$(sacct -X -n -P -j "$id" -o JobID 2> /dev/null | head -1)
         [ -n "$name" ] || name=$id
         grouped="$grouped${name%%_*}
@@ -1226,7 +1231,7 @@ resume = { attempts = 3, notice = "30s" }
 shell = """
 mkdir -p out
 cd .
-if [ "${SLURM_JOB_ID:-}" != "${SLURM_ARRAY_JOB_ID:-}" ]; then : > {output}.state; fi
+if [ "$SLURM_JOB_ID" != "$SLURM_ARRAY_JOB_ID" ]; then : > {output}.state; fi
 python3 pause.py {output}
 """
 TOML

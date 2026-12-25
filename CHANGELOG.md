@@ -317,6 +317,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A submission that a site limit cuts short no longer loses what SLURM already
   accepted: those jobs keep running, the error says how many there were, and
   running the same command again submits only the others (#68).
+- `ox-exec-slurm` (unstable): `JobArraySpec`, `job_script::generate_array`,
+  `slurm_cli::sbatch_with_deps` and `slurm_cli::sacct_array` are gone.
+  `slurm_cli::submit` takes the dependencies of a submission, arrays included;
+  `job_script::array_script` writes an array's script; `job_array` exports
+  `Candidate`, `Task` and `Unit` beside `JobArrayConfig`, whose `enabled` is now
+  true by default and which gained `max_array_size`. The SLURM job identifier of
+  `SacctRecord`, `Submission`, `SlurmError::JobNotFound` and
+  `SlurmError::NodeFail` is a `SubmissionId` rather than a `u32`.
+  `ox-format`'s `SlurmExecutorToml` gained a `job_array` field (#75).
 - **`[executor.slurm] max_submit`, `poll_interval_min` and `poll_interval_max`
   now say what replaces them.** They were documented and never read; a workflow
   in format 1 ignored them in silence and format 2 refused them as unknown
@@ -334,8 +343,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queue with `squeue -r`, so a task answers for itself instead of the range its
   array still has pending. A task that an upstream failure removed from an
   array — which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — is
-  recorded as cancelled once the array has ended, not as a job SLURM lost
-  (#75).
+  recorded as cancelled, whether the other tasks of that array have ended or are
+  still running, instead of being declared a job SLURM lost (#75).
 
 ### Removed
 
