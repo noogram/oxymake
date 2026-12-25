@@ -921,6 +921,14 @@ command then runs in the script's own shell. `set -u` is off around the
 activation because `conda activate` sources the activation scripts of the
 installed packages, and some of them read variables that are not set.
 
+The variables of the rule are set before the activation. Where the home
+directory is small, they say where conda keeps its environments and packages,
+for the preparation and for the job alike:
+
+```toml
+env = { CONDA_ENVS_DIRS = "/work/me/conda/envs", CONDA_PKGS_DIRS = "/work/me/conda/pkgs" }
+```
+
 A `conda` value that ends in `.yaml` or `.yml` names a file describing the
 environment. The preparation creates or updates an environment named after the
 file (`configs/ml-env.yaml` → `ml-env`) and the job activates that name.

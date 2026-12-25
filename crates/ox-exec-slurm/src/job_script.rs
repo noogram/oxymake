@@ -67,8 +67,11 @@ pub fn generate(
     let wrapped = wrap(&resolve_command(job)?, job)?;
     script.push_str("# --- Environment setup ---\n");
     script.push_str("set -euo pipefail\n");
-    script.push_str(&wrapped.prelude);
+    // The rule's variables first, as for a local run: they may name the
+    // directory its environments are in (`CONDA_ENVS_DIRS`), or the one the
+    // tool itself is in (`PATH`).
     write_declared_env(&mut script, &job.env);
+    script.push_str(&wrapped.prelude);
     script.push('\n');
 
     // --- Working directory ---

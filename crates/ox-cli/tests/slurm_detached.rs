@@ -2002,6 +2002,41 @@ shell = "cat in.txt > a.txt"
     );
 }
 
+/// A rule may say where conda keeps its environments, as is usual where the
+/// home directory is small. The preparation is given that variable, so the
+/// activation in the job has to see it too, or it looks for the environment
+/// elsewhere and the job dies there (#73).
+#[test]
+fn the_activation_sees_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+env = { CONDA_ENVS_DIRS = "/work/envs" }
+shell = "printf '%s' \"$CONDA_PREFIX\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.recording_stub(
+        "conda",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_PREFIX=\"$CONDA_ENVS_DIRS/$2\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(fake.at("a.txt")).unwrap(),
+        "/work/envs/ml"
+    );
+}
+
 /// `conda activate` sources the activation scripts of the installed packages,
 /// and some of them read variables that nothing set. The script turns `set -u`
 /// off around the activation; with it on, the job dies there (#73).
