@@ -636,6 +636,17 @@ pub(super) fn job_definition(job: &ConcreteJob) -> String {
     let (_, _, _, job_spec_hash) = job_spec_parts(job);
     let mut hasher = blake3::Hasher::new();
     update_field(&mut hasher, "spec", job_spec_hash.as_bytes());
+    // Up to #73 a job with one of these environments ran outside it, and was
+    // deliberately not cached. Its script now enters it, so its definition has
+    // to say so: the record such a job left behind no longer matches, and the
+    // job runs again instead of being cached under a key that names an
+    // environment it never entered. Every other job's definition is unchanged.
+    if matches!(
+        job.environment,
+        Some(EnvSpec::Uv { .. } | EnvSpec::Nix { .. } | EnvSpec::Apptainer { .. })
+    ) {
+        update_field(&mut hasher, "environment", b"entered");
+    }
     let mut inputs = input_file_paths(job);
     inputs.extend(job.param_files.iter().cloned());
     if let ExecutionBlock::Script { path, .. } = &job.execution {
@@ -3774,6 +3785,62 @@ mod cache_key_tests {
             clean_outputs: Default::default(),
             platform_scope: Default::default(),
             reproducibility: Default::default(),
+        }
+    }
+
+    /// Up to #73 a `uv`, `nix` or `apptainer` job ran outside the environment
+    /// its rule declared and was deliberately not cached. Its script enters it
+    /// now, so its definition says so: the record such a job left behind under
+    /// the previous version no longer matches, and the job runs again instead
+    /// of being cached under a key that names an environment it never entered.
+    /// Every other job's definition is the one it had.
+    #[test]
+    fn only_a_job_that_now_enters_its_environment_has_a_new_definition() {
+        let mut job = make_job(ExecutionBlock::Shell {
+            command: "true".into(),
+        });
+        // The definition as it was computed before this change.
+        let before = |job: &ConcreteJob| {
+            let (_, _, _, job_spec_hash) = job_spec_parts(job);
+            let mut hasher = blake3::Hasher::new();
+            update_field(&mut hasher, "spec", job_spec_hash.as_bytes());
+            let mut inputs = input_file_paths(job);
+            inputs.extend(job.param_files.iter().cloned());
+            if let ExecutionBlock::Script { path, .. } = &job.execution {
+                inputs.push(path.clone());
+            }
+            for (field, paths) in [("input", inputs), ("output", output_file_paths(job))] {
+                for path in paths {
+                    update_field(&mut hasher, field, path.to_string_lossy().as_bytes());
+                }
+            }
+            hasher.finalize().to_hex().to_string()
+        };
+        for environment in [
+            None,
+            Some(EnvSpec::System),
+            Some(EnvSpec::Conda { env: "ml".into() }),
+            Some(EnvSpec::Docker {
+                image: "alpine".into(),
+            }),
+        ] {
+            job.environment = environment.clone();
+            assert_eq!(job_definition(&job), before(&job), "{environment:?}");
+        }
+        for environment in [
+            EnvSpec::Uv {
+                project: Some("pyproject.toml".into()),
+                requirements: None,
+            },
+            EnvSpec::Nix {
+                expr: ".#default".into(),
+            },
+            EnvSpec::Apptainer {
+                image: "img.sif".into(),
+            },
+        ] {
+            job.environment = Some(environment.clone());
+            assert_ne!(job_definition(&job), before(&job), "{environment:?}");
         }
     }
 
