@@ -1862,6 +1862,56 @@ shell = "cat in.txt > b.txt"
     }
 }
 
+/// `conda activate` sources the activation scripts of the installed packages,
+/// and some of them read variables that nothing set. The script turns `set -u`
+/// off around the activation; with it on, the job dies there (#73).
+#[test]
+fn the_script_survives_an_activation_that_reads_an_unset_variable() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+shell = "printf '%s' \"$CONDA_DEFAULT_ENV\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    // `conda shell.bash hook` prints the function the script then calls, as
+    // conda does; activating reads a variable nothing set, as a package's own
+    // activation script does.
+    fake.recording_stub(
+        "conda",
+        "if [ \"$1\" = shell.bash ]; then\n           printf 'conda() { export CONDA_DEFAULT_ENV=\"$2${NOT_SET_ANYWHERE}\"; }\\n'\n         fi\nexit 0\n",
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    // The activation ran: the command saw what it exported.
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "ml");
+
+    // And `set +u` is what carried it: without that line the script dies on
+    // the activation instead of running the command.
+    let script = fs::read_to_string(fake.job_dir("a").join("job.sh")).unwrap();
+    assert!(script.contains("set +u\n"), "{script}");
+    let strict = script.replace("set +u\n", "");
+    fs::write(fake.at("a.txt"), "untouched").unwrap();
+    let broken = StdCommand::new("/bin/bash")
+        .arg("-c")
+        .arg(&strict)
+        .current_dir(&fake.root)
+        .env("PATH", &fake.path)
+        .output()
+        .unwrap();
+    assert!(
+        !broken.status.success(),
+        "{}",
+        String::from_utf8_lossy(&broken.stderr)
+    );
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "untouched");
+}
+
 /// A run whose jobs are all cached prepares nothing: the environments are
 /// prepared for the jobs about to be submitted, not for the whole workflow
 /// (#73).
