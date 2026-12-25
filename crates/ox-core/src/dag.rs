@@ -175,6 +175,7 @@ pub enum RuleEdge {
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///         source_line: None,
 ///     },
 ///     Rule {
@@ -213,6 +214,7 @@ pub enum RuleEdge {
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///         source_line: None,
 ///     },
 /// ];

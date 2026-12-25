@@ -454,6 +454,12 @@ while :; do
     wait "$ox_command" || ox_status=$?
     [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
 done
+# The command may have ended while the relay was still telling its programs.
+if [ "$ox_status" -gt 128 ]; then
+    ox_reaped=0
+    wait "$ox_command" || ox_reaped=$?
+    [ "$ox_reaped" -eq 127 ] || ox_status=$ox_reaped
+fi
 # A program that was told may outlive the shell that ran it.
 while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
 
@@ -1041,7 +1047,7 @@ when SLURM stops the job.
 | none, `conda` | nothing: conda is activated in the script's own shell |
 | `nix` | nothing: `nix develop -c` replaces itself with the command (read in its source) |
 | `uv` | `uv run`, which catches the signal and gives it to the shell it started; the search goes through it, by its name in `/proc` |
-| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well |
+| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well (read in its source, not tried) |
 
 Two things to know before a campaign relies on this:
 
@@ -1104,15 +1110,26 @@ Unfinished, with no attempt left, the job fails whatever the command's exit
 code, and the log says
 `ox: time limit reached, 10 attempts of 10 used`.
 
-A command that does not handle SIGUSR1 at all is **stopped** by it and starts
-again from its last checkpoint. That is the documented default, not an error:
-the relay sends the notice only to a program that decided what to do with the
-signal, and a program that decided nothing is killed by it.
+A command no program of which handles SIGUSR1 is **stopped** by it, and starts
+again from its last checkpoint. That is the documented default, not an error.
+When one program of the command has decided what to do with the signal, only
+the programs that have decided are told, and the command keeps running.
+
+Three more things to know:
+
+- **The notice may come up to a minute early.** SLURM checks every 30 s and
+  sends it once `notice + 30 s` of the limit is left, so a notice of five
+  minutes can arrive five and a half or six minutes before the end.
+- **A program still working at the limit is stopped and resumed all the same**,
+  from its last checkpoint. Nothing is lost, but the hours since that
+  checkpoint are: make `notice` longer than a checkpoint takes to write.
+- **A cancelled job is not resumed.** `scancel` sends the same SIGTERM as the
+  time limit; the script tells the two apart by the job's end time, and a job
+  stopped before it records its end like any other.
 
 Three things `resume` does not do: it is not retries of an ordinary failure
 (one before the notice fails at once, as always), it chooses no checkpoint
-format, and it does not apply to a job array yet (#75) — a run that would need
-both is refused by name.
+format, and it does not apply to a job array yet (#75).
 
 ## Shared Filesystem Constraint
 

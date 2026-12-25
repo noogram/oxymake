@@ -1907,6 +1907,14 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         if let Some(options) = slurm_options.get(job_id.as_str()) {
                             job_event["slurm_options"] = options.as_slice().into();
                         }
+                        if let Some(case) = super::resume::worst_case(job) {
+                            job_event["resume"] = serde_json::json!({
+                                "attempts": case.attempts,
+                                "time": case.time,
+                                "hours": case.hours,
+                                "gpu_hours": case.gpu_hours,
+                            });
+                        }
                         println!("{}", ox_report_json::reporter::envelope_line(&job_event));
                     }
                 }
@@ -1952,6 +1960,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         );
                         if let Some(options) = slurm_options.get(job_id.as_str()) {
                             println!("    slurm: {}", options.join(" "));
+                        }
+                        if let Some(case) = super::resume::worst_case(job) {
+                            println!("    {}", case.line());
                         }
                         print_dry_run_execution(&job.execution);
                     }
@@ -3809,6 +3820,24 @@ mod cache_key_tests {
             platform_scope: Default::default(),
             reproducibility: Default::default(),
         }
+    }
+
+    /// `resume` says how a job is run, not what it computes: a rule that
+    /// gains one keeps its cache entries (#72).
+    #[test]
+    fn resume_is_not_part_of_what_a_job_computes() {
+        let job = make_job(ExecutionBlock::Shell {
+            command: "true".into(),
+        });
+        let without = job_definition(&job);
+        let with = job_definition(&ConcreteJob {
+            resume: Some(ox_core::model::Resume {
+                attempts: 4,
+                notice: std::time::Duration::from_secs(600),
+            }),
+            ..job
+        });
+        assert_eq!(without, with);
     }
 
     /// A conda file is prepared here for a job that runs here, and a SLURM job

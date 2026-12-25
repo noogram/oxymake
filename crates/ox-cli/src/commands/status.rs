@@ -438,6 +438,9 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                         "ended_at": u.view.completed_at,
                         "exit_code": u.view.exit_code,
                         "cache_hit": u.cache_hit,
+                        // Which execution SLURM is on, for a rule that
+                        // resumes after its time limit (#72).
+                        "attempt": slurm_jobs.get(&u.view.id).and_then(slurm_records::LiveJob::attempt),
                     })
                 })
                 .collect();

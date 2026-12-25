@@ -775,6 +775,7 @@ impl<'a> ResolveState<'a> {
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///
@@ -884,6 +885,7 @@ pub fn resolve_with_source_fallback_at(
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///
@@ -1096,6 +1098,7 @@ pub fn evaluate_guard(guard: &GuardExpr, wildcards: &Wildcards, config: &Config)
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///

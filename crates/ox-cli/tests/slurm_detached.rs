@@ -77,6 +77,7 @@ impl Fake {
             ("sacct", SACCT),
             ("squeue", SQUEUE),
             ("scancel", SCANCEL),
+            ("scontrol", SCONTROL),
             ("sinfo", SINFO),
             ("run", RUN_JOB),
         ] {
@@ -250,6 +251,38 @@ impl Fake {
             "the fake could not run job {slurm_job_id}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Play the minute between a job's time limit and the end of its script:
+    /// accounting has the final state, the queue says it is still completing.
+    fn completing_after(&self, slurm_job_id: u32, accounting_says: &str) {
+        self.write(
+            &format!("slurm/jobs/{slurm_job_id}/acct_state"),
+            accounting_says,
+        );
+        self.set_state(slurm_job_id, "COMPLETING");
+    }
+
+    /// Tell the fake that the next execution of `slurm_job_id` reaches its
+    /// time limit: the notice goes to the batch script a second in.
+    fn warn_next_execution(&self, slurm_job_id: u32) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/warn"), "");
+    }
+
+    /// What the job wrote to its log, for an assertion that failed to say
+    /// why.
+    fn job_log(&self, slurm_job_id: u32) -> String {
+        let path = fs::read_to_string(self.at(&format!("slurm/jobs/{slurm_job_id}/log")))
+            .unwrap_or_default();
+        fs::read_to_string(path.trim()).unwrap_or_else(|error| format!("<no log: {error}>"))
+    }
+
+    /// How many executions of `slurm_job_id` SLURM has counted after the
+    /// first, which is what it puts in `SLURM_RESTART_COUNT`.
+    fn restarts(&self, slurm_job_id: u32) -> u32 {
+        fs::read_to_string(self.at(&format!("slurm/jobs/{slurm_job_id}/restarts")))
+            .map(|text| text.trim().parse().unwrap())
+            .unwrap_or(0)
     }
 
     /// Put a queued job in a state SLURM would report, without running it.
@@ -534,8 +567,31 @@ log=$(cat "$d/log")
 mkdir -p "$(dirname "$log")"
 date +%s > "$d/start"
 echo RUNNING > "$d/state"
-bash "$d/script" > "$log" 2>&1
+# `--open-mode=append` keeps the log of the earlier executions, and so does
+# the fake: one log, however many executions.
+export SLURM_JOB_ID="$1"
+export SLURM_RESTART_COUNT=$(cat "$d/restarts" 2> /dev/null || echo 0)
+# The script calls `scontrol` on its own behalf: a compute node has the SLURM
+# commands on its PATH, and so must the fake's.
+export PATH="$(dirname "$F")/bin:$PATH"
+bash "$d/script" >> "$log" 2>&1 &
+pid=$!
+echo "$pid" > "$d/pid"
+# `--signal=B:USR1@<delay>`: the notice before the time limit. A test writes
+# `warn` for each execution that is to reach its limit, since the fake has no
+# clock of its own.
+if [ -e "$d/warn" ] && grep -q -- '--signal=B:USR1@' "$d/script" "$d/args"; then
+    rm -f "$d/warn"
+    (sleep 1; kill -USR1 "$pid" 2> /dev/null || true) &
+fi
+wait "$pid"
 code=$?
+# The job asked for another execution: it has not ended.
+if [ -e "$d/requeued" ]; then
+    rm -f "$d/requeued"
+    echo PENDING > "$d/state"
+    exit 0
+fi
 echo "$code" > "$d/exit"
 date +%s > "$d/end"
 if [ "$code" -eq 0 ]; then echo COMPLETED > "$d/state"; else echo FAILED > "$d/state"; fi
@@ -574,7 +630,9 @@ IFS=',' read -ra IDS <<< "$ids"
 for id in "${IDS[@]}"; do
     d="$F/jobs/$id"
     [ -n "$id" ] && [ -d "$d" ] && [ ! -e "$d/forgotten" ] || continue
-    state=$(cat "$d/state")
+    # Accounting has the final state of a job from its time limit on, while
+    # the queue still shows it completing: `acct_state` is that minute.
+    state=$(cat "$d/acct_state" 2> /dev/null || cat "$d/state")
     code=$(cat "$d/exit" 2> /dev/null || echo 0)
     start=$(cat "$d/start" 2> /dev/null || echo Unknown)
     end=$(cat "$d/end" 2> /dev/null || echo Unknown)
@@ -668,6 +726,26 @@ done
 exit 0
 "#;
 
+/// `scontrol requeue <id>`: what a job calls when it has reached its time
+/// limit and its rule allows another execution. SLURM puts the job back in
+/// the queue, counts the restart, and kills the batch script; `run` then
+/// plays the next execution.
+const SCONTROL: &str = r#"
+echo "scontrol $*" >> "$F/calls"
+[ "$1" = requeue ] || { echo "the fake knows only requeue" >&2; exit 1; }
+id=$2
+d="$F/jobs/$id"
+[ -d "$d" ] || { echo "scontrol: error: Invalid job id specified" >&2; exit 1; }
+if [ -e "$F/refuse_requeue" ]; then
+    echo "scontrol: error: Requeue of job $id failed: Job is no longer pending execution" >&2
+    exit 1
+fi
+echo $(( $(cat "$d/restarts" 2> /dev/null || echo 0) + 1 )) > "$d/restarts"
+: > "$d/requeued"
+kill -KILL "$(cat "$d/pid")" 2> /dev/null || true
+exit 0
+"#;
+
 const SINFO: &str = r#"
 case "$1" in
     --version) echo "slurm 25.11.8" ;;
@@ -740,6 +818,39 @@ shell = "cat seed.txt > b.txt"
 input = ["seed.txt"]
 output = ["c.txt"]
 shell = "cat seed.txt > c.txt"
+"#;
+
+/// A rule whose work needs more than one execution: until its last attempt
+/// the command waits for the notice before the time limit, then exits 0
+/// without writing its output, which is what `resume` resumes from. Its
+/// dependent reads what it finally writes.
+const RESUMED: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+resources = { time = "0:02:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+if [ "$OX_ATTEMPT" -ge 3 ]; then cat in.txt > a.txt; else sleep 30 & trap 'kill $! 2> /dev/null; exit 0' USR1; wait; fi
+"""
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#;
+
+/// The same, with two executions allowed and a command that never finishes.
+const EXHAUSTED: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+resources = { time = "0:02:00" }
+resume = { attempts = 2, notice = "30s" }
+shell = """
+sleep 30 & trap 'kill $! 2> /dev/null; exit 0' USR1; wait
+"""
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
 "#;
 
 /// A rule whose command waits for a `go` file in the project directory.
@@ -826,6 +937,162 @@ fn every_job_is_submitted_once_and_recorded() {
         calls[1].contains(&format!("--dependency=afterok:{FIRST_ID}")),
         "{calls:?}"
     );
+}
+
+// --------------------------------------------------------------------------
+// Issue #72: a job that reaches its time limit resumes
+// --------------------------------------------------------------------------
+
+/// Three executions of one submission: the first two reach the time limit and
+/// ask SLURM for another, the third writes the output. The dependent waits for
+/// that one and is released once.
+#[test]
+fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
+    let fake = Fake::new(&workflow(None, RESUMED));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+
+    for execution in 1..=2 {
+        fake.warn_next_execution(jobs["a"]);
+        fake.run_job(jobs["a"]);
+        assert_eq!(
+            fake.state(jobs["a"]),
+            "PENDING",
+            "execution {execution} did not ask for another: {}",
+            fake.job_log(jobs["a"])
+        );
+        // Between two executions the job is queued, never failed.
+        let output = fake.output(&["status", "--json"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let status = json(&output.stdout);
+        assert_eq!(status["jobs"]["failed"], 0, "{status}");
+        assert_eq!(status["jobs"]["completed"], 0, "{status}");
+        assert_eq!(fake.statuses()["a"], "pending");
+    }
+    assert_eq!(fake.restarts(jobs["a"]), 2, "SLURM counted the restarts");
+
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "COMPLETED");
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+    // One submission for the rule, however many executions it took.
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        fake.calls("scontrol"),
+        vec![
+            format!("scontrol requeue {}", jobs["a"]),
+            format!("scontrol requeue {}", jobs["a"]),
+        ]
+    );
+
+    fake.run_job(jobs["b"]);
+    assert_eq!(fake.state(jobs["b"]), "COMPLETED");
+    let output = fake.output(&["status", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output.stdout)["jobs"]["completed"], 2);
+}
+
+/// With no attempt left the job fails, whatever its command returned, says how
+/// many it used, and SLURM cancels the dependent that will never read it.
+#[test]
+fn a_job_that_uses_every_attempt_fails_and_cancels_its_dependent() {
+    let fake = Fake::new(&workflow(None, EXHAUSTED));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+
+    fake.warn_next_execution(jobs["a"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(
+        fake.state(jobs["a"]),
+        "PENDING",
+        "{}",
+        fake.job_log(jobs["a"])
+    );
+
+    fake.warn_next_execution(jobs["a"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "FAILED");
+    assert_eq!(
+        fake.calls("scontrol"),
+        vec![format!("scontrol requeue {}", jobs["a"])],
+        "it asked for a third execution"
+    );
+    let (_, log, _) = fake.submission_row("a");
+    let log = fs::read_to_string(log.expect("the job has a log")).unwrap();
+    assert!(
+        log.contains("ox: time limit reached, 2 attempts of 2 used"),
+        "{log}"
+    );
+    assert!(
+        fake.state(jobs["b"]).starts_with("CANCELLED"),
+        "the dependent was left in {}",
+        fake.state(jobs["b"])
+    );
+
+    let output = fake.output(&["status", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = json(&output.stdout);
+    assert_eq!(status["jobs"]["failed"], 1, "{status}");
+}
+
+/// The minute between the time limit and the end of the batch script:
+/// accounting says TIMEOUT while the script can still ask for another
+/// execution. An `ox status` then must not settle the job as failed, or the
+/// next run would submit it again beside the one SLURM is about to start.
+#[test]
+fn a_job_completing_after_its_time_limit_is_not_settled_as_failed() {
+    let fake = Fake::new(&workflow(None, RESUMED));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+
+    fake.completing_after(jobs["a"], "TIMEOUT");
+    let output = fake.output(&["status", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let status = json(&output.stdout);
+    assert_eq!(status["jobs"]["failed"], 0, "{status}");
+    assert_eq!(fake.statuses()["a"], "pending", "settled from accounting");
+
+    // The script then asks for its next execution, which finishes the work.
+    fs::remove_file(fake.at(&format!("slurm/jobs/{}/acct_state", jobs["a"]))).unwrap();
+    fake.write(&format!("slurm/jobs/{}/restarts", jobs["a"]), "2");
+    fake.set_state(jobs["a"], "PENDING");
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "COMPLETED");
+    fake.run_job(jobs["b"]);
+
+    let calls = fake.calls("sbatch");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let output = fake.output(&["status", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output.stdout)["jobs"]["completed"], 2);
+}
+
+/// `ox cancel` between two executions cancels the submission, and the job does
+/// not come back.
+#[test]
+fn a_job_cancelled_between_two_executions_does_not_run_again() {
+    let fake = Fake::new(&workflow(None, RESUMED));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["b.txt"]);
+
+    fake.warn_next_execution(jobs["a"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(
+        fake.state(jobs["a"]),
+        "PENDING",
+        "{}",
+        fake.job_log(jobs["a"])
+    );
+
+    let output = fake.output(&["cancel"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        fake.state(jobs["a"]).starts_with("CANCELLED"),
+        "{}",
+        fake.state(jobs["a"])
+    );
+    assert!(!fake.at("a.txt").exists());
 }
 
 // --------------------------------------------------------------------------

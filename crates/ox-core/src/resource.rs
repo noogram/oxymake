@@ -149,13 +149,11 @@ pub enum ResourceError {
     },
 }
 
-/// Resolve a raw resource key to its canonical identity.
 /// Read a `time` resource as whole minutes, the way SLURM's `--time` reads it:
 /// `minutes`, `minutes:seconds`, `hours:minutes:seconds`, `days-hours`,
 /// `days-hours:minutes`, `days-hours:minutes:seconds`, and `UNLIMITED` or
-/// `INFINITE` for no limit at all, which `arg_set_time_limit`
-/// (`src/common/slurm_opt.c`) turns into a zero. Seconds round up, as a
-/// SLURM limit counts whole minutes.
+/// `INFINITE` for no limit at all, which SLURM turns into a zero. Seconds
+/// round up, as a SLURM limit counts whole minutes.
 ///
 /// `None` is a value SLURM would not read. One reader, because two of them
 /// disagreeing is a job submitted with a limit the run never checked.
@@ -198,6 +196,7 @@ pub fn time_limit_minutes(value: &str) -> Option<u64> {
     Some(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
 }
 
+/// Resolve a raw resource key to its canonical identity.
 pub fn canonicalize_resource_key(key: &str) -> Result<CanonicalResource, ResourceError> {
     if key.trim().is_empty() {
         return Err(ResourceError::EmptyName);

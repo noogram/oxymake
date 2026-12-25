@@ -503,9 +503,14 @@ impl SlurmRestClient {
 
     /// Convert a REST API job info into a SacctRecord-compatible format.
     pub fn job_info_to_sacct_record(info: &JobInfo) -> SacctRecord {
+        // SLURM reports a job that is finishing as two entries, the terminal
+        // state and `COMPLETING`. It has not finished while it is completing:
+        // the batch script may still ask for another execution (#72).
         let state = info
             .job_state
-            .first()
+            .iter()
+            .find(|state| state.eq_ignore_ascii_case("COMPLETING"))
+            .or_else(|| info.job_state.first())
             .cloned()
             .unwrap_or_else(|| "UNKNOWN".to_string());
 
@@ -741,6 +746,24 @@ mod tests {
     fn client_strips_trailing_slash() {
         let client = SlurmRestClient::new("http://localhost:6820/".into(), "testuser".into(), None);
         assert_eq!(client.base_url, "http://localhost:6820");
+    }
+
+    #[test]
+    /// A job that is finishing comes back as its terminal state and
+    /// `COMPLETING`: it has not finished, and the batch script may still ask
+    /// for another execution (#72).
+    #[test]
+    fn a_completing_job_is_not_read_as_finished() {
+        let info = JobInfo {
+            job_id: 7,
+            job_state: vec!["TIMEOUT".into(), "COMPLETING".into()],
+            exit_code: None,
+            nodes: None,
+            array_job_id: None,
+            array_task_id: None,
+        };
+        let record = SlurmRestClient::job_info_to_sacct_record(&info);
+        assert_eq!(record.state, "COMPLETING");
     }
 
     #[test]

@@ -72,13 +72,36 @@ pub async fn observe(
         .into_iter()
         .map(|record| (record.job_id, record))
         .collect();
-    let missing: Vec<u32> = job_ids
+    // Accounting has the final state of a job from its time limit on, while
+    // the script still has until `KillWait` to call `scontrol requeue`, and
+    // SLURM requeues a NODE_FAIL of its own accord. A job settled as failed
+    // from accounting alone would be submitted again by the next run, beside
+    // the one SLURM is about to start. So the queue is asked about the jobs
+    // accounting does not list, and about every job it calls finished
+    // otherwise than COMPLETED (#72).
+    let ask: Vec<u32> = job_ids
         .iter()
         .copied()
-        .filter(|id| !jobs.contains_key(id))
+        .filter(|id| match jobs.get(id) {
+            None => true,
+            Some(record) => {
+                crate::status_parser::is_terminal(&record.state)
+                    && crate::status_parser::state_name(&record.state) != "COMPLETED"
+            }
+        })
         .collect();
-    for (id, state) in squeue(&missing).await? {
-        jobs.insert(id, SacctRecord::from_state(id, state));
+    for (id, state) in squeue(&ask).await? {
+        // `squeue` prints COMPLETING for TIMEOUT|COMPLETING: a job still
+        // completing has not finished, whatever accounting already says.
+        if crate::status_parser::is_terminal(&state) {
+            continue;
+        }
+        match jobs.get_mut(&id) {
+            Some(record) => record.state = state,
+            None => {
+                jobs.insert(id, SacctRecord::from_state(id, state));
+            }
+        }
     }
     Ok(jobs)
 }

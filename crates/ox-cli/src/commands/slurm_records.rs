@@ -38,6 +38,14 @@ pub(super) struct LiveJob {
     trace: Option<JobTrace>,
 }
 
+impl LiveJob {
+    /// Which execution of this job SLURM is running or has queued, as the job
+    /// itself recorded it (#72). `None` for a job whose rule does not resume.
+    pub(super) fn attempt(&self) -> Option<u32> {
+        self.trace.as_ref()?.attempt()
+    }
+}
+
 /// A job SLURM no longer runs.
 struct EndedJob {
     submission: RemoteJobSubmission,

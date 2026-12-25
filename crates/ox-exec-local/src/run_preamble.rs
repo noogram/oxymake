@@ -177,7 +177,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn make_job() -> ConcreteJob {
-        ConcreteJob { resume: None,
+        ConcreteJob {
+            resume: None,
             id: JobId::from("analyze-sample1"),
             rule: RuleName::from("analyze"),
             wildcards: BTreeMap::from([("sample".to_string(), "sample1".to_string())]),

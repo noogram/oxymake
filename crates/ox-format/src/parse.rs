@@ -1810,7 +1810,6 @@ fn parse_error_strategy(raw: &Option<toml::Value>) -> Result<ErrorStrategy, Pars
 // Duration parsing
 // ---------------------------------------------------------------------------
 
-/// Parse a human-friendly duration string like "30m", "2h", "90s".
 /// Read `resume = { attempts = 10, notice = "5m" }`.
 ///
 /// Every refusal names the field, so that a run stops before it submits
@@ -1887,13 +1886,28 @@ fn check_resume_against_time(workflow: &Workflow) -> Result<(), ParseError> {
                 ),
             }
         })?;
-        // `0` is no limit at all, which no notice can be shorter than.
-        if minutes > 0 && resume.notice.as_secs() >= minutes * 60 {
+        // `0` is `UNLIMITED` or `INFINITE`: nothing would ever send the
+        // notice, and nothing would bound the hours either.
+        if minutes == 0 {
+            return Err(ParseError::InvalidField {
+                field: format!("rule.{name}.resources.time"),
+                reason: format!(
+                    "{limit:?} is no limit at all, so SLURM would never warn the job before \
+                     one, and `resume` would bound no hours; give a time limit"
+                ),
+            });
+        }
+        // SLURM looks at the job every 30 s and sends the notice once
+        // `notice + 30 s` of the limit is left, so it may arrive up to a
+        // minute early — before the script has its traps, if the margin is
+        // thin, and then nothing resumes the job.
+        if resume.notice.as_secs() + 60 >= minutes * 60 {
             return Err(ParseError::InvalidField {
                 field: format!("rule.{name}.resume.notice"),
                 reason: format!(
-                    "{} s is not shorter than the {limit:?} time limit of the rule, so the \
-                     command would never be told in time",
+                    "{} s leaves less than a minute of the {limit:?} time limit of the rule, \
+                     and SLURM may send the notice up to a minute early: give a longer limit \
+                     or a shorter notice",
                     resume.notice.as_secs()
                 ),
             });
@@ -1902,6 +1916,7 @@ fn check_resume_against_time(workflow: &Workflow) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Parse a human-friendly duration string like "30m", "2h", "90s".
 fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -2082,6 +2097,7 @@ shell = "python train.py"
     fn a_rule_inherits_the_time_limit_its_resume_needs_from_its_class() {
         let toml = r#"
 format_version = "2"
+ox_version = ">=0.7.0"
 
 [resource_classes.gpu]
 time = "20:00:00"
@@ -2098,7 +2114,7 @@ shell = "python train.py"
 
     #[test]
     fn a_resume_that_could_never_work_is_refused_by_name() {
-        let cases: [(&str, &str, &str); 4] = [
+        let cases: [(&str, &str, &str); 6] = [
             (
                 "one execution is not a resume",
                 r#"resources = { time = "2:00:00" }
@@ -2115,6 +2131,18 @@ resume = { attempts = 1 }"#,
                 r#"resources = { time = "0:10:00" }
 resume = { attempts = 3, notice = "10m" }"#,
                 "rule.train.resume.notice",
+            ),
+            (
+                "the notice leaves less than the minute SLURM may send it early in",
+                r#"resources = { time = "0:02:00" }
+resume = { attempts = 3, notice = "90s" }"#,
+                "rule.train.resume.notice",
+            ),
+            (
+                "no limit at all is no limit to bound",
+                r#"resources = { time = "UNLIMITED" }
+resume = { attempts = 3 }"#,
+                "rule.train.resources.time",
             ),
             (
                 "SLURM takes no notice that long",

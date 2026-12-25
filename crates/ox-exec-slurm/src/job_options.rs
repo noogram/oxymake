@@ -135,9 +135,10 @@ pub struct KillWarning {
     /// is what the job script's relay needs: SLURM sends SIGTERM to every
     /// process at the limit itself (#72).
     pub batch_only: bool,
-    /// `R:` — signal the job even while it holds a reservation. It combines
-    /// with `B:`, as `RB:`, so it is a flag of its own and not the opposite
-    /// of one (`get_signal_opts`, `src/common/slurm_opt.c`).
+    /// `R:` — what `sbatch` documents as letting the job overlap a
+    /// reservation that has `MaxStartDelay`. It combines with `B:`, as `RB:`,
+    /// so it is a flag of its own and not the opposite of one, and its REST
+    /// name is `RESERVATION_JOB`, beside `BATCH_JOB`.
     pub reservation: bool,
     /// The signal, as `sbatch` spells it: `USR1`.
     pub signal: String,
@@ -660,8 +661,7 @@ pub fn time_minutes(value: &str, origin: &str) -> Result<u64, SlurmError> {
     })
 }
 
-/// Read `--open-mode`: `append` or `truncate`, the only two `sbatch` takes
-/// (`arg_set_open_mode`, `src/common/slurm_opt.c`).
+/// Read `--open-mode`: `append` or `truncate`, the only two `sbatch` takes.
 fn open_mode(value: &str, origin: &str) -> Result<String, SlurmError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "append" | "a" => Ok("append".into()),
@@ -672,9 +672,9 @@ fn open_mode(value: &str, origin: &str) -> Result<String, SlurmError> {
     }
 }
 
-/// Read `--signal=[{R|B}:]<signal>[@<seconds>]`, as `get_signal_opts`
-/// (`src/common/slurm_opt.c`) reads it: an optional `R:` or `B:` prefix, a
-/// signal by name or by number, and an optional delay in seconds.
+/// Read `--signal=[{R|B}:]<signal>[@<seconds>]` as `sbatch` documents it: an
+/// optional prefix of `R`, `B` or both, a signal by name or by number, and an
+/// optional delay in seconds.
 fn kill_warning(value: &str, origin: &str) -> Result<KillWarning, SlurmError> {
     let refuse = || {
         SlurmError::InvalidOption(format!(
@@ -918,10 +918,16 @@ impl JobOptions {
         job.open_mode = open_mode
             .as_deref()
             .map(|mode| vec![mode.to_ascii_uppercase()]);
-        job.kill_warning_flags = kill_warning
-            .as_ref()
-            .filter(|warning| warning.batch_only)
-            .map(|_| vec!["BATCH_JOB".to_string()]);
+        job.kill_warning_flags = kill_warning.as_ref().map(|warning| {
+            let mut flags = Vec::new();
+            if warning.batch_only {
+                flags.push("BATCH_JOB".to_string());
+            }
+            if warning.reservation {
+                flags.push("RESERVATION_JOB".to_string());
+            }
+            flags
+        });
         job.kill_warning_signal = kill_warning.as_ref().map(|warning| warning.signal.clone());
         job.kill_warning_delay = kill_warning
             .as_ref()
@@ -1355,6 +1361,51 @@ mod tests {
             flags.contains(&"--signal=RB:USR1@300".to_string()),
             "{flags:?}"
         );
+    }
+
+    /// A `slurmrestd` submission carries the same three options as the script,
+    /// in the fields the REST schema gives them (#72).
+    #[test]
+    fn a_resume_reaches_slurmrestd_as_its_own_fields() {
+        let options = compute(
+            &resources(&[("time", ResourceValue::Str("20:00:00".into()))]),
+            None,
+            Some(Resume {
+                attempts: 10,
+                notice: Resume::DEFAULT_NOTICE,
+            }),
+            &SlurmConfig::default(),
+        )
+        .unwrap()
+        .options;
+        let mut job = crate::slurm_rest::JobDescription::default();
+        options.apply(&mut job);
+
+        assert_eq!(job.requeue, Some(true));
+        assert_eq!(
+            job.open_mode.as_deref(),
+            Some(["APPEND".to_string()].as_slice())
+        );
+        assert_eq!(
+            job.kill_warning_flags.as_deref(),
+            Some(["BATCH_JOB".to_string()].as_slice())
+        );
+        assert_eq!(job.kill_warning_signal.as_deref(), Some("USR1"));
+        let delay = job
+            .kill_warning_delay
+            .as_ref()
+            .expect("the notice has a delay");
+        assert_eq!(
+            (delay.set, delay.infinite, delay.number),
+            (true, false, 300)
+        );
+
+        let body = serde_json::to_value(&job).unwrap();
+        assert_eq!(body["requeue"], serde_json::json!(true));
+        assert_eq!(body["open_mode"], serde_json::json!(["APPEND"]));
+        assert_eq!(body["kill_warning_flags"], serde_json::json!(["BATCH_JOB"]));
+        assert_eq!(body["kill_warning_signal"], serde_json::json!("USR1"));
+        assert_eq!(body["kill_warning_delay"]["number"], serde_json::json!(300));
     }
 
     /// A site that drops one of them makes a `resume` rule impossible, and
