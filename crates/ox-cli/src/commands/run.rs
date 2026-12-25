@@ -401,6 +401,7 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
         ox_exec_slurm::DEFAULT_POLL_INTERVAL,
         std::time::Duration::from_secs,
     );
+    let array = slurm_toml.and_then(|s| s.job_array.as_ref());
     SlurmConfig {
         partition: args
             .partition
@@ -425,6 +426,14 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
         omit_flags: slurm_toml.map(|s| s.omit_flags.clone()).unwrap_or_default(),
         poll_interval_min: interval,
         poll_interval_max: interval * ox_exec_slurm::POLL_BACKOFF,
+        job_array: ox_exec_slurm::JobArrayConfig {
+            enabled: array.and_then(|a| a.enabled).unwrap_or(true),
+            // The site's own limit is read from the controller at submission.
+            max_array_size: None,
+            max_concurrent: array
+                .and_then(|a| a.max_concurrent)
+                .map(|tasks| tasks as usize),
+        },
         ..SlurmConfig::default()
     }
 }
@@ -3162,7 +3171,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         .set_submission_context(SubmissionContext {
                             in_flight: live
                                 .iter()
-                                .map(|(id, job)| (id.clone(), job.slurm_job_id))
+                                .map(|(id, job)| (id.clone(), job.slurm_job_id.clone()))
                                 .collect(),
                             definitions: job_graph
                                 .job_ids()
@@ -3175,7 +3184,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 let db = recorder.lock().map_err(|e| e.to_string())?;
                                 db.record_submission(
                                     job.job_id.as_str(),
-                                    &job.slurm_job_id.to_string(),
+                                    job.slurm_job_id.as_str(),
                                     &job.log_path.to_string_lossy(),
                                 )
                                 .map_err(|e| e.to_string())?;
