@@ -10,6 +10,7 @@
 #   OX_CI_ACCOUNT   an account that is not the user's default  (default: oxacct)
 #   OX_CI_FEATURE   a node feature to constrain on             (default: oxfeature)
 #   OX_CI_REQUIRE_REST  yes = a missing slurmrestd fails the suite
+#   OX_CI_REQUIRE_UV    yes = a missing uv fails the suite
 #
 # Every step runs whatever the earlier ones did, and the report at the end
 # lists each one PASS, FAIL or SKIP: running this against an old release is how
@@ -561,7 +562,13 @@ fi
 say "environments: a uv project is prepared before submission and entered in the job"
 env_names="uv-prepared-before-submission uv-job-installs-nothing uv-job-completes uv-job-cached"
 if ! command -v uv > /dev/null; then
-    for name in $env_names; do skip "$name" "uv is not installed on this runner"; done
+    for name in $env_names; do
+        if [ "${OX_CI_REQUIRE_UV:-no}" = yes ]; then
+            ko "$name" "uv is not installed on this runner"
+        else
+            skip "$name" "uv is not installed on this runner"
+        fi
+    done
 else
     UVDIR=$WORK/uvenv
     project "$UVDIR"
@@ -570,11 +577,10 @@ else
 output = ["version.txt"]
 environment = { uv = "pyproject.toml" }
 resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
-# An index that answers nothing: a job that tried to resolve would fail here,
-# whatever the node's own route to the network is.
-env = { UV_INDEX_URL = "http://127.0.0.1:1/simple" }
+# The import is the proof: iniconfig is in the project, not in the system's
+# Python, so the command only finds it inside the environment the rule names.
 shell = """
-python -c 'import sys; print(sys.version)' > version.txt
+python -c 'import iniconfig; print(iniconfig.__file__)' > version.txt
 """
 TOML
     cat > "$UVDIR/pyproject.toml" <<'TOML'
@@ -582,7 +588,7 @@ TOML
 name = "ox-slurm-ci"
 version = "0.1.0"
 requires-python = ">=3.8"
-dependencies = []
+dependencies = ["iniconfig"]
 TOML
     uv_before=$(next_id)
     (cd "$UVDIR" && "$OX" run --executor slurm > run.log 2>&1)
