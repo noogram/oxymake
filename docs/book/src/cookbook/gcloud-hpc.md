@@ -188,8 +188,13 @@ ox run --executor slurm --dry-run   # Should show the DAG without submitting
 ```
 
 **Important**: Run `ox run` from the login node (or controller), not from a
-compute node. The `state.db` must be on a local filesystem — `/mnt/shared` is
-NFS, so OxyMake stores `state.db` in a local directory by default.
+compute node. `state.db` lives in `.oxymake/` beside the project, wherever
+that is. On `/mnt/shared`, which is NFS, OxyMake opens it with a rollback
+journal instead of SQLite's write-ahead log and says so in one line; what the
+mount has to provide is file locks reaching every host that opens the
+database. Nothing has been measured on NFS — the rollback journal was measured
+on Lustre — so check that two login nodes do not both submit the same graph
+before trusting the arrangement.
 
 
 ## Step 4: Run a Pipeline
@@ -322,5 +327,5 @@ gcloud compute instances start oxymake-slurm-login0 --zone us-central1-a
 | Jobs stuck in PENDING | No nodes available / auto-scale starting | Wait for nodes to boot; check `sinfo -N` |
 | `sbatch: command not found` | Not on login/controller node | SSH to the login node first |
 | Permission denied on `/mnt/shared` | Filestore not mounted | Check `mount \| grep shared`; re-run `sudo mount` |
-| state.db lock error | Running from NFS | Run `ox run` from local disk on the login node |
+| state.db lock error | The NFS mount serves no file lock | The message names the mount option to ask for: mount without `nolock` and without `local_lock` |
 | Nodes not auto-scaling | Partition misconfigured | Check `scontrol show partition batch` |

@@ -116,11 +116,16 @@ The `.oxymake/` directory contains:
 `.oxymake/` is created in the directory `ox` is invoked from. Its location is
 not configurable: no flag, config key, or environment variable relocates it.
 
-The state database (`state.db`) uses SQLite WAL mode for concurrent access, and
-must reside on local disk (not NFS/Lustre/GPFS). Because a rule's inputs and
-outputs are also resolved relative to the working directory, satisfying that
-requirement means running the whole workspace from local disk — the database
-cannot be kept local while the project tree lives on shared storage.
+The state database (`state.db`) and the cache database (`cache.db`) choose
+their SQLite journal from the filesystem they are on: the write-ahead log on a
+local disk, a rollback journal on a network filesystem (NFS, Lustre, GPFS,
+CIFS/SMB, BeeGFS, CephFS, AFS, PanFS, 9p), where the log's shared memory does
+not exist between hosts. `OX_SQLITE_JOURNAL=wal|rollback` forces the choice;
+see [`docs/format/env-vars.md`](https://github.com/noogram/oxymake/blob/main/docs/format/env-vars.md).
+What a shared filesystem has to provide is file locks that reach every host
+opening the database: a mount that serves none is refused with the mount option to ask
+for, and one whose locks stop at the node (`localflock`, `nolock`,
+`local_lock`) is usable from one node only.
 
 ## Next Steps
 
