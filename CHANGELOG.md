@@ -90,7 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the work is unfinished when the exit code is not zero or a declared output
   is missing, and then the script calls `scontrol requeue` and records
   nothing, so the job keeps its first inputs record, its outputs, its
-  checkpoints and one log. With no attempt left it fails, whatever the
+  checkpoints and one log. A command still at work when the limit comes is
+  stopped and resumed too. With no attempt left the job fails, whatever the
   command's exit code, and says `ox: time limit reached, 10 attempts of 10
   used`. `ox plan` and `ox run --dry-run` give the worst case per rule, and
   `ox status` the last execution that started. `resume` is not part of the
@@ -324,12 +325,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command that catches, blocks or ignores it — under `cd data && python
   train.py`, `bash train.sh`, a pipeline, a launcher of several processes, or
   a declared environment, whose wrapper is not a program of the command — and
-  stops the whole command when none of them has decided anything. `SIGTERM`,
-  which SLURM sends to every process of the job itself, is not passed on: the
-  script waits for the running program and the rule's next command does not
-  start. Nothing is recorded while a program the script told is still alive,
-  and the shell `ox` puts inside a wrapper now carries `trap "exit 143" TERM`
-  (#72).
+  stops the whole command when none of them has decided anything. Nothing is
+  recorded while a program the script told is still alive (#72).
+- **A program is told that its SLURM job is being stopped, and has time to
+  save.** Where SLURM tracks processes by cgroup, its default, it sends
+  `SIGTERM` to the batch script and to the tasks of `srun`, and to nothing else:
+  at the time limit and on `scancel`, the script used to end at once and the
+  program was killed without a word. The script now passes the signal to the
+  programs that handle it, once, waits for them until SLURM's `SIGKILL`, and
+  starts no other command of the rule. Where SLURM tells every process itself,
+  it passes nothing on. The shell `ox` puts inside a wrapper carries `trap "exit
+  143" TERM` for the same reason (#72).
 - **A `uv` project in a sub-directory is entered.** `environment = { uv =
   "env/pyproject.toml" }` left the command outside the project on both
   executors: uv looks for a project from the working directory upwards and

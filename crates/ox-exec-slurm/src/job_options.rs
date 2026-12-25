@@ -132,8 +132,8 @@ pub struct JobOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillWarning {
     /// `B:` — the batch shell alone, and not every process of the job. This
-    /// is what the job script's relay needs: SLURM sends SIGTERM to every
-    /// process at the limit itself (#72).
+    /// is what the job script's relay needs, which tells the programs that
+    /// have decided what to do with the signal (#72).
     pub batch_only: bool,
     /// `R:` — what `sbatch` documents as letting the job overlap a
     /// reservation that has `MaxStartDelay`. It combines with `B:`, as `RB:`,

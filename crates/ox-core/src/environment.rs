@@ -178,11 +178,12 @@ pub struct Wrapped {
 /// middle of a wrapped command would no longer end the job. Only for a shell
 /// that has them — a command written for `fish` or for `python` is left alone.
 ///
-/// `trap "exit 143" TERM` goes with them. A scheduler that stops a job sends
-/// SIGTERM to every process of it, this shell included; without the trap the
-/// shell would die at once and the next command of the rule would start while
-/// the program before it was still writing. With it the shell waits for the
-/// running program, as the job script's own subshell does (#72).
+/// `trap "exit 143" TERM` goes with them. A job that is stopped gets SIGTERM,
+/// from the scheduler or from the job script, and this shell is told with the
+/// program it runs; without the trap it would die at once and the next command
+/// of the rule would start while the program before it was still writing. With
+/// it the shell waits for the running program, as the job script's own
+/// subshell does (#72).
 fn keep_options(shell: &str) -> &'static str {
     let name = Path::new(shell)
         .file_name()
