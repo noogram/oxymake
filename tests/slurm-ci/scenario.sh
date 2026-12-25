@@ -1346,6 +1346,50 @@ else
     fi
 fi
 
+# --- a sweep of trainings, each followed by its evaluations ----------------------
+# The evaluations of one training wait for one task of the array of trainings,
+# and are an array of their own. When that training fails, SLURM cancels their
+# array before any of its tasks has started: accounting then holds one row for
+# all of them, which a question about one task never finds.
+TREEDIR=$WORK/array-tree
+project "$TREEDIR"
+mkdir -p "$TREEDIR/in"
+printf 'a\n' > "$TREEDIR/in/a.txt"
+printf 'fail\n' > "$TREEDIR/in/b.txt"
+cat >> "$TREEDIR/Oxymakefile.toml" <<'TOML'
+[rule.treetrain]
+input = ["in/{model}.txt"]
+output = ["models/{model}.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = "mkdir -p models && grep -v fail {input} > {output}"
+
+[rule.treeeval]
+input = ["models/{model}.txt"]
+output = ["scores/{model}/{point}.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = "mkdir -p scores/{model} && cp {input} {output}"
+TOML
+tree_before=$(next_id)
+(cd "$TREEDIR" && "$OX" run scores/a/1.txt scores/a/2.txt scores/a/3.txt \
+    scores/b/1.txt scores/b/2.txt scores/b/3.txt --executor slurm > run.log 2>&1)
+tree_submitted=$(submissions "$tree_before" | grep -c .)
+tree_tasks=$(jobs_since "$tree_before")
+if [ "$tree_submitted" = 3 ] && [ "$tree_tasks" = 8 ]; then
+    ok array-tree-one-array-per-training
+else
+    ko array-tree-one-array-per-training \
+        "two trainings and six evaluations took $tree_submitted submission(s) for $tree_tasks job(s): $(tail -3 "$TREEDIR/run.log" | tr '\n' ' ')"
+fi
+until_true 300 queue_empty || echo "   the queue was not empty after 300 s"
+tree_states=$(units_say "$TREEDIR" | tr ' ' '\n' | uniq -c | awk '{print $1, $2}' | paste -sd' ' -)
+tree_expected="3 treeeval=cancelled 3 treeeval=completed 1 treetrain=completed 1 treetrain=failed"
+if [ "$tree_states" = "$tree_expected" ] && [ ! -e "$TREEDIR/scores/b" ]; then
+    ok array-tree-failed-training
+else
+    ko array-tree-failed-training \
+        "expected '$tree_expected', read '$tree_states'; scores: $(ls "$TREEDIR/scores" 2> /dev/null | tr '\n' ' ')"
+fi
+
 # --- two sweeps paired task for task, longer than SLURM follows one by one -------
 # Under `aftercorr` the controller looks at ten waiting tasks of an array one by
 # one, and at the rest of it as a whole. Once it has forgotten the upstream array
