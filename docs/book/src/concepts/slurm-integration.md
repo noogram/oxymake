@@ -1109,9 +1109,10 @@ before the time limit. What the job script does with it:
      directory does not run either. Once the programs have ended, each held
      shell is given `SIGTERM` and then `SIGCONT`: **its `trap … EXIT` runs
      there**, on files the program has finished writing;
-  3. **what reads a program's output is left alone** — `| tee log`, `| zstd >
-     ckpt.zst`, a `while read` loop — and ends by itself when the program it
-     reads closes the pipe, so the last line is written;
+  3. **what reads a program's output is left alone** — `| tee log`, `| gzip >
+     log.gz`, `| zstd > ckpt.zst`, a `while read` loop — and ends by itself when
+     the program it reads closes the pipe, so the last line is written, possibly
+     just after the `trap … EXIT` above has run;
   4. **what is left is told last**: a monitor in the background, `nvidia-smi`
      in a loop, anything that neither saves nor reads. It is stopped once the
      rest has ended, rather than hold the node until `SIGKILL`.
@@ -1173,7 +1174,10 @@ Three limits:
   and a program started through `timeout` inside a script is not waited for:
   `timeout` puts it in a process group of its own. What reads a program's output
   is stopped too, so a program behind a pipe must **save before it prints**: the
-  first line it prints after that fails with a broken pipe.
+  first line it prints after that fails with a broken pipe. On the other sites
+  the same goes for a reader that handles `SIGTERM` itself, which is told at the
+  same time as the program; `gzip` and `xz` are not, since they handle it only to
+  remove a file they have not finished.
 
 The search reads `/proc`, which every Linux compute node has. On a host without
 one the signal reaches the command's own shell and goes no further.
