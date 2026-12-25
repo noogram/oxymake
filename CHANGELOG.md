@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value that is a URI (`docker://…`) is refused the same way: pull the image to
   a file first. Both remain legal for the local executor and for a rule with
   `executor = "local"` (#73).
+- **A SLURM job that does not write a declared output now fails.** It used to
+  count as completed when its command exited 0, and SLURM started the jobs that
+  needed the file. The job now checks its outputs, names the missing one in its
+  log and exits 1, as a local run does. A rule that declares a file it does not
+  always write no longer passes on SLURM (#73).
 
 ### Added
 
@@ -105,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then runs the command inside the environment with nothing left to resolve
   (`uv run --no-sync --offline`, `uv run --no-sync --offline
   --with-requirements`, `nix develop --offline`, `apptainer exec`, or
-  `singularity exec` on a site that has only that name). The variables the rule
+  `singularity exec` on a site that has only that name). A container is given
+  the project directory (`--bind "$PWD"`). The variables the rule
   declares that a tool of the environment may read — `PATH`, `HOME`, and names
   beginning with `UV_`, `CONDA_`, `NIX_`, `APPTAINER_`, `SINGULARITY_` or
   `XDG_` — are given to the preparation too, so that a `UV_CACHE_DIR` naming a
@@ -335,15 +341,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code 2), so a rule with a `conda` environment never ran locally at all.
   It now runs `conda run --no-capture-output -n <name> …`: without that option
   `conda run` holds the command's output until it ends (#73).
-- **A container sees the project directory.** `apptainer exec` mounts the
-  current directory only when its path is in the image or can be made there;
-  singularity 3 otherwise starts the command in the home directory without a
-  word, and the outputs land there. The wrapper now passes `--bind "$PWD"`,
-  locally and on SLURM. Seen on Jean Zay with singularity 3.8.5 (#73).
-- **A SLURM job that does not write a declared output fails.** It counted as
-  completed when its command exited 0, and SLURM started the jobs that needed
-  the file. The job now checks its outputs, names the missing one in its log and
-  exits 1, as a local run does (#73).
+- **A container run locally always sees the project directory.** `apptainer
+  exec` mounts the current directory only when its path is in the image or can
+  be made there, and otherwise starts the command in the home directory, where
+  the outputs land. The wrapper now passes `--bind "$PWD"` (#73).
 - **A SLURM job runs in the environment its rule declares, and its outputs are
   cached.** The job script wrapped nothing but `conda`, so the command ran
   outside the declared environment — or the job tried to install packages from
