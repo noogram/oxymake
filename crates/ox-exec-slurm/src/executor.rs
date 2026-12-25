@@ -19,6 +19,15 @@ use crate::slurm_rest::SlurmRestClient;
 use crate::status_parser;
 use crate::{job_script, slurm_cli, slurm_rest};
 
+/// Shortest time between two questions to SLURM when `[executor.slurm]` names
+/// no `poll_interval`. A whole site shares one controller, so a job that runs
+/// for ten hours must not be asked about every few seconds; a cluster of
+/// one's own can be told to ask more often.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How far that time grows while no job changes state.
+pub const POLL_BACKOFF: u32 = 4;
+
 /// Configuration for the SLURM executor.
 #[derive(Debug, Clone)]
 pub struct SlurmConfig {
@@ -60,8 +69,8 @@ impl Default for SlurmConfig {
             account: None,
             max_submit: None,
             staging_dir: PathBuf::from(".oxymake/runs"),
-            poll_interval_min: Duration::from_secs(5),
-            poll_interval_max: Duration::from_secs(60),
+            poll_interval_min: DEFAULT_POLL_INTERVAL,
+            poll_interval_max: DEFAULT_POLL_INTERVAL * POLL_BACKOFF,
             extra_flags: vec![],
             omit_flags: vec![],
             qos: None,
@@ -244,6 +253,16 @@ impl SlurmExecutor {
             submission: Mutex::new(SubmissionContext::default()),
             rest_client,
         }
+    }
+
+    /// Shortest time between two questions to SLURM, from `poll_interval`.
+    pub fn poll_interval(&self) -> Duration {
+        self.config.poll_interval_min
+    }
+
+    /// Longest, reached while no job changes state.
+    pub fn poll_interval_max(&self) -> Duration {
+        self.config.poll_interval_max
     }
 
     /// Whether this executor is using the REST API mode.

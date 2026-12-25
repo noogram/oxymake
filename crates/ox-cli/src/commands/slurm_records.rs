@@ -526,15 +526,13 @@ pub(super) fn keep_live_jobs(
     Ok(())
 }
 
-/// Shortest and longest time between two queries of `ox run --follow`. The
-/// time grows while no job changes state: a scheduler shared by a whole
-/// cluster should not be asked every few seconds about a job of ten hours.
-pub(super) const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_INTERVAL: Duration = Duration::from_secs(60);
-
 /// Per-job polling for `ox run --follow`. One query answers for every job of
 /// a round. The end of a job is recorded and its event emitted once; what a
 /// completed job computed is then recorded in the cache.
+///
+/// The shortest time between two queries is the executor's `poll_interval`,
+/// and it grows while no job changes state: a scheduler shared by a whole
+/// cluster should not be asked every few seconds about a job of ten hours.
 pub(super) struct Follower<'a> {
     executor: &'a SlurmExecutor,
     db: &'a StateDb,
@@ -586,7 +584,7 @@ impl<'a> Follower<'a> {
             submissions,
             statuses: RefCell::new(statuses),
             asked_at: Cell::new(None),
-            interval: Cell::new(MIN_INTERVAL),
+            interval: Cell::new(executor.poll_interval()),
         })
     }
 
@@ -601,8 +599,12 @@ impl<'a> Follower<'a> {
             let changed = self.refresh().await;
             self.asked_at.set(Some(Instant::now()));
             self.interval.set(match changed {
-                Ok(false) => self.interval.get().mul_f64(1.5).min(MAX_INTERVAL),
-                _ => MIN_INTERVAL,
+                Ok(false) => self
+                    .interval
+                    .get()
+                    .mul_f64(1.5)
+                    .min(self.executor.poll_interval_max()),
+                _ => self.executor.poll_interval(),
             });
             changed?;
         }

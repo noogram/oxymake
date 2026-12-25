@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it names, in whatever spelling (`-C x`, `-Cx`, `--constraint x`,
   `--constraint=x`), apply at configuration precedence, so the rule wins. Any
   other option still reaches the script as written (#70).
+- **A SLURM run asks the controller every 30 seconds, not every 5.** Both
+  `ox run --follow` and a mixed run now wait `poll_interval` between two
+  questions (30 seconds by default, growing to 120 while no job changes state),
+  where the interval used to be a fixed 5 to 60 seconds. The cost is latency,
+  not accuracy: the end of a job that takes two seconds is seen up to 30
+  seconds after it happens. On a cluster of one's own, set
+  `poll_interval = 5` — or lower — in `[executor.slurm]` (#70).
 - **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
@@ -47,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ox run --dry-run --executor slurm` shows the SLURM options of each job, as a
   `slurm:` line in the text output and as `slurm_options` in the `dry_run_job`
   event of `--json` (#70).
+- `poll_interval` in `[executor.slurm]`: seconds, a whole number of at least 1,
+  30 by default. It is the shortest time between two questions one `ox` process
+  asks SLURM, for `--follow` and for a mixed run alike, and the time grows to
+  four times it while no job changes state. Anything that is not a whole number
+  of at least one second is an error when the Oxymakefile is read (#70).
 - `omit_flags` in `[executor.slurm]`: SLURM options this site refuses, never
   sent on either path. For instance Jean Zay rejects `--mem` and
   `--mem-per-cpu`, where memory follows the cores, so

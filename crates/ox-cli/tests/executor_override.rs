@@ -23,6 +23,7 @@ fn workflow(dir: &TempDir, value: &str) {
             r#"
 [executor.slurm]
 staging_dir = "{}"
+poll_interval = 1
 [rule.local_work]
 output = ["local.txt"]
 executor = "{value}"

@@ -36,6 +36,7 @@ fn follow(accounting: &str, status: &str, expected: Option<i64>, fallback: bool)
             r#"ox_version = "0.1"
 [executor.slurm]
 staging_dir = "{}"
+poll_interval = 1
 [rule.work]
 output = ["result.txt"]
 shell = "echo done > result.txt"
@@ -173,6 +174,7 @@ fn run_submitted_carries_the_event_envelope() {
             r#"ox_version = "0.1"
 [executor.slurm]
 staging_dir = "{}"
+poll_interval = 1
 [rule.work]
 output = ["result.txt"]
 shell = "echo done > result.txt"

@@ -535,13 +535,22 @@ Details that matter on a cluster:
   on what it prints; only ends are written, and no cache entry is ever written
   from `ox status` (ADR-022).
 
-With `--follow`, the same reconciliation runs in a loop. The follow loop takes a
-round every 5 seconds, and each round asks SLURM at most once: that query starts
-at 5 seconds and grows by 1.5× up to 60 seconds while no job changes state,
-back to 5 seconds as soon as one does or a query fails. A cluster scheduler
-shared by hundreds of users should not be asked every few seconds about a job
-that runs for ten hours. As each job ends, `--follow` records what a completed
-job computed in the cache.
+With `--follow`, the same reconciliation runs in a loop. The loop takes a round
+every `poll_interval` seconds — 30 by default — and each round asks SLURM at
+most once: that query starts at `poll_interval` and grows by 1.5× up to four
+times it while no job changes state, back to `poll_interval` as soon as one
+does or a query fails. A cluster scheduler shared by hundreds of users should
+not be asked every few seconds about a job that runs for ten hours. As each job
+ends, `--follow` records what a completed job computed in the cache.
+
+The cost of the default is latency, not accuracy: the end of a job that takes
+two seconds is seen up to 30 seconds after it happens, and the run takes that
+long to finish. On a cluster of one's own, set the interval lower:
+
+```toml
+[executor.slurm]
+poll_interval = 5
+```
 
 The executor still writes `meta.json` in `<staging_dir>/<run-id>/`, with the run
 ID and the job counts. Nothing requires it: `ox status` reads the executor and
@@ -925,6 +934,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
+| `poll_interval` | `30` | Seconds between two questions to SLURM, at least 1 |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
 
@@ -945,13 +955,17 @@ staging_dir = "runs"                   # <project>/runs
 staging_dir = "$WORK/oxymake-staging"  # as $WORK says
 ```
 
-Those eight keys are the whole surface. `mode`, `max_submit`,
+Those nine keys are the whole surface. `mode`, `max_submit`,
 `poll_interval_min`, `poll_interval_max` and the `[executor.slurm.job_array]`
 table are **not read**: a workflow in format 1 ignores them in silence, format 2
-rejects the unknown ones. Polling intervals are the fixed 5 to 60 seconds
-described above; nothing caps how many jobs OxyMake submits at once beyond the
-site's own limit; and `api_url` alone selects REST mode, with or without
-`mode`.
+rejects the unknown ones. Nothing caps how many jobs OxyMake submits at once
+beyond the site's own limit, and `api_url` alone selects REST mode, with or
+without `mode`.
+
+`poll_interval` is a whole number of seconds, one at least; anything else is an
+error when the file is read. It is the shortest time between two questions one
+`ox` process asks SLURM — for `--follow` and for a mixed run alike — and the
+time grows to four times it while no job changes state.
 
 
 ## Switching to a Real Cluster

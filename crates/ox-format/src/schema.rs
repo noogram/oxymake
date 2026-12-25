@@ -199,6 +199,7 @@ pub(crate) fn structural(
             "staging_dir",
             "extra_flags",
             "omit_flags",
+            "poll_interval",
         ],
         "log" => &["stdout", "stderr"],
         "environment" => &["uv", "conda", "docker", "nix", "apptainer"],

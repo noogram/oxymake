@@ -396,6 +396,10 @@ fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
 /// directory is known. The same precedence as the executor branch below:
 /// a command-line flag, then the file.
 fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> SlurmConfig {
+    let interval = slurm_toml.and_then(|s| s.poll_interval).map_or(
+        ox_exec_slurm::DEFAULT_POLL_INTERVAL,
+        std::time::Duration::from_secs,
+    );
     SlurmConfig {
         partition: args
             .partition
@@ -418,6 +422,8 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
             .map(|s| s.extra_flags.clone())
             .unwrap_or_default(),
         omit_flags: slurm_toml.map(|s| s.omit_flags.clone()).unwrap_or_default(),
+        poll_interval_min: interval,
+        poll_interval_max: interval * ox_exec_slurm::POLL_BACKOFF,
         ..SlurmConfig::default()
     }
 }
@@ -3130,7 +3136,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 total: dag_result.total_jobs,
                                 skipped: dag_result.skipped,
                                 endpoint: &endpoint,
-                                policy: FollowPolicy::new(slurm_records::MIN_INTERVAL),
+                                policy: FollowPolicy::new(executor.poll_interval()),
                                 interrupted: &interrupted,
                                 shutdown: &shutdown,
                             },

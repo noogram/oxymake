@@ -292,6 +292,15 @@ impl Fake {
             .collect()
     }
 
+    /// When each `sacct` call was made, in seconds since the epoch.
+    fn sacct_times(&self) -> Vec<i64> {
+        fs::read_to_string(self.at("slurm/sacct_times"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
     fn state(&self, slurm_job_id: u32) -> String {
         fs::read_to_string(self.at(&format!("slurm/jobs/{slurm_job_id}/state")))
             .unwrap_or_default()
@@ -488,6 +497,7 @@ exit 0
 /// carries peak memory.
 const SACCT: &str = r#"
 echo "sacct $*" >> "$F/calls"
+date +%s >> "$F/sacct_times"
 if [ -e "$F/down" ] || [ -e "$F/no_accounting" ]; then
     echo "sacct: error: Problem talking to the database server" >&2
     exit 1
@@ -627,12 +637,19 @@ shell = "while [ ! -e go ]; do sleep 0.05; done; cat in.txt > a.txt"
 "#;
 
 /// A workflow, with an optional staging directory for the SLURM executor.
+/// Every project asks SLURM every second: the default interval would make
+/// each test wait for it.
 fn workflow(staging: Option<&str>, rules: &str) -> String {
+    workflow_with(staging, "poll_interval = 1\n", rules)
+}
+
+/// The same, with further `[executor.slurm]` lines of the test's own.
+fn workflow_with(staging: Option<&str>, slurm: &str, rules: &str) -> String {
     let staging = match staging {
-        Some(dir) => format!("[executor.slurm]\nstaging_dir = \"{dir}\"\n"),
+        Some(dir) => format!("staging_dir = \"{dir}\"\n"),
         None => String::new(),
     };
-    format!("ox_version = \"0.1\"\n{staging}{rules}")
+    format!("ox_version = \"0.1\"\n[executor.slurm]\n{staging}{slurm}{rules}")
 }
 
 /// A project whose single rule reads `in.txt`, with the fake on its `PATH`.
@@ -2155,5 +2172,34 @@ fn a_name_that_matches_no_job_points_at_ox_status() {
         stderr(&output).contains("ox status"),
         "the error must point at the command that lists the jobs: {}",
         stderr(&output),
+    );
+}
+
+// --------------------------------------------------------------------------
+// Issue #70: no more often than the file says
+// --------------------------------------------------------------------------
+
+/// `poll_interval` is the shortest time between two queries of one `ox`
+/// process, `--follow` included. The value is larger than the interval the
+/// code used to hold, so a run that honours it waits longer than that.
+#[test]
+fn follow_asks_no_sooner_than_the_interval_the_file_gives() {
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 15\n", ONE));
+    fake.write("in.txt", "seed");
+    // The job runs as soon as SLURM accepts it, so the first round ends the
+    // run and the test waits for one interval, not two.
+    fake.flag("auto_run", true);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let times = fake.sacct_times();
+    let first = *times.first().expect("--follow asked SLURM nothing");
+    assert!(
+        first - started >= 13,
+        "the first query came {}s after the run started, not after the 15s the file asks for",
+        first - started
     );
 }
