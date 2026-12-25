@@ -945,6 +945,24 @@ else
     else
         ko resume-one-job "the rule was submitted $submitted times"
     fi
+    # The hours of a resumed job are the hours of all its executions: ox must
+    # agree with the sum of the `sacct --duplicates` rows, not with the last
+    # one alone (#72).
+    raw_sum=$(sacct -X -n -P --duplicates -j "$res_job" -o CPUTimeRAW 2> /dev/null \
+        | awk '{ total += $1 } END { print total + 0 }')
+    rows=$(sacct -X -n -P --duplicates -j "$res_job" -o JobID 2> /dev/null | wc -l | tr -d ' ')
+    got=$(cpu_hours_of "$RESDIR" "$(jqr "$(cd "$RESDIR" && "$OX" status --json --units)" \
+        '.units[]? | select(.rule == "long") | .job_id' | head -1)")
+    if [ "$rows" -lt 2 ]; then
+        ko resume-hours-add-up "accounting holds $rows row(s) for job $res_job, not several"
+    elif [ -z "$got" ] || [ -z "$raw_sum" ]; then
+        ko resume-hours-add-up "ox says '$got' CPU hours, accounting '$raw_sum'"
+    elif awk -v raw="$raw_sum" -v got="$got" \
+        'BEGIN { d = got * 3600 - raw; exit !(d < 1 && d > -1) }'; then
+        ok resume-hours-add-up
+    else
+        ko resume-hours-add-up "ox says $got CPU hours for the resumed job, the $rows rows of accounting sum to $raw_sum"
+    fi
     if [ -s "$RESDIR/after.txt" ]; then
         ok resume-dependent-ran
     else

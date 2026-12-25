@@ -170,6 +170,11 @@ Four mistakes stop the run before it submits anything:
   if the margin is thin.
 - `notice` above 65535 s.
 
+`ox plan` and `ox run --dry-run` give the worst case of a rule that resumes,
+`ox status --json --units` the number of the execution in flight (`attempt`),
+and `ox history --json` how many executions the job had (`executions`) with the
+hours of all of them added up.
+
 Only SLURM acts on `resume`. The local and Ray routes ignore it: they have no
 time limit of their own to resume from.
 

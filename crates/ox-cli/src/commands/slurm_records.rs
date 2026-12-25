@@ -52,6 +52,10 @@ struct EndedJob {
     status: JobStatus,
     /// Absent when neither SLURM nor the job tells how it ended.
     record: Option<SacctRecord>,
+    /// Every execution accounting holds, oldest first, for a job the
+    /// scheduler ran more than once (#72). Empty when it ran once, when
+    /// accounting was not read, or on `slurmrestd`.
+    executions: Vec<SacctRecord>,
     trace: Option<JobTrace>,
 }
 
@@ -91,8 +95,21 @@ impl EndedJob {
             submission,
             status,
             record,
+            executions: Vec::new(),
             trace,
         }
+    }
+
+    /// The scheduler's own identifier, as the submission recorded it.
+    fn slurm_job_id(&self) -> Option<u32> {
+        self.submission.submission_id.parse().ok()
+    }
+
+    /// When the first execution of this job started, which bounds what
+    /// accounting may be asked for: a controller gives the same id to another
+    /// job once it has wrapped around.
+    fn first_start(&self) -> Option<u64> {
+        self.trace.as_ref().and_then(JobTrace::end)?.started_at
     }
 
     fn end(&self) -> SubmissionEnd {
@@ -122,6 +139,9 @@ impl EndedJob {
     }
 
     fn wall_time_ms(&self) -> Option<u64> {
+        if self.executions.len() > 1 {
+            return self.usage().and_then(|usage| usage.alloc_ms);
+        }
         Some(self.record.as_ref()?.elapsed?.as_millis() as u64)
     }
 
@@ -133,7 +153,26 @@ impl EndedJob {
     /// job its time limit or a cancellation stopped used its hours too.
     /// Absent when neither SLURM nor the job said anything about its end.
     fn usage(&self) -> Option<JobUsage> {
-        Some(usage_of(self.record.as_ref()?))
+        if self.executions.len() > 1 {
+            return Some(usage_of_executions(&self.executions));
+        }
+        let usage = usage_of(self.record.as_ref()?);
+        Some(JobUsage {
+            // A job the scheduler ran once used one allocation. For one it
+            // ran more than once, only the duplicates say how many and for
+            // how long; without them the figures cover the last execution
+            // alone, and the count is unknown rather than wrong.
+            executions: match self.attempt() {
+                Some(attempt) if attempt > 1 => None,
+                _ => Some(1),
+            },
+            ..usage
+        })
+    }
+
+    /// Which execution the job was on, as the job itself recorded it.
+    fn attempt(&self) -> Option<u32> {
+        self.trace.as_ref().and_then(JobTrace::attempt)
     }
 
     fn node(&self) -> Option<String> {
@@ -176,6 +215,32 @@ impl EndedJob {
     }
 }
 
+/// What SLURM says a job used over every execution it had: the hours add
+/// up, the counts are those of the last allocation, and the number of
+/// executions is the number of rows accounting holds.
+///
+/// A figure absent from every row stays absent: a figure nobody measured is
+/// not a figure of zero.
+fn usage_of_executions(records: &[SacctRecord]) -> JobUsage {
+    let last = usage_of(records.last().expect("at least one execution"));
+    let sum = |figures: &mut dyn Iterator<Item = Option<u64>>| {
+        figures.fold(None, |total, figure| match (total, figure) {
+            (total, None) => total,
+            (None, Some(figure)) => Some(figure),
+            (Some(total), Some(figure)) => Some(total.saturating_add(figure)),
+        })
+    };
+    let millis = |duration: std::time::Duration| duration.as_millis() as u64;
+    JobUsage {
+        alloc_ms: sum(&mut records.iter().map(|r| r.elapsed.map(millis))),
+        cpu_time_ms: sum(&mut records.iter().map(|r| r.cpu_time.map(millis))),
+        started_at: records.iter().filter_map(|r| r.started_at).min(),
+        completed_at: records.iter().filter_map(|r| r.ended_at).max(),
+        executions: Some(records.len() as u32),
+        ..last
+    }
+}
+
 /// What SLURM says one allocation used.
 fn usage_of(record: &SacctRecord) -> JobUsage {
     let millis = |duration: std::time::Duration| duration.as_millis() as u64;
@@ -188,6 +253,9 @@ fn usage_of(record: &SacctRecord) -> JobUsage {
         node: node_of(record),
         started_at: record.started_at,
         completed_at: record.ended_at,
+        // One row is one execution; whether there were others is for the
+        // caller, which alone knows if it asked for the duplicates.
+        executions: None,
     }
 }
 
@@ -347,6 +415,30 @@ async fn observe(
             record => ended.push(EndedJob::new(submission, slurm_job_id, record, trace)),
         }
     }
+    // A job the scheduler ran more than once used the hours of every
+    // execution, and accounting holds one row for each. Only the job itself
+    // knows there were several, so only those are asked for, one question
+    // each: a run of ordinary jobs asks nothing more than before (#72).
+    for job in &mut ended {
+        let Some(slurm_job_id) = job.slurm_job_id() else {
+            continue;
+        };
+        if job.trace.as_ref().and_then(JobTrace::attempt).unwrap_or(1) < 2 {
+            continue;
+        }
+        match executor.executions(slurm_job_id, job.first_start()).await {
+            Ok(records) => job.executions = records,
+            // The hours of the earlier executions are then unknown, which is
+            // what `executions = NULL` says. It is no reason to leave the end
+            // of the job unrecorded.
+            Err(error) => {
+                eprintln!(
+                    "Warning: SLURM job {slurm_job_id} ran more than once and its executions \
+                     could not be read: {error}"
+                );
+            }
+        }
+    }
     Ok((live, ended))
 }
 
@@ -452,7 +544,12 @@ async fn complete_usage(db: &StateDb, cancelled: &[CancelledSubmission]) -> Resu
         if !status_parser::is_terminal(&record.state) {
             continue;
         }
-        db.record_job_usage(&job.run_id, &job.job_id, &usage_of(record))?;
+        // A job cancelled between two executions used the hours of those
+        // before it too, and only the duplicates hold them. The trace is not
+        // read here — `ox cancel` may run from another host — so the count
+        // stays unknown unless this was the only execution.
+        let usage = usage_of(record);
+        db.record_job_usage(&job.run_id, &job.job_id, &usage)?;
     }
     Ok(())
 }

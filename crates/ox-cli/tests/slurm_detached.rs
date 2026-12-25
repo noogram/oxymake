@@ -589,6 +589,7 @@ code=$?
 # The job asked for another execution: it has not ended.
 if [ -e "$d/requeued" ]; then
     rm -f "$d/requeued"
+    echo "$(cat "$d/start") $(date +%s)" >> "$d/executions"
     echo PENDING > "$d/state"
     exit 0
 fi
@@ -623,8 +624,13 @@ if [ -e "$F/down" ] || [ -e "$F/no_accounting" ]; then
     exit 1
 fi
 ids=""
+duplicates=
 while [ $# -gt 0 ]; do
-    case "$1" in -j) ids="$2"; shift 2 ;; *) shift ;; esac
+    case "$1" in
+        -j) ids="$2"; shift 2 ;;
+        --duplicates) duplicates=1; shift ;;
+        *) shift ;;
+    esac
 done
 IFS=',' read -ra IDS <<< "$ids"
 for id in "${IDS[@]}"; do
@@ -655,6 +661,18 @@ for id in "${IDS[@]}"; do
     # A site without accounting for allocations leaves both columns empty.
     tres=$(cat "$d/tres" 2> /dev/null || echo "")
     cpu=$(cat "$d/totalcpu" 2> /dev/null || echo "")
+    # `--duplicates` asks for every execution of the job, which is what a
+    # requeued one leaves in accounting: one row each, the earlier ones
+    # TIMEOUT. `run` records a line per execution.
+    if [ -n "$duplicates" ] && [ -s "$d/executions" ]; then
+        while read -r past_start past_end; do
+            past=$(printf '%02d:%02d:%02d' $(((past_end - past_start) / 3600)) \
+                                           $((((past_end - past_start) / 60) % 60)) \
+                                           $(((past_end - past_start) % 60))
+            )
+            echo "$id|TIMEOUT|0:0||$past|c1|$past_start|$past_end|$cpu|$tres"
+        done < "$d/executions"
+    fi
     echo "$id|$state|$code:0||$elapsed|$node|$start|$end|$cpu|$tres"
     if [ -e "$d/maxrss" ]; then
         echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres"
@@ -952,6 +970,9 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
     fake.write("in.txt", "seed");
     let jobs = submit(&fake, &["b.txt"]);
     assert_eq!(jobs.len(), 2, "{jobs:?}");
+    // Every execution of the job reports the same allocation and five
+    // seconds of CPU, so the three of them add up to fifteen.
+    fake.allocation(jobs["a"], "cpu=4,mem=8G,billing=4", "00:00:05");
 
     for execution in 1..=2 {
         fake.warn_next_execution(jobs["a"]);
@@ -991,6 +1012,29 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
     let output = fake.output(&["status", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(json(&output.stdout)["jobs"]["completed"], 2);
+
+    // History holds the three executions, and the hours of all of them: the
+    // job used its allocation three times.
+    let run: String = fake
+        .db()
+        .query_row(
+            "SELECT run_id FROM job_history WHERE job_id LIKE 'a%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("accounting left no row in job_history");
+    let rows = fake.output(&["history", "--run-id", &run, "--json"]);
+    let resumed = events(&rows.stdout)
+        .into_iter()
+        .find(|row| row["rule"] == "a")
+        .expect("the resumed rule has no row");
+    assert_eq!(resumed["executions"], 3, "{resumed}");
+    assert_eq!(resumed["cpu_time_ms"], 15_000, "{resumed}");
+    let calls = fake.calls("sacct");
+    assert!(
+        calls.iter().any(|call| call.contains("--duplicates")),
+        "accounting was never asked for the executions: {calls:?}"
+    );
 }
 
 /// With no attempt left the job fails, whatever its command returned, says how

@@ -58,6 +58,48 @@ pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
     Ok(records)
 }
 
+/// Every execution accounting holds for `job_id`, oldest first.
+///
+/// `sacct` answers with the last execution of a job unless it is asked for
+/// the duplicates, which is what a job requeued after its time limit, a node
+/// failure or a preemption leaves behind: one row per execution, all under
+/// the same id. `since` bounds the answer to what cannot belong to an older
+/// job the controller gave the same id to — the first start of this one.
+///
+/// An empty answer is not an error: accounting may have been turned off, and
+/// the caller then keeps what the single reading gave it.
+pub async fn sacct_executions(
+    job_id: u32,
+    since: Option<u64>,
+) -> Result<Vec<SacctRecord>, SlurmError> {
+    let id = job_id.to_string();
+    let mut args = vec![
+        "-j",
+        &id,
+        "--duplicates",
+        "--parsable2",
+        "--noheader",
+        "-o",
+        SACCT_FIELDS,
+    ];
+    let start = since.map(|seconds| seconds.to_string());
+    if let Some(ref start) = start {
+        args.push("-S");
+        args.push(start);
+    }
+    let output = tokio::process::Command::new("sacct")
+        .args(&args)
+        .env("SLURM_TIME_FORMAT", "%s")
+        .output()
+        .await
+        .map_err(|e| SlurmError::ClusterUnreachable(format!("sacct not found: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SlurmError::ParseError(format!("sacct failed: {stderr}")));
+    }
+    Ok(parse_sacct(&String::from_utf8_lossy(&output.stdout)))
+}
+
 /// Current state of each of `job_ids`: from accounting, and from the queue
 /// for the jobs accounting does not list (just submitted, or no accounting).
 ///
@@ -91,13 +133,18 @@ pub async fn observe(
         })
         .collect();
     for (id, state) in squeue(&ask).await? {
-        // `squeue` prints COMPLETING for TIMEOUT|COMPLETING: a job still
-        // completing has not finished, whatever accounting already says.
-        if crate::status_parser::is_terminal(&state) {
-            continue;
-        }
         match jobs.get_mut(&id) {
-            Some(record) => record.state = state,
+            // `squeue` prints COMPLETING for TIMEOUT|COMPLETING: a job still
+            // completing has not finished, whatever accounting already says,
+            // and a terminal answer adds nothing to the record accounting
+            // gave.
+            Some(record) => {
+                if !crate::status_parser::is_terminal(&state) {
+                    record.state = state;
+                }
+            }
+            // A site without accounting has the queue for its only source:
+            // its answer is the job's state, terminal or not.
             None => {
                 jobs.insert(id, SacctRecord::from_state(id, state));
             }

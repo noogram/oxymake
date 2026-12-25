@@ -61,9 +61,10 @@ pub(super) fn worst_case(job: &ConcreteJob) -> Option<WorstCase> {
     };
     let minutes = time_limit_minutes(&time)?;
     let hours = f64::from(attempts) * minutes as f64 / 60.0;
-    let gpus = job
-        .resources
-        .get("gpus")
+    // Both spellings, as `job_options` reads them for `--gpus`.
+    let gpus = ["gpus", "gpu"]
+        .iter()
+        .find_map(|key| job.resources.get(*key))
         .and_then(|value| value.as_u64())
         .filter(|gpus| *gpus > 0);
     Some(WorstCase {

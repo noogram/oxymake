@@ -114,7 +114,6 @@ impl JobTrace {
         })
     }
 
-    /// Files the job left, among its declared outputs.
     /// Which execution of the job is the current one, as the script recorded
     /// it at its first line: 1 for a job SLURM has not requeued. `None` for a
     /// job whose rule does not resume, and for one submitted before #72.
@@ -122,6 +121,7 @@ impl JobTrace {
         self.read(ATTEMPT)?.trim().parse().ok()
     }
 
+    /// Files the job left, among its declared outputs.
     pub fn outputs(&self) -> Vec<String> {
         self.read(ENDED)
             .map(|record| files(&record).map(|(path, _)| path.into()).collect())

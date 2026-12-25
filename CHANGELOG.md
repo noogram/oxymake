@@ -87,8 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, so the job keeps its first inputs record, its outputs, its
   checkpoints and one log. With no attempt left it fails, whatever the
   command's exit code, and says `ox: time limit reached, 10 attempts of 10
-  used`. `resume` is not part of the cache key, and only SLURM acts on it
-  (#72).
+  used`. `ox plan` and `ox run --dry-run` give the worst case per rule,
+  `ox status --json --units` the attempt in flight, and `ox history --json`
+  the number of executions with the hours of all of them added up — schema
+  version 15 holds that count, `NULL` on rows written before it. `resume` is
+  not part of the cache key, and only SLURM acts on it (#72).
 - **`ox run --executor slurm` prepares the environment a rule declares, before
   the first submission.** Compute nodes on many sites, Jean Zay among them,
   have no internet access, while the submitting host has one and shares the

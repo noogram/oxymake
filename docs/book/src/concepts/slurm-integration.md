@@ -464,6 +464,7 @@ fi
 while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
 
 # --- Record the outputs for ox ---
+trap '' TERM
 if [ "$ox_status" -eq 0 ]; then
     for ox_output in 'results/s01.parquet'; do
         [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
@@ -1130,6 +1131,29 @@ Three more things to know:
 Three things `resume` does not do: it is not retries of an ordinary failure
 (one before the notice fails at once, as always), it chooses no checkpoint
 format, and it does not apply to a job array yet (#75).
+
+### What a resumed job looks like from outside
+
+Before the run, `ox plan` and `ox run --dry-run` give the worst case of every
+rule that resumes — every attempt taken, each using its whole time limit:
+
+```text
+  1. [train-s01] rule=train -> [results/s01.ckpt]
+     resume: up to 10 × 20:00:00, 200 h per job (1600 GPU h)
+```
+
+During the run, `ox status` shows the job as queued or running, never failed,
+and `ox status --json --units` carries the number of the execution SLURM is on
+as `attempt` — the job writes it to its staging directory at its first line,
+and exports it to the command as `OX_ATTEMPT`.
+
+After the run, `ox history --json` reports `executions`, and the hours it gives
+add up every one of them: `ox` asks accounting for the duplicates of a job that
+ran more than once, bounded by the job's first start, and sums the elapsed and
+CPU time of the rows it gets. The allocated counts stay those of the last
+execution. `executions` is `null` when accounting did not answer, and a site on
+`slurmrestd` keeps the single reading, because that endpoint reports a job and
+not its executions.
 
 ## Shared Filesystem Constraint
 

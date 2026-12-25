@@ -181,6 +181,7 @@ pub struct JobProvenance {
 ///     alloc_gpus: Some(1),
 ///     alloc_billing: Some(1),
 ///     alloc_ms: Some(42000),
+///     executions: Some(1),
 /// };
 /// assert_eq!(entry.rule_name, "align");
 /// ```
@@ -233,7 +234,14 @@ pub struct JobHistoryEntry {
     /// How long the allocation was held, in milliseconds. Unlike
     /// `wall_time_ms`, it is recorded for every job that ended, including one
     /// its time limit or a cancellation stopped: those used their hours too.
+    ///
+    /// For a job that resumed after its time limit (#72) this is the sum over
+    /// its executions, as `executions` counts them.
     pub alloc_ms: Option<u64>,
+    /// How many times the scheduler executed this job: 1 for an ordinary job,
+    /// more for one requeued after its time limit, a node failure or a
+    /// preemption. `None` when accounting did not say.
+    pub executions: Option<u32>,
 }
 
 /// What SLURM says one job's allocation used, for
@@ -247,10 +255,15 @@ pub struct JobUsage {
     pub alloc_gpus: Option<u64>,
     /// What the site charges the allocation for, in its own unit.
     pub alloc_billing: Option<u64>,
-    /// How long the allocation was held, in milliseconds.
+    /// How long the allocation was held, in milliseconds, summed over the
+    /// executions of a job the scheduler ran more than once.
     pub alloc_ms: Option<u64>,
-    /// User + system CPU time over every step of the allocation.
+    /// User + system CPU time over every step of the allocation, summed the
+    /// same way.
     pub cpu_time_ms: Option<u64>,
+    /// How many executions the figures above cover. `None` when accounting
+    /// did not say.
+    pub executions: Option<u32>,
     /// The node the allocation was placed on.
     pub node: Option<String>,
     /// Start and end of the allocation, in seconds since the epoch.
@@ -582,7 +595,7 @@ pub struct GateRecord {
 /// let db = StateDb::open(tmp.path()).unwrap();
 ///
 /// // Database is at the current schema version after open.
-/// assert_eq!(db.schema_version().unwrap(), 14);
+/// assert_eq!(db.schema_version().unwrap(), 15);
 ///
 /// db.close().unwrap();
 /// ```
@@ -1669,9 +1682,9 @@ impl StateDb {
                  started_at, completed_at, wall_time_ms, peak_mem_mb, exit_code,
                  reproducibility_class, artifact_provenance_json, cpu_time_ms, node,
                  status, cached, submission_id,
-                 alloc_cpus, alloc_gpus, alloc_billing, alloc_ms)
+                 alloc_cpus, alloc_gpus, alloc_billing, alloc_ms, executions)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             rusqlite::params![
                 entry.run_id,
                 entry.job_id,
@@ -1699,6 +1712,7 @@ impl StateDb {
                 entry.alloc_gpus,
                 entry.alloc_billing,
                 entry.alloc_ms,
+                entry.executions,
             ],
         )?;
         Ok(())
@@ -1926,6 +1940,7 @@ impl StateDb {
                         alloc_gpus: used.alloc_gpus,
                         alloc_billing: used.alloc_billing,
                         alloc_ms: used.alloc_ms,
+                        executions: used.executions,
                     },
                     status,
                     cached,
@@ -1962,7 +1977,7 @@ impl StateDb {
                     params_hash, env_hash, executor, hostname,
                     started_at, completed_at, wall_time_ms, peak_mem_mb, exit_code,
                     reproducibility_class, artifact_provenance_json, cpu_time_ms, node,
-                    alloc_cpus, alloc_gpus, alloc_billing, alloc_ms
+                    alloc_cpus, alloc_gpus, alloc_billing, alloc_ms, executions
              FROM job_history WHERE run_id = ?1
              ORDER BY id",
         )?;
@@ -1991,6 +2006,7 @@ impl StateDb {
                 alloc_gpus: row.get(20)?,
                 alloc_billing: row.get(21)?,
                 alloc_ms: row.get(22)?,
+                executions: row.get(23)?,
             })
         })?;
         let mut entries = Vec::new();
@@ -2024,7 +2040,8 @@ impl StateDb {
                  cpu_time_ms = COALESCE(cpu_time_ms, ?7),
                  node = COALESCE(node, ?8),
                  started_at = COALESCE(started_at, ?9),
-                 completed_at = COALESCE(completed_at, ?10)
+                 completed_at = COALESCE(completed_at, ?10),
+                 executions = COALESCE(executions, ?11)
              WHERE run_id = ?1 AND job_id = ?2",
             rusqlite::params![
                 run_id,
@@ -2037,6 +2054,7 @@ impl StateDb {
                 usage.node,
                 usage.started_at,
                 usage.completed_at,
+                usage.executions,
             ],
         )?)
     }
@@ -3374,7 +3392,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_tmp, db) = temp_db();
-        assert_eq!(db.schema_version().unwrap(), 14);
+        assert_eq!(db.schema_version().unwrap(), 15);
     }
 
     /// Two sessions opening a fresh `state.db` at the same time must both
@@ -3397,7 +3415,7 @@ mod tests {
                 .collect();
             for w in workers {
                 let version = w.join().unwrap().expect("concurrent open must succeed");
-                assert_eq!(version, 14);
+                assert_eq!(version, 15);
             }
         }
     }
@@ -3693,6 +3711,7 @@ mod tests {
             alloc_gpus: None,
             alloc_billing: None,
             alloc_ms: None,
+            executions: None,
         };
         let entry2 = JobHistoryEntry {
             run_id: "run-1".into(),
@@ -3718,6 +3737,7 @@ mod tests {
             alloc_gpus: None,
             alloc_billing: None,
             alloc_ms: None,
+            executions: None,
         };
 
         db.record_job_history(&entry1).unwrap();
@@ -3772,6 +3792,7 @@ mod tests {
             alloc_gpus: None,
             alloc_billing: None,
             alloc_ms: None,
+            executions: None,
         };
         db.record_job_history(&entry).unwrap();
 
@@ -4140,6 +4161,7 @@ mod tests {
                 alloc_gpus: None,
                 alloc_billing: None,
                 alloc_ms: None,
+                executions: None,
             };
             db.record_job_history(&entry).unwrap();
         }
@@ -4266,7 +4288,7 @@ mod tests {
         let (_tmp, db) = temp_db();
         let backend: &dyn StateBackend = &db;
 
-        assert_eq!(backend.schema_version().unwrap(), 14);
+        assert_eq!(backend.schema_version().unwrap(), 15);
 
         let sid = backend.create_session(1, "localhost", None).unwrap();
 

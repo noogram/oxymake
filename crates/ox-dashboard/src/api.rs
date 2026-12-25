@@ -769,6 +769,7 @@ mod tests {
             alloc_gpus: None,
             alloc_billing: None,
             alloc_ms: None,
+            executions: None,
         })
         .unwrap();
         db.end_run("run-1", 1, 0, 0).unwrap();

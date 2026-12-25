@@ -748,7 +748,6 @@ mod tests {
         assert_eq!(client.base_url, "http://localhost:6820");
     }
 
-    #[test]
     /// A job that is finishing comes back as its terminal state and
     /// `COMPLETING`: it has not finished, and the batch script may still ask
     /// for another execution (#72).

@@ -224,6 +224,10 @@ fn show_run_detail(
                 "cpu_hours": hours(job.alloc_cpus, job.alloc_ms),
                 "gpu_hours": hours(job.alloc_gpus, job.alloc_ms),
                 "billing_hours": hours(job.alloc_billing, job.alloc_ms),
+                // How many times the scheduler executed the job, and so over
+                // how many executions the hours above add up (#72). `null`
+                // when accounting did not say.
+                "executions": job.executions,
             });
             println!("{}", serde_json::to_string(&obj)?);
         }

@@ -307,6 +307,22 @@ impl SlurmExecutor {
         Ok(jobs)
     }
 
+    /// Every execution accounting holds for `slurm_job_id`, oldest first,
+    /// for a job the scheduler ran more than once (#72).
+    ///
+    /// `slurmrestd` reports a job, not its executions, so this is empty
+    /// there: a site on the REST endpoint keeps the single reading.
+    pub async fn executions(
+        &self,
+        slurm_job_id: u32,
+        since: Option<u64>,
+    ) -> Result<Vec<slurm_cli::SacctRecord>, SlurmError> {
+        if self.rest_client.is_some() {
+            return Ok(Vec::new());
+        }
+        slurm_cli::sacct_executions(slurm_job_id, since).await
+    }
+
     /// What the next round of questions says about `slurm_job_id`.
     ///
     /// `read` is the round this caller last read: it never reads an answer

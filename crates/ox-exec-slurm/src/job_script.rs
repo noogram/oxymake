@@ -111,6 +111,10 @@ pub fn generate(
     }
 
     script.push_str("# --- Record the outputs for ox ---\n");
+    // A `date` or a `stat` killed here leaves a record nobody can read, and
+    // at the time limit SLURM's second SIGTERM arrives milliseconds after the
+    // first. The script is ending anyway: nothing is left to interrupt.
+    script.push_str("trap '' TERM\n");
     script.push_str(&job_trace::record_end(job));
     script.push_str("exit \"$ox_status\"\n");
 
@@ -157,7 +161,7 @@ fn run_command(command: &str, notice: bool) -> String {
         script.push_str(
             "ox_notice=\nox_term=\n\
              trap 'ox_notice=1; ox_signal USR1' USR1\n\
-             trap 'ox_term=$(date +%s)' TERM\n",
+             trap 'ox_term=$(date +%s) || true' TERM\n",
         );
     }
     script.push_str(WAIT);
@@ -280,12 +284,20 @@ if [ -n "${{ox_notice:-}}" ] && [ -z "$ox_stopped" ]; then
                 ox_job="${{SLURM_JOB_ID:-}}"
             fi
             echo "ox: time limit reached after attempt $OX_ATTEMPT of {attempts}, asking SLURM to run this job again"
-            if scontrol requeue "$ox_job"; then
+            # At the time limit slurmd sends SIGTERM twice, milliseconds
+            # apart: the second one would reach `scontrol` and the requeue
+            # would be reported as refused. An ignored signal stays ignored
+            # through `exec`, and the script's own trap still notes a SIGTERM
+            # that arrives meanwhile.
+            if (trap '' TERM; exec scontrol requeue "$ox_job"); then
                 # SLURM stops this script a moment after the call. Nothing is
                 # recorded: the job has not ended, and the next execution
                 # resumes from what this one left. Leaving at its SIGTERM is
                 # what keeps the job from closing only after `KillWait`.
                 trap 'exit 143' TERM
+                # A SIGTERM has already come: SLURM was stopping the job, and
+                # no other one will.
+                [ -z "$ox_term" ] || exit 143
                 ox_waited=0
                 while [ "$ox_waited" -lt 300 ]; do
                     sleep 5
@@ -795,6 +807,24 @@ mod tests {
             std::fs::set_permissions(&script, mode).unwrap();
         }
 
+        /// A `scontrol` that takes 200 ms to answer, as a busy controller
+        /// does, and says so only once it has finished: a SIGTERM that
+        /// reaches it leaves the log empty.
+        fn slow_scontrol_stub(&self) {
+            let bin = self.path("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = bin.join("scontrol");
+            let calls = self.path("scontrol.log").display().to_string();
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nsleep 0.2\necho \"$*\" >> '{calls}'\nkill -KILL \"$PPID\"\n"),
+            )
+            .unwrap();
+            let mut mode = std::fs::metadata(&script).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+            std::fs::set_permissions(&script, mode).unwrap();
+        }
+
         /// Run the script with `env` on top and the stub on its `PATH`, send
         /// it SIGUSR1 once the command is waiting for one, and answer with its
         /// exit code — `None` when a signal ended it, as SLURM ends a script
@@ -808,6 +838,15 @@ mod tests {
         /// SIGTERM, from the time limit or from `scancel`, reaches every
         /// process of the job.
         fn run_with_signals(&self, env: &[(&str, &str)], signals: &[&str]) -> Option<i32> {
+            // Long enough for the trap of each signal to have run before the
+            // next one is sent.
+            let spaced: Vec<(&str, u64)> = signals.iter().map(|signal| (*signal, 1500)).collect();
+            self.run_spaced(env, &spaced)
+        }
+
+        /// The same, with the pause after each signal in milliseconds: at the
+        /// time limit slurmd sends SIGTERM twice, milliseconds apart.
+        fn run_spaced(&self, env: &[(&str, &str)], signals: &[(&str, u64)]) -> Option<i32> {
             let log = std::fs::File::create(self.path("job.log")).unwrap();
             let mut command = self.command();
             for (name, value) in env {
@@ -834,15 +873,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 std::thread::sleep(Duration::from_millis(300));
-                for signal in signals {
+                for (signal, pause) in signals {
                     let told = match *signal {
                         "TERM" => process_tree(child.id()),
                         _ => vec![child.id()],
                     };
                     kill_processes(signal, &told);
-                    // Long enough for the trap of this signal to have run
-                    // before the next one is sent.
-                    std::thread::sleep(Duration::from_millis(1500));
+                    std::thread::sleep(Duration::from_millis(*pause));
                 }
             }
             child.wait().unwrap().code()
@@ -1081,6 +1118,36 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(run.path("scontrol.log")).unwrap(),
             "requeue 4242\n"
+        );
+        assert_eq!(run.trace.end(), None, "a requeued job records no end");
+    }
+
+    /// At the time limit slurmd sends SIGTERM twice, milliseconds apart. The
+    /// second one reaches whatever the script started after the first, and a
+    /// `scontrol requeue` killed there is reported as a requeue the
+    /// controller refused — the job would not be resumed at all.
+    #[tokio::test]
+    async fn the_requeue_survives_the_second_sigterm() {
+        let run =
+            ScriptRun::prepare_resume(keeps_working_after_the_notice(), &["out.txt"], 3).await;
+        run.slow_scontrol_stub();
+        let end_time = (now() - 10).to_string();
+
+        run.run_spaced(
+            &[("SLURM_JOB_ID", "4242"), ("SLURM_JOB_END_TIME", &end_time)],
+            &[("USR1", 1500), ("TERM", 20), ("TERM", 1500)],
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(run.path("scontrol.log")).unwrap_or_default(),
+            "requeue 4242\n",
+            "the requeue did not run to its end: {}",
+            run.log()
+        );
+        assert!(
+            !run.log().contains("failed: this job will not be resumed"),
+            "{}",
+            run.log()
         );
         assert_eq!(run.trace.end(), None, "a requeued job records no end");
     }

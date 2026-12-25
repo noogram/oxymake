@@ -146,6 +146,7 @@ fn double_recording_is_caught_as_violation() {
         alloc_gpus: None,
         alloc_billing: None,
         alloc_ms: None,
+        executions: None,
     };
     db.record_job_history(&entry).unwrap();
     db.record_job_history(&entry).unwrap(); // second record — violates OX-6.
