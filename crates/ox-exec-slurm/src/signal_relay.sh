@@ -28,15 +28,17 @@ ox_look() {
         # Who catches SIGVTALRM (26) catches everything, without meaning this signal: a
         # script with a trap on EXIT, a program in Go. Look below it.
         ! ((masks[2] & 1 << 25)) || masks[2]=0
-        # Who catches SIGTERM, SIGHUP, SIGPIPE, SIGXCPU and SIGXFSZ removes a file it has not
-        # finished, and has nothing to save: `gzip`, `xz`.
-        [ "$1" != TERM ] || ((~masks[2] & 0x1801001)) || masks[2]=0
         case "${files[i]}" in
             # `uv run` passes this signal to the shell it started, which would die of it:
             # look below too.
             */uv)
                 ! ((masks[2] & bit)) || files[i]=relay
                 masks[2]=0
+                ;;
+            # They catch SIGTERM to remove a file they have not finished, and have nothing to
+            # save. By name: the signals they catch depend on what their parent ignores.
+            */gzip | */xz)
+                [ "$1" != TERM ] || masks=(0 0 0)
                 ;;
             # A shell comes after what it runs, whatever its traps: look below too.
             *sh | */busybox)

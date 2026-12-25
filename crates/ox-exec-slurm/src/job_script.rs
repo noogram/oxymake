@@ -3207,6 +3207,23 @@ mod tests {
                 To::Script,
                 &saved_and(("copy.xz", PRINTED)),
             ),
+            // They do not catch a signal their parent ignores: HUP under
+            // `nohup`, PIPE and XFSZ under `os.system`, which is then what a
+            // training that handles HUP, TERM and XCPU looks like.
+            nested(
+                "a gzip under nohup",
+                &format!("trap '' HUP\npython3 save.py | gzip > copy.gz{NEXT}"),
+                To::Script,
+                &saved_and(("copy.gz", PRINTED)),
+            ),
+            nested(
+                "a gzip started from Python",
+                &format!(
+                    "python3 -c 'import os; os.system(\"python3 save.py | gzip > copy.gz\")'{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("copy.gz", PRINTED)),
+            ),
             nested(
                 "a tee on the script's own output",
                 &format!("exec > >(tee tee.log) 2>&1\npython3 save.py{NEXT}"),
