@@ -860,6 +860,10 @@ and the job script itself resolves and downloads nothing.
 Preparing the uv project for rule 'train'
 ```
 
+Only the environments of the jobs this run has work for: a job the cache
+satisfies, or one already running, prepares nothing, and `--dry-run` prepares
+nothing at all.
+
 Not `uv sync`, which uninstalls what an extra put in the environment, and not
 `conda env create --yes`, which removes an environment that is there and builds
 it again under the jobs still using it. A `conda` file is prepared this way
