@@ -538,7 +538,8 @@ fn dry_run_json_carries_the_options() {
 // --------------------------------------------------------------------------
 
 #[test]
-fn an_unreadable_hint_is_refused_before_the_first_submission() {
+fn a_hint_reaches_the_script_and_stops_a_slurmrestd_run() {
+    // Every hint `sbatch` takes still reaches `sbatch`.
     let fake = Fake::new(|staging| {
         format!(
             r#"format_version = "2"
@@ -561,17 +562,45 @@ shell = "echo prep > prep.txt"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(out.status.success(), "{printed}");
+    assert_eq!(
+        directive(&fake.script("prep"), "--hint").as_deref(),
+        Some("compute_bound")
+    );
+
+    // `slurmrestd` has no field for it: the run stops before it asks for a
+    // connection, which is why the message is about the hint and not about
+    // an unreachable endpoint.
+    let fake = Fake::new(|staging| {
+        format!(
+            r#"format_version = "2"
+ox_version = ">=0.7.0"
+
+[executor.slurm]
+staging_dir = {:?}
+api_url = "http://127.0.0.1:1"
+
+[rule.prep]
+output = ["prep.txt"]
+resources = {{ hint = "compute_bound" }}
+shell = "echo prep > prep.txt"
+"#,
+            staging.to_str().unwrap()
+        )
+    });
+    let out = fake.ox(&["run", "prep.txt", "--executor", "slurm", "--no-cache"]);
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         !out.status.success(),
         "a hint SLURM has no field for must stop the run: {printed}"
     );
     assert!(
         printed.contains("compute_bound"),
-        "the message names the value: {printed}"
-    );
-    assert!(
-        !fake.root.join("slurm/jobs/1001").exists(),
-        "nothing was submitted"
+        "the message names the value, not the endpoint: {printed}"
     );
 }
 

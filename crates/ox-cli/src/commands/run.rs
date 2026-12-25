@@ -392,7 +392,6 @@ fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
     force_rerun
 }
 
-/// Report only planned jobs with files present and no entry for this computation.
 /// The `[executor.slurm]` options a run submits with, before the staging
 /// directory is known. The same precedence as the executor branch below:
 /// a command-line flag, then the file.
@@ -430,14 +429,18 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
 /// stops the run instead of leaving part of the graph queued. A job a mixed
 /// run keeps local is not submitted to SLURM and is left out.
 ///
-/// Returns the options per job id, and the warnings in the order they are
+/// Carries the options per job id and the warnings in the order they are
 /// printed: a resource key SLURM does not use, once per rule and per key,
 /// then `extra_flags` that `slurmrestd` cannot be told about, once per run.
-fn slurm_job_options(
-    job_graph: &JobGraph,
-    config: &SlurmConfig,
-) -> Result<(BTreeMap<String, Vec<String>>, Vec<String>)> {
-    let mut options = BTreeMap::new();
+struct SlurmOptionReport {
+    /// The options of each job, keyed by job id, as `#SBATCH` arguments.
+    per_job: BTreeMap<String, Vec<String>>,
+    /// What to print once, before the run begins.
+    warnings: Vec<String>,
+}
+
+fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<SlurmOptionReport> {
+    let mut per_job = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut said: HashSet<(String, String)> = HashSet::new();
     let mut unmapped: Option<Vec<String>> = None;
@@ -462,7 +465,7 @@ fn slurm_job_options(
         if unmapped.is_none() && !computed.options.unmapped_flags.is_empty() {
             unmapped = Some(computed.options.unmapped_flags.clone());
         }
-        options.insert(id.as_str().to_string(), computed.options.as_flags());
+        per_job.insert(id.as_str().to_string(), computed.options.as_flags());
     }
     if config.api_url.is_some()
         && let Some(flags) = unmapped
@@ -473,9 +476,10 @@ fn slurm_job_options(
             flags.join(" ")
         ));
     }
-    Ok((options, warnings))
+    Ok(SlurmOptionReport { per_job, warnings })
 }
 
+/// Report only planned jobs with files present and no entry for this computation.
 fn warn_uncached_outputs(
     job_graph: &JobGraph,
     skipped: &HashSet<JobId>,
@@ -1738,11 +1742,11 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // The options SLURM would be given, and what is not sent (#70).
         let slurm_options = if args.executor == "slurm" {
             let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
-            let (options, warnings) = slurm_job_options(&job_graph, &config)?;
-            for warning in &warnings {
+            let report = slurm_job_options(&job_graph, &config)?;
+            for warning in &report.warnings {
                 eprintln!("{warning}");
             }
-            options
+            report.per_job
         } else {
             BTreeMap::new()
         };
@@ -2980,13 +2984,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 };
                 // Every job's options, before the first submission: a value
                 // SLURM cannot be given must not leave half a graph queued.
-                let (_, warnings) =
-                    slurm_job_options(&job_graph, &slurm_config).map_err(|e| {
-                        ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
-                            message: format!("{e:#}"),
-                        })
-                    })?;
-                for warning in &warnings {
+                let report = slurm_job_options(&job_graph, &slurm_config).map_err(|e| {
+                    ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
+                        message: format!("{e:#}"),
+                    })
+                })?;
+                for warning in &report.warnings {
                     eprintln!("{warning}");
                 }
                 let endpoint = slurm_config

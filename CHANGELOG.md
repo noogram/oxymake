@@ -82,25 +82,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A rule's resources now override `[executor.slurm] extra_flags`.**
   `extra_flags` is configuration, and it used to be written last in the job
-  script, so `sbatch` kept it and it beat the rule. Whichever of its entries
-  name an option a rule can set — whatever the spelling, `-C x`, `-Cx`,
-  `--constraint x` or `--constraint=x` — now apply at configuration
-  precedence, and the rule wins. Two consequences for a workflow that relied
-  on an entry being copied verbatim: a value such entries carry is now read
-  and validated, so `--hint` other than `nomultithread`, and a `--time` or
-  `--mem` OxyMake cannot read (`UNLIMITED`, for instance), stop the run where
-  they used to reach `sbatch`; and the value is rewritten with OxyMake's own
-  quoting. An entry that names no option a rule can set (`--exclusive`), that
-  holds several options (`"--constraint=a --exclusive"`), or whose value this
-  reader cannot take apart is unchanged: the script carries it verbatim, and
-  nothing of the rule is overridden by it (#70).
+  script, so `sbatch` kept it and it beat the rule. An entry is now read the
+  way `sbatch` reads the line — split into words, then walked as options,
+  several per entry if you like — and whichever options of the resource table
+  it names, in whatever spelling (`-C x`, `-Cx`, `--constraint x`,
+  `--constraint=x`), apply at configuration precedence, so the rule wins. Any
+  other option still reaches the script as written (#70).
 
 ### Changed
 
 - A SLURM `--time` directive is written from the limit in whole minutes
   (`01:30:00` for `time = "90"`), and seconds round up rather than down. SLURM's
-  own limit counts whole minutes, so a job keeps at least the time it asked for
-  (#70).
+  own limit counts whole minutes, so a job keeps at least the time it asked for.
+  A memory size that is not a whole number of megabytes rounds up the same way,
+  as `sbatch` rounds up a size in kibibytes (#70).
 - `resource_mapper` is gone from `ox-exec-slurm` (unstable); `job_options`
   replaces it, and computes one option list per job for both submission paths.
   `SlurmDirective` moved with it. `SubmitParams` and `ArraySubmitParams` carry

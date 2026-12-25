@@ -94,15 +94,18 @@ pub struct JobOptions {
     pub memory_per_node_mb: Option<u64>,
     /// `--mem-per-cpu`, in megabytes.
     pub memory_per_cpu_mb: Option<u64>,
-    /// `--time`, in minutes.
+    /// `--time`, in minutes. `Some(0)` is no limit at all, which is what
+    /// `--time=0`, `UNLIMITED` and `INFINITE` all mean to `sbatch`
+    /// (`arg_set_time_limit`, `src/common/slurm_opt.c`).
     pub time_limit_minutes: Option<u64>,
     /// `--gpus`: a count for the whole job.
     pub gpus: Option<String>,
     /// `--gres`: a resource list per node, `gpu:2` for instance.
     pub gres: Option<String>,
-    /// `--hint`. The REST path has no such field and sends what the hint
-    /// means instead; only `nomultithread` can be expressed, so [`compute`]
-    /// refuses any other value.
+    /// `--hint`. The script carries any value `sbatch` takes. The REST path
+    /// has no such field and sends what the hint means instead; only
+    /// `nomultithread` can be expressed, so [`compute`] refuses another value
+    /// when, and only when, the run submits through `slurmrestd`.
     pub hint: Option<String>,
     /// `extra_flags` entries with no option of their own here. The script
     /// carries them verbatim; `slurmrestd` cannot be told about them.
@@ -129,10 +132,11 @@ pub struct ComputedOptions {
 ///
 /// # Errors
 ///
-/// - `ResourceConflict` when `mem` and `mem_per_cpu` are both set, or when a
-///   memory or time value cannot be read, or when a value holds a line break.
-/// - `ResourceConflict` for a `hint` other than `nomultithread`, which
-///   `slurmrestd` has no way to express.
+/// - `ResourceConflict` when a rule asks for `mem` and `mem_per_cpu` at once,
+///   or when `extra_flags` does.
+/// - `InvalidOption` when a value cannot be read, when it holds a line break,
+///   and — only when `api_url` is set — for a `hint` other than
+///   `nomultithread`, which `slurmrestd` has no way to express.
 pub fn compute(
     resources: &BTreeMap<String, ResourceValue>,
     timeout: Option<Duration>,
@@ -145,26 +149,36 @@ pub fn compute(
         ..JobOptions::default()
     };
 
-    // `extra_flags` is configuration: a rule overrides it. Today sbatch kept
-    // the last directive of the script, so the flag won (#70).
-    for flag in &config.extra_flags {
-        match split_flag(flag) {
-            Some((name, value)) => set_option(&mut options, name, &value, flag)?,
-            None => options.unmapped_flags.push(flag.clone()),
-        }
+    // `extra_flags` is configuration: a rule overrides it.
+    for entry in &config.extra_flags {
+        read_flags(entry, &mut options)?;
+    }
+    let config_mem = options.memory_per_node_mb.is_some();
+    let config_mem_per_cpu = options.memory_per_cpu_mb.is_some();
+    if config_mem && config_mem_per_cpu {
+        return Err(SlurmError::ResourceConflict(
+            "[executor.slurm] extra_flags ask for both --mem and --mem-per-cpu, which SLURM              cannot take together"
+                .into(),
+        ));
     }
 
     let mut unused_keys = Vec::new();
-    let mut has_mem = false;
-    let mut has_mem_per_cpu = false;
+    let mut rule_mem = false;
+    let mut rule_mem_per_cpu = false;
     for (key, value) in resources {
-        let text = resource_to_string(value);
+        let mut text = resource_to_string(value);
         let flag = match key.as_str() {
             "cpu" | "cpus" | "cpus_per_task" => "--cpus-per-task",
             "mem" | "memory" => "--mem",
-            // A bare number of megabytes; `--mem` reads a plain number as
-            // megabytes as well, so the suffix is only for the reader.
+            // A plain number of megabytes, which is what `--mem` reads a
+            // plain number as.
             "mem_mb" => "--mem",
+            // Gibibytes, a fraction allowed, as the format reference says.
+            // Written as a suffixed size so one reader covers both keys.
+            "mem_gb" => {
+                text.push('G');
+                "--mem"
+            }
             "mem_per_cpu" => "--mem-per-cpu",
             "gpu" | "gpus" => "--gpus",
             "gres" => "--gres",
@@ -185,28 +199,33 @@ pub fn compute(
             }
         };
         if flag == "--mem" {
-            if has_mem {
+            if rule_mem {
                 return Err(SlurmError::ResourceConflict(
-                    "multiple memory resources (mem, memory, mem_mb) are mutually exclusive".into(),
+                    "multiple memory resources (mem, memory, mem_mb, mem_gb) are mutually                      exclusive"
+                        .into(),
                 ));
             }
-            has_mem = true;
+            rule_mem = true;
         }
         if flag == "--mem-per-cpu" {
-            has_mem_per_cpu = true;
+            rule_mem_per_cpu = true;
         }
         set_option(&mut options, flag, &text, key)?;
     }
 
-    if has_mem && has_mem_per_cpu {
+    if rule_mem && rule_mem_per_cpu {
         return Err(SlurmError::ResourceConflict(
             "--mem and --mem-per-cpu are mutually exclusive in SLURM".into(),
         ));
     }
-    if options.memory_per_node_mb.is_some() && options.memory_per_cpu_mb.is_some() {
-        return Err(SlurmError::ResourceConflict(
-            "--mem and --mem-per-cpu are mutually exclusive in SLURM".into(),
-        ));
+    // Across precedence levels there is no conflict: the memory a rule asks
+    // for replaces the other spelling, as it replaces any other option the
+    // configuration set.
+    if rule_mem && config_mem_per_cpu {
+        options.memory_per_cpu_mb = None;
+    }
+    if rule_mem_per_cpu && config_mem {
+        options.memory_per_node_mb = None;
     }
 
     // Without a time of its own, the job's timeout gives one, with a tenth
@@ -222,53 +241,145 @@ pub fn compute(
         clear_option(&mut options, flag);
     }
 
+    // The hint is checked last: `slurmrestd` has no field for it, and
+    // `omit_flags` may have dropped it already.
+    if config.api_url.is_some()
+        && let Some(hint) = &options.hint
+        && hint != "nomultithread"
+    {
+        return Err(SlurmError::InvalidOption(format!(
+            "hint = {hint:?} cannot be submitted through slurmrestd, which has no hint field;              only \"nomultithread\" can, as threads_per_core = 1"
+        )));
+    }
+
     Ok(ComputedOptions {
         options,
         unused_keys,
     })
 }
 
-/// Split one `extra_flags` entry into a long option name and its value.
-///
-/// Accepts every spelling `sbatch` does — `-C x`, `-Cx`, `--constraint x`,
-/// `--constraint=x`. Returns `None` for an entry with no option this module
-/// carries, including one with no value at all (`--exclusive`): the script
-/// keeps it verbatim.
-fn split_flag(entry: &str) -> Option<(&'static str, String)> {
-    let entry = entry.trim();
-    let (name, value) = if let Some(rest) = entry.strip_prefix("--") {
-        let end = rest.find(['=', ' ', '\t']).unwrap_or(rest.len());
-        let (name, value) = rest.split_at(end);
-        (
-            format!("--{name}"),
-            value.trim_start_matches(['=', ' ', '\t']).to_string(),
-        )
-    } else if entry.starts_with('-') && entry.len() > 1 && entry.is_char_boundary(2) {
-        let (name, value) = entry.split_at(2);
-        (
-            name.to_string(),
-            value.trim_start_matches(['=', ' ', '\t']).to_string(),
-        )
-    } else {
-        return None;
-    };
-    if value.is_empty() {
-        return None;
+/// Split one `extra_flags` entry into words, the way `sbatch` reads a
+/// `#SBATCH` line (`get_argument`, `src/sbatch/opt.c`): a word ends at
+/// unquoted whitespace, `"` and `'` open a quoted run in which the other
+/// quote is literal, `\` escapes the next character, and an unescaped `#`
+/// ends the line. A quote that is never closed is an error.
+fn words(entry: &str) -> Result<Vec<String>, SlurmError> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted: Option<char> = None;
+    let mut chars = entry.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some(next) => word.push(next),
+                    None => {
+                        return Err(SlurmError::InvalidOption(format!(
+                            "[executor.slurm] extra_flags {entry:?}: it ends on a backslash"
+                        )));
+                    }
+                }
+            }
+            '"' | '\'' if quoted.is_none() => {
+                started = true;
+                quoted = Some(c);
+            }
+            c if Some(c) == quoted => quoted = None,
+            '#' if quoted.is_none() => break,
+            c if c.is_whitespace() && quoted.is_none() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
     }
-    // One entry used to be one `#SBATCH` line, so it may hold several options
-    // or a quoted value. Unwrap a value quoted as a whole, and leave anything
-    // still holding a separator to the script, where it has always gone.
-    let quoted = value.len() > 1
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')));
-    let value = if quoted {
-        value[1..value.len() - 1].to_string()
-    } else if value.contains([' ', '\t', '"', '\'']) {
-        return None;
-    } else {
-        value
-    };
-    long_name(&name).map(|long| (long, value))
+    if quoted.is_some() {
+        return Err(SlurmError::InvalidOption(format!(
+            "[executor.slurm] extra_flags {entry:?}: a quote is never closed"
+        )));
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// Read one `extra_flags` entry into `options`.
+///
+/// The entry is split into words by [`words`], then walked as `getopt` walks
+/// them: `--name=value`, `--name value`, `-Xvalue`, `-X value`. An option of
+/// [`long_name`] is read wherever it stands, so a rule can override it. Any
+/// other option keeps going to the script, together with the words that
+/// follow it up to the next one, as a single `unmapped_flags` entry written
+/// so `sbatch` reads it back unchanged.
+fn read_flags(entry: &str, options: &mut JobOptions) -> Result<(), SlurmError> {
+    let words = words(entry)?;
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i].clone();
+        i += 1;
+        let (name, inline, long) = if word.starts_with("--") {
+            match word.split_once('=') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string()), true),
+                None => (word.clone(), None, true),
+            }
+        } else if word.starts_with('-') && word.chars().count() > 1 {
+            let mut rest = word.chars();
+            let name: String = rest.by_ref().take(2).collect();
+            let value: String = rest.collect();
+            let inline = (!value.is_empty()).then_some(value);
+            (name, inline, false)
+        } else {
+            // Not an option at all. The script keeps it where it was.
+            options.unmapped_flags.push(quote(&word));
+            continue;
+        };
+
+        if let Some(flag) = long_name(&name) {
+            let value = match inline {
+                Some(value) => value,
+                None => match words.get(i) {
+                    Some(value) if !value.starts_with('-') => {
+                        i += 1;
+                        value.clone()
+                    }
+                    _ => {
+                        return Err(SlurmError::InvalidOption(format!(
+                            "[executor.slurm] extra_flags {entry:?}: {name} is given no value"
+                        )));
+                    }
+                },
+            };
+            let origin = format!("[executor.slurm] extra_flags {entry:?}");
+            set_option(options, flag, &value, &origin)?;
+            continue;
+        }
+
+        // No option of this module: this one, and the words that follow it
+        // up to the next option, go to the script as they stand.
+        let mut kept = match &inline {
+            Some(value) if long => format!("{name}={}", quote(value)),
+            Some(value) => format!("{name}{}", quote(value)),
+            None => quote(&word),
+        };
+        while let Some(next) = words.get(i) {
+            if next.starts_with('-') {
+                break;
+            }
+            kept.push(' ');
+            kept.push_str(&quote(next));
+            i += 1;
+        }
+        options.unmapped_flags.push(kept);
+    }
+    Ok(())
 }
 
 /// The long name of an option this module carries, short spelling included.
@@ -301,7 +412,7 @@ fn set_option(
     origin: &str,
 ) -> Result<(), SlurmError> {
     if value.contains('\n') || value.contains('\r') {
-        return Err(SlurmError::ResourceConflict(format!(
+        return Err(SlurmError::InvalidOption(format!(
             "{origin}: a SLURM option cannot hold a line break"
         )));
     }
@@ -319,17 +430,11 @@ fn set_option(
         "--gpus" => options.gpus = Some(value.to_string()),
         "--gres" => options.gres = Some(value.to_string()),
         "--time" => options.time_limit_minutes = Some(time_minutes(value, origin)?),
-        "--hint" => {
-            if value != "nomultithread" {
-                return Err(SlurmError::ResourceConflict(format!(
-                    "{origin}: hint = \"{value}\" cannot be submitted through slurmrestd, which \
-                     has no hint field; only \"nomultithread\" can, as threads_per_core = 1"
-                )));
-            }
-            options.hint = Some(value.to_string());
-        }
+        // Every value `sbatch` takes is written; `compute` refuses what
+        // `slurmrestd` cannot be told, and only on that path.
+        "--hint" => options.hint = Some(value.to_string()),
         other => {
-            return Err(SlurmError::ResourceConflict(format!(
+            return Err(SlurmError::InvalidOption(format!(
                 "{origin}: {other} is not an option this executor carries"
             )));
         }
@@ -372,7 +477,7 @@ fn names_option(entry: &str, flag: &str) -> bool {
 /// A whole number of CPUs, tasks or nodes.
 fn count(value: &str, origin: &str) -> Result<u32, SlurmError> {
     value.trim().parse::<u32>().map_err(|_| {
-        SlurmError::ResourceConflict(format!("{origin}: {value:?} is not a whole number"))
+        SlurmError::InvalidOption(format!("{origin}: {value:?} is not a whole number"))
     })
 }
 
@@ -381,12 +486,16 @@ fn count(value: &str, origin: &str) -> Result<u32, SlurmError> {
 /// A bare number is megabytes, as `--mem` reads it. The suffixes are those
 /// `ox_core::resource` already accepts for the same declaration, so a value
 /// that works for `--resource-budget` works here too: `K`, `M`, `G`, `T`,
-/// their `B` and `iB` spellings, and `B` itself, in any case. A fraction is
-/// allowed as long as it comes out whole in megabytes.
+/// their `B` and `iB` spellings, and `B` itself, in any case.
+///
+/// What is not a whole number of megabytes is rounded up, as `sbatch` rounds
+/// up a size in kibibytes (`str_to_mbytes`, `src/common/proc_args.c`): `512K`
+/// asks for one megabyte, not for none. `0` is not rounded: on both paths it
+/// keeps its meaning, all the memory of the node.
 pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
     let text = value.trim();
     let refuse = || {
-        SlurmError::ResourceConflict(format!(
+        SlurmError::InvalidOption(format!(
             "{origin}: {value:?} is not a memory size SLURM reads (512M, 8G, 1.5G, 90)"
         ))
     };
@@ -419,11 +528,9 @@ pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
     if !amount.is_finite() || amount < 0.0 {
         return Err(refuse());
     }
-    let mb = amount * per_mb;
-    if (mb.fract()).abs() > f64::EPSILON {
-        return Err(SlurmError::ResourceConflict(format!(
-            "{origin}: {value:?} is not a whole number of megabytes"
-        )));
+    let mb = (amount * per_mb).ceil();
+    if mb > u64::MAX as f64 {
+        return Err(refuse());
     }
     Ok(mb as u64)
 }
@@ -435,11 +542,16 @@ pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
 pub fn time_minutes(value: &str, origin: &str) -> Result<u64, SlurmError> {
     let text = value.trim();
     let refuse = || {
-        SlurmError::ResourceConflict(format!(
+        SlurmError::InvalidOption(format!(
             "{origin}: {value:?} is not a time limit SLURM reads \
-             (90, 4:00, 2:00:00, 1-00:00:00)"
+             (90, 4:00, 2:00:00, 1-00:00:00, UNLIMITED)"
         ))
     };
+    // No limit at all. `arg_set_time_limit` (`src/common/slurm_opt.c`) reads
+    // all three the same way, and turns a zero into INFINITE.
+    if text.eq_ignore_ascii_case("unlimited") || text.eq_ignore_ascii_case("infinite") {
+        return Ok(0);
+    }
     let number = |s: &str| -> Result<u64, SlurmError> { s.parse::<u64>().map_err(|_| refuse()) };
 
     let (days, rest, dashed) = match text.split_once('-') {
@@ -462,16 +574,15 @@ pub fn time_minutes(value: &str, origin: &str) -> Result<u64, SlurmError> {
     if seconds >= 60 && parts.len() > 1 {
         return Err(refuse());
     }
-    let total = days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60);
-    if total == 0 {
-        return Err(refuse());
-    }
-    Ok(total)
+    Ok(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
 }
 
 /// Write `minutes` the way `--time` reads it back: `HH:MM:00`, or
-/// `D-HH:MM:00` past a day.
+/// `D-HH:MM:00` past a day. Zero is no limit, written `UNLIMITED`.
 fn time_directive(minutes: u64) -> String {
+    if minutes == 0 {
+        return "UNLIMITED".to_string();
+    }
     let days = minutes / (24 * 60);
     let hours = (minutes % (24 * 60)) / 60;
     let mins = minutes % 60;
@@ -631,12 +742,21 @@ impl JobOptions {
         job.tasks_per_node = *tasks_per_node;
         job.memory_per_node = memory_per_node_mb.map(crate::slurm_rest::MemorySpec::megabytes);
         job.memory_per_cpu = memory_per_cpu_mb.map(crate::slurm_rest::MemorySpec::megabytes);
-        job.time_limit = time_limit_minutes.map(crate::slurm_rest::TimeLimit::minutes);
+        // The parser reads `infinite` before the number, so a zero is no
+        // limit on this path as well.
+        job.time_limit = time_limit_minutes.map(|minutes| crate::slurm_rest::TimeLimit {
+            set: true,
+            infinite: minutes == 0,
+            number: minutes,
+        });
         job.tres_per_job = gpus.as_deref().map(gpus_tres);
         job.tres_per_node = gres.as_deref().map(gres_tres);
-        // `--hint=nomultithread` asks for one thread per core; `compute`
-        // refuses every other hint, which has no REST field at all.
-        job.threads_per_core = hint.as_ref().map(|_| 1);
+        // `--hint=nomultithread` asks for one thread per core. No other
+        // hint has a field here, and `compute` refuses it before a run
+        // reaches this path at all.
+        job.threads_per_core = hint
+            .as_deref()
+            .and_then(|hint| (hint == "nomultithread").then_some(1));
     }
 
     /// The options as `sbatch` arguments: every directive of
@@ -694,12 +814,95 @@ mod tests {
             ("512MB", 512),
             ("2097152B", 2),
             ("8g", 8192),
+            // Rounded up, as `str_to_mbytes` rounds up a size in kibibytes.
+            ("512K", 1),
+            ("1.3G", 1332),
+            ("1.5M", 2),
+            ("512.5", 513),
+            ("1B", 1),
+            // Not rounded: all the memory of the node.
+            ("0", 0),
         ] {
             assert_eq!(memory_mb(text, "mem").unwrap(), mb, "{text}");
         }
-        for bad in ["", "eight", "8Z", "1.5M", "-4G", "1B"] {
+        for bad in ["", "eight", "8Z", "-4G"] {
             assert!(memory_mb(bad, "mem").is_err(), "{bad} must be refused");
         }
+    }
+
+    /// `mem_gb` is the key the format reference recommends, so it must reach
+    /// SLURM and draw no warning (#70).
+    #[test]
+    fn mem_gb_asks_for_gibibytes() {
+        let computed = options(
+            &[("mem_gb", ResourceValue::Int(2))],
+            &SlurmConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(computed.options.memory_per_node_mb, Some(2048));
+        assert!(
+            computed.unused_keys.is_empty(),
+            "{:?}",
+            computed.unused_keys
+        );
+
+        let computed = options(
+            &[("mem_gb", ResourceValue::Float(1.5.into()))],
+            &SlurmConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(computed.options.memory_per_node_mb, Some(1536));
+
+        // It is one of the exclusive memory keys.
+        let error = options(
+            &[
+                ("mem_gb", ResourceValue::Int(2)),
+                ("mem", ResourceValue::Str("8G".into())),
+            ],
+            &SlurmConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("mem_gb"), "{error}");
+    }
+
+    /// A rule asking for memory one way clears the other spelling the
+    /// configuration used; only one level asking for both is a conflict.
+    #[test]
+    fn a_rule_replaces_the_memory_spelling_of_the_configuration() {
+        let config = SlurmConfig {
+            extra_flags: vec!["--mem-per-cpu=4G".into()],
+            ..SlurmConfig::default()
+        };
+        let computed = options(&[("mem", ResourceValue::Str("8G".into()))], &config).unwrap();
+        assert_eq!(computed.options.memory_per_node_mb, Some(8192));
+        assert_eq!(computed.options.memory_per_cpu_mb, None);
+
+        let config = SlurmConfig {
+            extra_flags: vec!["--mem=16G".into()],
+            ..SlurmConfig::default()
+        };
+        let computed =
+            options(&[("mem_per_cpu", ResourceValue::Str("2G".into()))], &config).unwrap();
+        assert_eq!(computed.options.memory_per_cpu_mb, Some(2048));
+        assert_eq!(computed.options.memory_per_node_mb, None);
+
+        // Both in the rule, and both in the configuration, still conflict.
+        assert!(
+            options(
+                &[
+                    ("mem", ResourceValue::Str("8G".into())),
+                    ("mem_per_cpu", ResourceValue::Str("2G".into())),
+                ],
+                &SlurmConfig::default(),
+            )
+            .is_err()
+        );
+        let config = SlurmConfig {
+            extra_flags: vec!["--mem=16G".into(), "--mem-per-cpu=2G".into()],
+            ..SlurmConfig::default()
+        };
+        assert!(options(&[], &config).is_err());
     }
 
     #[test]
@@ -713,15 +916,48 @@ mod tests {
             ("1-00:00:00", 1440),
             ("1-12", 2160),
             ("1-12:30", 2190),
-            // The days are what a dash means, not a number that must be there.
+            // The days are what a dash means, not a number that must be
+            // there: `time_str2secs` in `src/common/parse_time.c` splits on
+            // the dash before anything else.
             ("0-12:30", 750),
+            ("0-12:00", 720),
+            ("0-04:30", 270),
             ("0-0:0:30", 1),
         ] {
             assert_eq!(time_minutes(text, "time").unwrap(), minutes, "{text}");
         }
-        for bad in ["", "soon", "1:2:3:4", "0", "2:90"] {
+        // No limit at all, which is what `sbatch` makes of all three.
+        for text in ["0", "UNLIMITED", "unlimited", "INFINITE", "infinite"] {
+            assert_eq!(time_minutes(text, "time").unwrap(), 0, "{text}");
+        }
+        for bad in ["", "soon", "1:2:3:4", "2:90"] {
             assert!(time_minutes(bad, "time").is_err(), "{bad} must be refused");
         }
+    }
+
+    /// A job with no time limit reaches `sbatch` and `slurmrestd` alike.
+    #[test]
+    fn no_time_limit_is_carried_on_both_paths() {
+        let computed = options(
+            &[("time", ResourceValue::Str("UNLIMITED".into()))],
+            &SlurmConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(computed.options.time_limit_minutes, Some(0));
+        let directive = computed
+            .options
+            .directives()
+            .into_iter()
+            .find(|d| d.flag == "--time")
+            .expect("a --time directive");
+        assert_eq!(directive.value, "UNLIMITED");
+        assert_eq!(directive.to_string(), "#SBATCH --time=UNLIMITED");
+
+        let mut job = crate::slurm_rest::JobDescription::default();
+        computed.options.apply(&mut job);
+        let limit = job.time_limit.expect("a time_limit field");
+        assert!(limit.set && limit.infinite, "{limit:?}");
+        assert_eq!(limit.number, 0);
     }
 
     #[test]
@@ -786,35 +1022,68 @@ mod tests {
         }
     }
 
-    /// An entry used to be one `#SBATCH` line and may hold several options or
-    /// a quoted value. A quoted value is one argument and is read; anything
-    /// else that still holds a separator keeps going to the script alone.
+    /// An entry is one `#SBATCH` line: it is split into words the way
+    /// `sbatch` splits them, and walked the way `getopt` walks them, so an
+    /// option of the table is read wherever it stands and a rule overrides
+    /// it. Nothing is left that this reader cannot take apart.
     #[test]
-    fn an_extra_flag_holding_more_than_one_option_is_not_read() {
+    fn an_extra_flag_entry_is_read_the_way_sbatch_reads_the_line() {
+        let config = SlurmConfig {
+            extra_flags: vec!["--constraint=a --exclusive".into()],
+            ..SlurmConfig::default()
+        };
+        let computed = options(
+            &[("constraint", ResourceValue::Str("h100".into()))],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            computed.options.constraint.as_deref(),
+            Some("h100"),
+            "the rule wins over an option standing first in the entry"
+        );
+        assert_eq!(
+            computed.options.unmapped_flags,
+            vec!["--exclusive".to_string()]
+        );
+
+        // `sbatch` removes the quotes of a value quoted as a whole, so they
+        // must not survive into the value here either.
         let config = SlurmConfig {
             extra_flags: vec![
-                "--constraint=a --exclusive".into(),
-                "--comment=two words".into(),
+                "--constraint=\"gpu&ssd\"".into(),
+                "-C ssd".into(),
+                "--comment=\"two words\" --exclusive".into(),
+                "--time 4:00 # the rest is a comment".into(),
             ],
             ..SlurmConfig::default()
         };
         let computed = options(&[], &config).unwrap();
-        assert_eq!(computed.options.constraint, None);
+        assert_eq!(computed.options.constraint.as_deref(), Some("ssd"));
+        assert_eq!(computed.options.time_limit_minutes, Some(4));
         assert_eq!(
             computed.options.unmapped_flags,
             vec![
-                "--constraint=a --exclusive".to_string(),
-                "--comment=two words".to_string()
-            ]
+                "--comment=\"two words\"".to_string(),
+                "--exclusive".to_string()
+            ],
+            "a value with a space is written back quoted"
         );
 
+        // A quote that is never closed cannot be read at all.
         let config = SlurmConfig {
-            extra_flags: vec!["--constraint=\"a&b\"".into()],
+            extra_flags: vec!["--constraint=\"gpu".into()],
             ..SlurmConfig::default()
         };
-        let computed = options(&[], &config).unwrap();
-        assert_eq!(computed.options.constraint.as_deref(), Some("a&b"));
-        assert!(computed.options.unmapped_flags.is_empty());
+        let error = options(&[], &config).unwrap_err().to_string();
+        assert!(error.contains("quote"), "{error}");
+
+        // An option this module carries, with nothing to give it.
+        let config = SlurmConfig {
+            extra_flags: vec!["--constraint --exclusive".into()],
+            ..SlurmConfig::default()
+        };
+        assert!(options(&[], &config).is_err());
     }
 
     #[test]
@@ -850,16 +1119,49 @@ mod tests {
         assert_eq!(computed.options.cpus_per_task, Some(2));
     }
 
+    /// Every hint `sbatch` takes reaches the script. The REST path has no
+    /// field for any but `nomultithread`, and only there is it refused.
     #[test]
-    fn a_hint_slurmrestd_cannot_express_is_refused() {
+    fn a_hint_is_refused_only_where_it_cannot_be_sent() {
+        for hint in ["multithread", "compute_bound", "memory_bound"] {
+            let computed = options(
+                &[("hint", ResourceValue::Str(hint.into()))],
+                &SlurmConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(computed.options.hint.as_deref(), Some(hint));
+            assert!(
+                computed
+                    .options
+                    .as_flags()
+                    .contains(&format!("--hint={hint}")),
+                "{hint}"
+            );
+            let mut job = crate::slurm_rest::JobDescription::default();
+            computed.options.apply(&mut job);
+            assert_eq!(job.threads_per_core, None, "{hint}");
+        }
+
+        let config = SlurmConfig {
+            api_url: Some("http://slurmrestd".into()),
+            ..SlurmConfig::default()
+        };
         let error = options(
             &[("hint", ResourceValue::Str("compute_bound".into()))],
-            &SlurmConfig::default(),
+            &config,
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains("compute_bound"), "{error}");
         assert!(error.contains("nomultithread"), "{error}");
+        // The same run with the hint SLURM can be told goes through.
+        assert!(
+            options(
+                &[("hint", ResourceValue::Str("nomultithread".into()))],
+                &config
+            )
+            .is_ok()
+        );
     }
 
     #[test]

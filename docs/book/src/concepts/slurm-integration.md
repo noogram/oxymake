@@ -561,9 +561,10 @@ own fields from the same values, so both paths submit the same options.
 | `cpu` | `--cpus-per-task` | `cpus_per_task` | Per-task CPU cores |
 | `mem` | `--mem` | `memory_per_node` | Total memory per node (e.g., `"8G"`) |
 | `mem_mb` | `--mem` | `memory_per_node` | Memory in MB |
+| `mem_gb` | `--mem` | `memory_per_node` | Memory in GiB, a fraction allowed |
 | `mem_per_cpu` | `--mem-per-cpu` | `memory_per_cpu` | Memory per CPU core |
 | `gpu` | `--gpus` | `tres_per_job` | GPU count for the whole job, sent as `gres/gpu:<count>` |
-| `gres` | `--gres` | `tres_per_node` | Generic resources per node (e.g., `"gpu:2"`), sent as written |
+| `gres` | `--gres` | `tres_per_node` | Generic resources per node (e.g., `"gpu:2"`), sent as `gres/gpu:2` |
 | `nodes` | `--nodes` | `nodes` | Node count or range (multi-node jobs) |
 | `tasks` | `--ntasks` | `tasks` | MPI task count |
 | `ntasks_per_node` | `--ntasks-per-node` | `tasks_per_node` | Tasks per node |
@@ -571,7 +572,7 @@ own fields from the same values, so both paths submit the same options.
 | `account` | `--account` | `account` | Account charged for the job |
 | `constraint` | `--constraint` | `constraints` | Node features, e.g. a GPU model |
 | `qos` | `--qos` | `qos` | Quality of Service |
-| `hint` | `--hint` | `threads_per_core` | Only `"nomultithread"` |
+| `hint` | `--hint` | `threads_per_core` | Any value `sbatch` takes; through `slurmrestd`, only `"nomultithread"` |
 | `time` | `--time` | `time_limit` | Wall time limit |
 
 `partition`, `account` and `qos` are also `[executor.slurm]` keys, and every
@@ -600,9 +601,12 @@ shell = "python train.py --epochs=100"
 Memory is read as megabytes (`512M`, `8G`, `1.5G`, or a bare number) and a time
 limit as minutes (`90`, `4:00`, `2:00:00`, `1-00:00:00`); a value neither can be
 read from stops the run before anything is submitted, rather than being dropped.
-Seconds round up, because a SLURM time limit counts whole minutes. A value with
-a space, a `#` or a quote is quoted so that `sbatch` reads it back unchanged; a
-value with a line break is refused.
+Seconds round up, because a SLURM time limit counts whole minutes, and so does a
+size that is not a whole number of megabytes — `512K` asks for one megabyte, as
+it does of `sbatch`. `--time=0`, `UNLIMITED` and `INFINITE` all mean no limit,
+and `mem = 0` all the memory of the node, on both paths. A value with a space, a
+`#` or a quote is quoted so that `sbatch` reads it back unchanged; a value with a
+line break is refused.
 
 **A key SLURM does not use** draws one warning per rule and per key at
 `ox run --executor slurm`, with or without `--dry-run`. It is not an error: a
@@ -914,7 +918,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `account` | none | Account for resource accounting (`--account`) |
 | `qos` | none | Quality of Service (`--qos`) |
 | `staging_dir` | `.oxymake/runs` | Where job directories go; must be readable by the compute nodes |
-| `extra_flags` | `[]` | Additional `#SBATCH` flags; configuration, so a rule overrides an entry that names one option of the [resource table](#resource-mapping) in any spelling (`-C x`, `--constraint=x`). An entry holding several options, or a value this reader cannot take apart, still goes to the script alone |
+| `extra_flags` | `[]` | Additional `#SBATCH` flags. An entry is read as `sbatch` reads the line — words, then options in any spelling (`-C x`, `--constraint=x`), several per entry if you like — and it is configuration, so a rule overrides whichever options of the [resource table](#resource-mapping) it names. Any other option still reaches the script as written |
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
@@ -972,12 +976,16 @@ Jean Zay charges GPU and CPU work to different accounts (`<project>@h100`,
 and constraints belong on the rules; the configuration holds what every job
 shares. The site also refuses `--mem`, `--mem-per-cpu` and `--mem-per-gpu` —
 memory follows the cores there — so `omit_flags` drops them while the rules keep
-their memory for a local run and for `--resource-budget`.
+their memory for a local run and for `--resource-budget`. One H100 comes with
+24 cores, and the site documents `--gres`, so a rule asks for `gres = "gpu:1"`
+alongside `cpu = 24`. The `-dev` QoS take ten submitted jobs at most, which a
+graph of any size exceeds: the configuration holds `qos_cpu-t3`, and a rule
+names a `-dev` QoS when it wants one.
 
 ```toml
 [executor.slurm]
 account = "abc@cpu"
-qos = "qos_cpu-dev"
+qos = "qos_cpu-t3"
 staging_dir = "$WORK/oxymake-staging"
 omit_flags = ["--mem", "--mem-per-cpu"]
 
@@ -989,7 +997,7 @@ shell = "python prepare.py"
 [rule.train]
 input = ["data/features.parquet"]
 output = ["model/weights.pt"]
-resources = { cpu = 24, gpu = 4, time = "4:00:00", constraint = "h100", account = "abc@h100", qos = "qos_gpu_h100-t3", hint = "nomultithread" }
+resources = { cpu = 24, gres = "gpu:1", time = "4:00:00", constraint = "h100", account = "abc@h100", qos = "qos_gpu_h100-t3", hint = "nomultithread" }
 shell = "python train.py"
 ```
 

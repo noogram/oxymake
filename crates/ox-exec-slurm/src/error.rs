@@ -27,6 +27,11 @@ pub enum SlurmError {
     #[error("resource conflict: {0}")]
     ResourceConflict(String),
 
+    /// A SLURM option whose value cannot be read, or cannot be sent on the
+    /// path this run uses.
+    #[error("invalid SLURM option: {0}")]
+    InvalidOption(String),
+
     /// A compute node failed during job execution.
     #[error("node failure on {node}: SLURM job {slurm_job_id}")]
     NodeFail { node: String, slurm_job_id: u32 },
