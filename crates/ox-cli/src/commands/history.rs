@@ -83,6 +83,7 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                     })
                 })
                 .collect();
+            let usage = db.run_usage(&run.id).unwrap_or_default();
             let obj = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "run_id": run.id,
@@ -96,6 +97,13 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                 "failed": run.failed,
                 "skipped": run.skipped,
                 "slowest_rules": slowest_json,
+                // What the scheduler allocated × how long it was held (#74).
+                // `null` when no job of the run reports it; the site's own
+                // accounts stay the reference.
+                "cpu_hours": usage.cpu_hours,
+                "gpu_hours": usage.gpu_hours,
+                "billing_hours": usage.billing_hours,
+                "hours_unknown": usage.hours_unknown,
             });
             println!("{}", serde_json::to_string(&obj)?);
         }
@@ -132,6 +140,10 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                 theme.muted.apply_to(&skip),
                 note
             );
+
+            if let Some(line) = used_line(&db.run_usage(&run.id).unwrap_or_default()) {
+                println!("  {line}");
+            }
 
             // Show slowest rules for completed runs (ox-mnbb).
             let slowest = db.slowest_rules_for_run(&run.id, 3).unwrap_or_default();
@@ -207,6 +219,11 @@ fn show_run_detail(
                 "env_hash": job.env_hash,
                 "reproducibility_class": job.reproducibility_class,
                 "artifact_provenance": job.artifact_provenance_json,
+                // Allocated resources × the time the allocation was held
+                // (#74). `null` when accounting did not report them.
+                "cpu_hours": hours(job.alloc_cpus, job.alloc_ms),
+                "gpu_hours": hours(job.alloc_gpus, job.alloc_ms),
+                "billing_hours": hours(job.alloc_billing, job.alloc_ms),
             });
             println!("{}", serde_json::to_string(&obj)?);
         }
@@ -243,9 +260,57 @@ fn show_run_detail(
                 exit_styled
             );
         }
+        if let Some(line) = used_line(&db.run_usage(run_id).unwrap_or_default()) {
+            println!();
+            println!("  {line}");
+        }
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Allocated hours (#74)
+// ---------------------------------------------------------------------------
+
+/// Milliseconds in an hour: allocated resources are counted for as long as
+/// the allocation was held.
+const MS_PER_HOUR: f64 = 3_600_000.0;
+
+/// Allocated `resources` held for `alloc_ms`, in hours. Absent when either is
+/// unknown: a figure nobody measured is not a figure of zero.
+fn hours(resources: Option<u64>, alloc_ms: Option<u64>) -> Option<f64> {
+    Some(resources? as f64 * alloc_ms? as f64 / MS_PER_HOUR)
+}
+
+/// At most one decimal, with a trailing `.0` dropped.
+fn format_hours(hours: f64) -> String {
+    let text = format!("{hours:.1}");
+    text.strip_suffix(".0").unwrap_or(&text).to_string()
+}
+
+/// What a run used, for a reader: `used: 12.4 GPU h, 298 CPU h (site count:
+/// 12.4)`. Absent for a run that reports none of the three, which is every
+/// run that did not go through a scheduler that accounts for allocations.
+fn used_line(usage: &ox_state::db::RunUsage) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(gpu) = usage.gpu_hours.filter(|hours| *hours > 0.0) {
+        parts.push(format!("{} GPU h", format_hours(gpu)));
+    }
+    if let Some(cpu) = usage.cpu_hours {
+        parts.push(format!("{} CPU h", format_hours(cpu)));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = format!("used: {}", parts.join(", "));
+    if let Some(billing) = usage.billing_hours {
+        line.push_str(&format!(" (site count: {})", format_hours(billing)));
+    }
+    if usage.hours_unknown > 0 {
+        line.push_str(&format!(", {} job(s) without figures", usage.hours_unknown));
+    }
+    Some(line)
 }
 
 // ---------------------------------------------------------------------------
