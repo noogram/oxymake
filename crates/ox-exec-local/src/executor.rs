@@ -1676,6 +1676,58 @@ mod tests {
         assert_eq!(cmd, "uv run -- '/bin/bash' -c 'echo hi'");
     }
 
+    /// uv looks for a project from the working directory upwards, so a warm
+    /// worker is given the directory of a project file that is elsewhere,
+    /// like the command itself (#73).
+    #[test]
+    fn warm_worker_argv_names_a_project_in_a_sub_directory() {
+        let mut job = run_job("pass", vec![], vec![]);
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("env/pyproject.toml".into()),
+            requirements: None,
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec![
+                "uv",
+                "run",
+                "--project",
+                "env",
+                "--",
+                "python3",
+                "/tmp/w.py"
+            ]
+        );
+        // A project file in the working directory is not named, as before.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("pyproject.toml".into()),
+            requirements: None,
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec!["uv", "run", "--", "python3", "/tmp/w.py"]
+        );
+        // And a requirements file beside a project elsewhere gets both.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("env/pyproject.toml".into()),
+            requirements: Some("env/req.txt".into()),
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec![
+                "uv",
+                "run",
+                "--project",
+                "env",
+                "--with-requirements",
+                "env/req.txt",
+                "--",
+                "python3",
+                "/tmp/w.py"
+            ]
+        );
+    }
+
     #[test]
     fn warm_worker_argv_uv_uses_with_requirements() {
         // Regression (#9): the warm-worker argv had the same bad `-r` flag.

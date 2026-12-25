@@ -87,7 +87,8 @@ environment, and each run rewrites it with the other's dependencies. Name the
 file after the project.
 
 A value that does not end in `.yaml` or `.yml` is the name of an environment
-that must already exist; `ox run` checks that it does.
+that must already exist. Before a SLURM run `ox run` checks that it does, on
+the submitting host; a local run leaves that to `conda run`.
 
 ### Docker / OCI Containers
 
@@ -129,7 +130,7 @@ Each environment backend follows the same lifecycle:
 1. **Resolve**: Determine the exact environment specification (lockfile
    hash, image digest, flake hash)
 2. **Prepare**: Create or update the environment if needed (`uv run
-   --with-requirements`, `docker pull`, `conda env create`)
+   --with-requirements`, `docker pull`, `conda env update`)
 3. **Execute**: Run the job inside the environment
 4. **Hash**: Include the environment specification hash in the cache key
 

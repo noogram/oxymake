@@ -288,8 +288,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   found none, so the interpreter was the one on `PATH`. When the declared path
   has a parent directory, `--project <parent>` is passed — to the command, to
   the preparation and to a warm worker alike — and the working directory is
-  unchanged. A declared project file must now exist, as a requirements file
-  must (#73).
+  unchanged. A declared project file must exist on the submitting host of a
+  SLURM run, as a requirements file must — a local run still leaves that to uv
+  (#73).
 - **A job no longer resolves the project it finds beside its requirements
   file.** `uv run --offline --with-requirements F` syncs a project in the
   working directory, which offline it cannot once that project has changed

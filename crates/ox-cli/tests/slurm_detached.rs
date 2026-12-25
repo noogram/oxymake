@@ -119,12 +119,31 @@ impl Fake {
         self.stub(name, &format!("echo \"{name} $*\" >> {calls}\n{body}"));
     }
 
-    /// A `uv` that records its call and then runs what follows `--`, as
-    /// `uv run` does.
+    /// A `uv` that records its call, and the cache directory it was given,
+    /// then runs what follows `--`, as `uv run` does.
     fn uv_stub(&self) {
-        self.recording_stub(
+        let calls = shell_quote(&self.at("slurm/calls").display().to_string());
+        self.stub(
             "uv",
-            "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift || true\nexec \"$@\"\n",
+            &format!(
+                "echo \"uv $* [cache=${{UV_CACHE_DIR:-unset}}]\" >> {calls}\n\
+                 while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+                 shift || true\nexec \"$@\"\n"
+            ),
+        );
+    }
+
+    /// A `conda` that records its call, answers `shell.bash hook` and
+    /// `env update`, and for `conda run` executes what follows `--`.
+    fn conda_stub(&self) {
+        self.recording_stub(
+            "conda",
+            "case \"$1\" in\n\
+             shell.bash) printf 'conda() { :; }\\n'; exit 0 ;;\n\
+             env) exit 0 ;;\n\
+             esac\n\
+             while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+             shift || true\nexec \"$@\"\n",
         );
     }
 
@@ -1862,6 +1881,90 @@ shell = "cat in.txt > b.txt"
     }
 }
 
+/// A conda environment described by a file is created once, by `ox run`,
+/// before the first job — on a local run too, since several jobs updating one
+/// environment at the same time destroy it (#73).
+#[test]
+fn a_local_run_creates_the_conda_environment_once() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("ml-env.yaml", "name: whatever\n");
+    fake.conda_stub();
+    let output = fake.output(&["run", "a.txt", "b.txt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let calls = fake.calls("conda");
+    let updates: Vec<&String> = calls
+        .iter()
+        .filter(|call| call.contains("env update"))
+        .collect();
+    assert_eq!(updates.len(), 1, "{calls:?}");
+    assert!(updates[0].contains("-n ml-env --prune"), "{calls:?}");
+    // Before the first job, and never the creation that removes it.
+    assert!(calls[0].contains("env update"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call.contains("env create")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("run --no-capture-output -n ml-env"))
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+    assert_eq!(fs::read_to_string(fake.at("b.txt")).unwrap(), "seed");
+}
+
+/// The preparation runs with the variables the rule declares that a tool may
+/// read: a `UV_CACHE_DIR` naming a directory the nodes can read has to be the
+/// cache the preparation fills, or the job looks elsewhere and, offline, finds
+/// nothing (#73).
+#[test]
+fn the_preparation_is_given_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+env = { UV_CACHE_DIR = "/work/uv-cache", SEED = "17" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let prepared: Vec<String> = fake
+        .calls("uv")
+        .into_iter()
+        .filter(|call| !call.contains("--offline"))
+        .collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    assert!(
+        prepared[0].contains("[cache=/work/uv-cache]"),
+        "{prepared:?}"
+    );
+}
+
 /// `conda activate` sources the activation scripts of the installed packages,
 /// and some of them read variables that nothing set. The script turns `set -u`
 /// off around the activation; with it on, the job dies there (#73).
@@ -1909,11 +2012,10 @@ shell = "printf '%s' \"$CONDA_DEFAULT_ENV\" > a.txt"
         .env("PATH", &fake.path)
         .output()
         .unwrap();
-    assert!(
-        !broken.status.success(),
-        "{}",
-        String::from_utf8_lossy(&broken.stderr)
-    );
+    let said = String::from_utf8_lossy(&broken.stderr);
+    assert!(!broken.status.success(), "{said}");
+    // It died on the activation, not on something else.
+    assert!(said.contains("NOT_SET_ANYWHERE"), "{said}");
     assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "untouched");
 }
 
