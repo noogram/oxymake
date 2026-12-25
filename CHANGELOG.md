@@ -368,6 +368,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SlurmExecutor::poll_status_with_record` is folded into `poll_status`, its
   only caller. `meta.json` no longer carries `job_mapping`: submission IDs live
   in `state.db`, which is what every command reads (#67).
+- `OX_JOB_ID` and `OX_WC_<wildcard>` are no longer documented as variables a
+  command may read. No job ever had them: they were written by a script no
+  command submitted. Declare what the command needs, `env = { SAMPLE =
+  "{sample}" }` (#75).
 
 ### Fixed
 

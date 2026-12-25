@@ -87,7 +87,7 @@ public-contracts review, 2026-05-27). Read it before building against any of the
 - `.oxymake/state.db` schema (forward-only migrations; no downgrade promise)
 - `--json` NDJSON events (event *names* stable; payload fields unstable)
 - Plugin Rule API (extension traits, compile-time only; SemVer not yet enforced)
-- Env vars (`OX_CACHE_VALIDATION`, `OX_WC_*`, `OX_JOB_ID`, …)
+- Env vars (`OX_CACHE_VALIDATION`, `OX_ATTEMPT`, …)
 - `ox.lock` format (`schema_version = 1`; rollover policy TBD)
 
 If you build against a surface `STATUS.md` marks unstable, write the

@@ -42,9 +42,10 @@ ox run --executor slurm        # cache what finished, submit what is left
 ox cancel <job>                # scancel that job and its dependents
 ```
 
-**`ox run --executor slurm`** writes one `sbatch` script per job, submits in
-topological order with `--dependency=afterok` on the upstream jobs, and records
-each SLURM job ID in `state.db` as soon as `sbatch` returns. It prints the
+**`ox run --executor slurm`** writes one script per job, submits in topological
+order — a sweep as one [job array](#job-arrays) — with a dependency on the
+upstream jobs, and records each SLURM job ID in `state.db` as soon as `sbatch`
+returns. It prints the
 counts and `Use 'ox status' to check progress.`, then exits. With `--follow` it
 stays and reports each job as it ends.
 
@@ -313,13 +314,15 @@ plan as such. Use `ox status` for that.
 
 ## SLURM Job Packaging
 
-### One sbatch per job, chained with `--dependency=afterok`
+### One submission per job or per sweep, chained by dependencies
 
-Each job gets its own `sbatch` script. Upstream dependencies are encoded as
-`--dependency=afterok:JOBID1:JOBID2`, with `--kill-on-invalid-dep=yes` so that
-dependents of a failed job are cancelled rather than left in the queue. Jobs are
-submitted in topological order, so upstream SLURM IDs are known before
-downstream jobs reference them. Cached upstream jobs are omitted — their
+Each job gets its own script. A sweep is submitted as one
+[job array](#job-arrays), any other job by an `sbatch` of its own. Upstream
+dependencies are encoded as `--dependency=afterok:JOBID1:JOBID2`, or as
+`aftercorr:` between two sweeps that correspond task for task, with
+`--kill-on-invalid-dep=yes` so that dependents of a failed job are cancelled
+rather than left in the queue. Jobs are submitted in topological order, so
+upstream SLURM IDs are known before downstream jobs reference them. Cached upstream jobs are omitted — their
 outputs already exist on the shared filesystem — and so is a job of an earlier
 run that SLURM still has: the new jobs depend on its existing SLURM ID.
 
@@ -340,17 +343,15 @@ flowchart LR
 
     subgraph "SLURM Submission"
         direction TB
-        SA["sbatch generate-s01.sh<br/>→ SLURM 100"]
-        SB["sbatch generate-s02.sh<br/>→ SLURM 101"]
-        SC["sbatch --dependency=afterok:100<br/>process-s01.sh → SLURM 102"]
-        SD["sbatch --dependency=afterok:101<br/>process-s02.sh → SLURM 103"]
-        SE["sbatch --dependency=afterok:102:103<br/>merge.sh → SLURM 104"]
+        SA["sbatch --array=0,1<br/>generate → SLURM 100_0, 100_1"]
+        SC["sbatch --array=0,1<br/>--dependency=aftercorr:100<br/>process → SLURM 101_0, 101_1"]
+        SE["sbatch<br/>--dependency=afterok:101_0:101_1<br/>merge → SLURM 102"]
     end
 
     A -.-> SA
-    B -.-> SB
+    B -.-> SA
     C -.-> SC
-    D -.-> SD
+    D -.-> SC
     E -.-> SE
 ```
 

@@ -3,9 +3,9 @@
 Every night, and on every pull request that touches the SLURM executor, `ox`
 runs against a real controller, a real `slurmd` and a real accounting database:
 SLURM **25.11**, from the Ubuntu 26.04 packages, in
-`.github/workflows/slurm.yml`. That is one cluster, configured one way. This
-page is how you check the same properties on yours before you trust a long run
-to it.
+`.github/workflows/slurm.yml`. Those are two small clusters, which differ only in
+how SLURM tracks the processes of a job. This page is how you check the same
+properties on yours before you trust a long run to it.
 
 It is written for the shortest test queue of a site: five jobs, a few minutes
 of one node, nothing downloaded on a compute node.
@@ -50,7 +50,8 @@ account = "ACCT"
 [config]
 samples = ["a", "b", "c", "d"]
 
-# Four jobs that outlast one ox invocation, so the run can be left and resumed.
+# Four jobs, one job array, that outlast one ox invocation, so the run can be
+# left and resumed.
 [rule.gen]
 output = ["data/{sample}.csv"]
 wildcard_constraints = { sample = "a|b|c|d" }
@@ -119,12 +120,13 @@ while :; do sleep 1; done
 
 ```bash
 ox run sum.txt --executor slurm
-squeue -u "$USER"
+squeue -r -u "$USER"
 ```
 
 `ox run` returns as soon as the five jobs are submitted; no `ox` process stays
-behind. `squeue` lists five jobs, `sum.txt` pending on a dependency. Close the
-terminal if you like.
+behind. `squeue -r` lists five jobs: the four instances of `gen`, tasks
+`<array>_0` to `<array>_3` of one array, and `sum` pending on a dependency.
+Close the terminal if you like.
 
 ### 2. Read the states back
 
@@ -133,9 +135,11 @@ ox status --json --units |
   jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id) \(.node)"'
 ```
 
-Each unit carries its SLURM job id and a state that is what SLURM says about
-that id: `pending` while queued, `running` once started, `completed` when it has
-ended well. Compare two or three with `sacct -X -j <id> -o State,NodeList`.
+Each unit carries its SLURM job id, `<array>_<index>` for a task, and a state that
+is what SLURM says about that id: `pending` while queued, `running` once started,
+`completed` when it has ended well. Compare two or three with `sacct -X -j <id>
+-o State,NodeList`. Accounting has no row of its own for a task that has not
+started.
 
 ### 3. Run again, twice
 
@@ -154,7 +158,7 @@ ox history
 ```
 
 `ox run` answers `Cache: 5 of 5 job(s) up-to-date, skipping.`, and `sacct` lists
-five job names, once each. In `ox history` no run is still `running`, and the
+`ox_gen` four times, once per task, and the job of `sum` once. In `ox history` no run is still `running`, and the
 `OK` column adds up to 5 over the three runs: a job counts in the run that had
 it when it ended, and the last run found everything in the cache.
 
@@ -219,9 +223,11 @@ ox cancel <a running job> <a pending job>
 sacct -X -j <their submission ids> -o JobIDRaw,State
 ```
 
-Both are `CANCELLED`; a real `sacct` spells it `CANCELLED by <uid>`. `ox
-cancel` calls `scancel` before it touches its own state, so if `scancel` fails
-the command fails and nothing is recorded as cancelled.
+`ox status` says `cancelled` for both, and `sacct` says `CANCELLED by <uid>` for the
+one that was running. The other leaves no row: SLURM takes a task that has not
+started out of its array, and `squeue -r` no longer lists it. `ox cancel` calls
+`scancel` before it touches its own state, so if `scancel` fails the command
+fails and nothing is recorded as cancelled.
 
 ### 8. A job that resumes after its time limit
 
@@ -296,6 +302,6 @@ rm -rf .oxymake data *.txt long.state two-hosts
 
 ## What this does not cover
 
-- Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)).
+- An array over the site's limit on submitted jobs, which counts every task.
 - Enforced cgroup limits. The CI cluster sets none, so a rule's `mem_mb` is
   recorded and scheduled on, never enforced there.
