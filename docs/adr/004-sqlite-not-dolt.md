@@ -52,6 +52,13 @@ open the database and a network filesystem does not provide it between hosts.
   no error, no stale read, longest wait 2.8 s; with locks disabled as a
   control, 58 of 100. Switching a WAL database to `DELETE` was refused while
   the other node had it open and accepted once it was closed.
+- **Checked with `ox` itself, 2026-12-25, on the same two nodes.** Two `ox run`
+  started in the same second on one project, one per node: 60 jobs, each run
+  once, 30 on each node, both databases sound. A database 0.9.2 had left in WAL
+  mode was converted and nothing was recomputed; while 0.9.2 held it, `ox
+  status` on the other node warned and answered in 22 ms. The price of the
+  rollback journal there is about 40 ms a job: 5.5 s instead of 3.2 s for a
+  graph of 61 empty jobs run from one node.
 - **Not measured:** NFS, GPFS, and a crash during a write. WAL happened to
   report no error in the same test, which SQLite does not promise on a network
   filesystem; nothing here claims it works

@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ox` command opens it alone; a command that finds another process using it
   says so once and carries on in WAL rather than refuse. `ox run` prints one
   line when the rollback journal is in use; the reading commands print
-  nothing. Measured between two login nodes on Lustre mounted with `flock`;
+  nothing. Checked between two login nodes on Lustre mounted with `flock`: two
+  `ox run` started together ran each job once, at a cost of about 40 ms a job;
   nothing was measured on NFS or GPFS (#71). **Upgrade every host of a shared
   project together:** 0.9.2 and earlier switch the database back to WAL every
   time they open it, so one old `ox` left on a login node undoes the
