@@ -818,9 +818,14 @@ mod tests {
                         std::env::var("PATH").unwrap_or_default()
                     ),
                 )
+                .stdin(Stdio::null())
                 .stderr(Stdio::from(log.try_clone().unwrap()))
                 .stdout(Stdio::from(log));
+            // The stub of `scontrol` kills the script alone, and a shell held
+            // while its program saves would outlive it: SLURM kills the job.
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             let mut child = command.spawn().unwrap();
+            let _job = KillsTheGroup(child.id());
             if !signals.is_empty() {
                 // `ready` says the command has its trap in place: a notice
                 // sent to a command that is still starting proves nothing.
