@@ -132,32 +132,23 @@ fn set_journal_mode(
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match conn.pragma_update(None, "journal_mode", wanted.pragma_value()) {
+        let err = match conn.pragma_update(None, "journal_mode", wanted.pragma_value()) {
             Ok(()) => return Ok(wanted),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) =>
-            {
-                if wanted == JournalMode::Rollback {
-                    ox_core::filesystem::warn_once(
-                        &ox_core::filesystem::wal_conversion_blocked_warning(fs, path),
-                    );
-                    return Ok(JournalMode::Wal);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(sqlite_error(
-                        "sqlite pragma",
-                        rusqlite::Error::SqliteFailure(err, None),
-                        path,
-                        fs,
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(sqlite_error("sqlite pragma", e, path, fs)),
+            Err(err) => err,
+        };
+        if failure_kind(&err) != SqliteFailure::Busy {
+            return Err(sqlite_error("sqlite pragma", err, path, fs));
         }
+        if wanted == JournalMode::Rollback {
+            ox_core::filesystem::warn_once(&ox_core::filesystem::wal_conversion_blocked_warning(
+                fs, path,
+            ));
+            return Ok(JournalMode::Wal);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(sqlite_error("sqlite pragma", err, path, fs));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

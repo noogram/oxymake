@@ -573,27 +573,23 @@ fn set_journal_mode(
     let statement = format!("PRAGMA journal_mode={};", wanted.pragma_value());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match conn.execute_batch(&statement) {
+        let err = match conn.execute_batch(&statement) {
             Ok(()) => return Ok(wanted),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) =>
-            {
-                if wanted == JournalMode::Rollback {
-                    ox_core::filesystem::warn_once(
-                        &ox_core::filesystem::wal_conversion_blocked_warning(fs, path),
-                    );
-                    return Ok(JournalMode::Wal);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(rusqlite::Error::SqliteFailure(err, None).into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(e.into()),
+            Err(err) => err,
+        };
+        if failure_kind(&err) != SqliteFailure::Busy {
+            return Err(err.into());
         }
+        if wanted == JournalMode::Rollback {
+            ox_core::filesystem::warn_once(&ox_core::filesystem::wal_conversion_blocked_warning(
+                fs, path,
+            ));
+            return Ok(JournalMode::Wal);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(err.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
