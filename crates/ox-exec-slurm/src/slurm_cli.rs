@@ -125,8 +125,10 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             node: fields[5].to_string(),
             started_at: seconds(6),
             ended_at: seconds(7),
-            // The allocation row already sums the CPU time of its steps.
-            cpu_time: parse_elapsed(column(8)),
+            // The allocation row already sums the CPU time of its steps. A
+            // sum of exactly zero is accounting measuring nothing, as a
+            // `MaxRSS` of zero is: a job that ran reports milliseconds.
+            cpu_time: parse_elapsed(column(8)).filter(|cpu| !cpu.is_zero()),
             allocated: parse_alloc_tres(column(9)),
         });
     }
@@ -637,6 +639,16 @@ mod tests {
                 billing: Some(1),
             }
         );
+    }
+
+    /// A `TotalCPU` of zero is accounting measuring nothing, not a job that
+    /// used no CPU time at all.
+    #[test]
+    fn a_total_cpu_of_zero_is_unavailable() {
+        let records =
+            parse_sacct("7|COMPLETED|0:0||00:00:03|c1|1798093021|1798093024|00:00:00|cpu=2,node=1");
+        assert_eq!(records[0].cpu_time, None);
+        assert_eq!(records[0].allocated.cpus, Some(2));
     }
 
     /// A site that prints only typed GPUs, and several types in one job.

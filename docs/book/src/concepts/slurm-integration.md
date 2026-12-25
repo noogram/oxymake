@@ -514,7 +514,7 @@ sequenceDiagram
 
     OX->>DB: SLURM job IDs of jobs not yet ended
     OX->>SC: sacct -j id1,id2,…,idN
-    SC-->>OX: state, exit code, MaxRSS, elapsed, node, start, end
+    SC-->>OX: state, exit code, MaxRSS, elapsed, node, start, end,<br/>CPU time, allocated resources
     OX->>SC: squeue, for the jobs it did not list
     SC-->>OX: state of those still in the queue
     OX->>FS: the end record, for a job SLURM no longer knows
@@ -720,7 +720,7 @@ in a mixed run, where the `ox` process stays alive and submits jobs one by one.
 flowchart TD
     START["Jobs to observe"] --> SACCT["sacct -j id1,…,idN --parsable2<br/>SLURM_TIME_FORMAT=%s"]
     SACCT --> MISSING{"Any job not<br/>listed?"}
-    MISSING -->|"No"| DONE["State, exit code, MaxRSS,<br/>elapsed, node, start, end"]
+    MISSING -->|"No"| DONE["State, exit code, MaxRSS, elapsed,<br/>node, start, end, CPU time,<br/>allocated resources"]
     MISSING -->|"Yes"| SQUEUE["squeue, for those job IDs only<br/>-h -t all"]
     SQUEUE --> SQ_OK{"In the<br/>queue?"}
     SQ_OK -->|"Yes"| STATE["State only<br/><i>no usage, no times</i>"]
@@ -734,7 +734,7 @@ covers a job that ended less than `MinJobAge` ago, which on such a cluster is
 the only source of its final state.
 
 **What is parsed.** `sacct --parsable2 --noheader -o
-JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End`, with
+JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES`, with
 `SLURM_TIME_FORMAT=%s` so that times come back as epoch seconds whatever the
 site's time zone. Array tasks (`12_3`) and heterogeneous components (`12+0`) are
 not jobs OxyMake tracks, so their rows are ignored and cannot hide another
@@ -1217,18 +1217,22 @@ submitted through `slurmrestd`, whose job endpoint reports neither the elapsed
 time nor the allocation. `ox history --json` counts those jobs in
 `hours_unknown` for the run. A mixed run — one where a rule sets
 `executor = "local"` — ends its SLURM jobs in the executor rather than through
-`ox status`, and records their CPU time but not their allocation, so its jobs
-count in `hours_unknown` as well.
+`ox status`, and records their CPU time but not their allocation, so its SLURM
+jobs count in `hours_unknown` as well. Its local jobs are not counted: they
+were never with the scheduler.
 
 **Which jobs count.** Every job that ended, whatever its outcome: a job its
 time limit cut short, or one `ox cancel` stopped, held its allocation and used
 its hours. A job served from the cache used nothing in the run that found it
-cached and is left out, and a job an later run adopted is counted once, in the
+cached and is left out, and a job a later run adopted is counted once, in the
 run that recorded its end. Because a cancellation is terminal at once, nothing
 would otherwise ask SLURM about such a job again: the next `ox status`,
 `ox cancel` or `ox run` reads its accounting one more time, fills in its node
 and its hours, and leaves its recorded state alone. Accounting lags `scancel`
-by a few seconds, which is why `ox cancel` does not wait for it.
+by a few seconds, which is why `ox cancel` does not wait for it. That second
+reading is bounded: it goes through `sacct` only, and stops thirty days after
+the cancellation, so a site whose accounting never answers is not asked at
+every command for ever.
 
 
 ## Stopping remote follow

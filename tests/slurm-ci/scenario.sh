@@ -414,6 +414,7 @@ fi
 # agree to the second: ox divides the same product by 3600.
 hours_problem=''
 hours_checked=0
+hours_largest=0
 for pair in $(jqr "$ended" '.units[]? | select(.submission_id != null and .cache_hit != true) | "\(.submission_id):\(.job_id)"'); do
     sub=${pair%%:*}
     job=${pair#*:}
@@ -425,15 +426,21 @@ for pair in $(jqr "$ended" '.units[]? | select(.submission_id != null and .cache
         break
     fi
     if ! awk -v raw="$raw" -v got="$got" \
-        'BEGIN { d = got * 3600 - raw; exit !(raw > 0 && d < 1 && d > -1) }'; then
+        'BEGIN { d = got * 3600 - raw; exit !(d < 1 && d > -1) }'; then
         hours_problem="ox says $got CPU hours for job $job, accounting CPUTimeRAW $raw"
         break
     fi
+    [ "$raw" -gt "$hours_largest" ] && hours_largest=$raw
 done
+# A job of under a second has CPUTimeRAW 0, and agreeing on zero proves
+# nothing: one job of the graph sleeps, so one figure must be above zero.
 if [ "$hours_checked" -eq 0 ]; then
     ko cpu-hours-match-accounting "no unit that ended in the run carries a submission id"
 elif [ -n "$hours_problem" ]; then
     ko cpu-hours-match-accounting "$hours_problem"
+elif [ "$hours_largest" -eq 0 ]; then
+    ko cpu-hours-match-accounting \
+        "accounting reports CPUTimeRAW 0 for every one of the $hours_checked units"
 else
     ok cpu-hours-match-accounting
 fi

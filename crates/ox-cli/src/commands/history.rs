@@ -388,3 +388,41 @@ fn format_duration_ms(ms: u64) -> String {
         format_duration_secs(ms / 1000)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run of a few minutes must not read as zero, and a run of hundreds of
+    /// hours must not read as a measurement to the tenth.
+    #[test]
+    fn hours_are_printed_to_a_useful_precision() {
+        for (hours, text) in [
+            (0.0, "0"),
+            (0.033_333, "0.033"),
+            (0.003_3, "0.0033"),
+            (0.5, "0.50"),
+            (1.5, "1.5"),
+            (12.44, "12.4"),
+            (36.0, "36.0"),
+            (298.4, "298"),
+        ] {
+            assert_eq!(format_hours(hours), text, "{hours}");
+        }
+    }
+
+    /// One minute of two allocated threads, the example of the issue.
+    #[test]
+    fn a_minute_on_two_threads_is_a_thirtieth_of_an_hour() {
+        let hours = hours(Some(2), Some(60_000)).unwrap();
+        assert_eq!(format_hours(hours), "0.033");
+    }
+
+    /// A figure the source did not report is absent, never zero.
+    #[test]
+    fn an_unknown_resource_or_duration_has_no_hours() {
+        assert_eq!(hours(None, Some(3_600_000)), None);
+        assert_eq!(hours(Some(4), None), None);
+        assert_eq!(hours(Some(0), Some(3_600_000)), Some(0.0));
+    }
+}

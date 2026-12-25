@@ -2550,3 +2550,42 @@ fn a_cancelled_attempt_keeps_its_hours_when_the_job_runs_again() {
     assert_eq!(rerun["job_id"], "a", "{rerun}");
     assert_eq!(rerun["gpu_hours"].as_f64(), Some(1.0), "{rerun}");
 }
+
+/// The SLURM jobs of a mixed run end in the executor, not through `settle`,
+/// so their CPU time reaches history but their allocation does not: their
+/// hours are `null` and the run counts them in `hours_unknown`. The local
+/// jobs of the same run are not counted at all.
+#[test]
+fn the_slurm_jobs_of_a_mixed_run_report_cpu_time_without_hours() {
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 1\n", MIXED_TWO));
+    // The two SLURM rules take the first two IDs; the local rule takes none.
+    for id in [FIRST_ID, FIRST_ID + 1] {
+        fake.allocation(id, GPU_TRES, "00:00:05");
+    }
+    fake.flag("auto_run", true);
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "b.txt",
+        "--executor",
+        "slurm",
+        "--jobs",
+        "3",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let run = fake.run_of("a");
+    let rows = events(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        for key in ["cpu_hours", "gpu_hours", "billing_hours"] {
+            assert_eq!(row[key], Value::Null, "{row}");
+        }
+    }
+    for row in rows.iter().filter(|row| row["executor"] == "slurm") {
+        assert_eq!(row["cpu_time_ms"].as_u64(), Some(5_000), "{row}");
+    }
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["cpu_hours"], Value::Null, "{totals}");
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(2), "{totals}");
+}
