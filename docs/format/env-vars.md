@@ -69,9 +69,10 @@ change with it.
 
 ## Variables OxyMake sets (visible to scripts)
 
-**Not reachable today.** Construction is visible only in the SLURM job-array
-script generator (`crates/ox-exec-slurm/src/job_script.rs`, `generate_array`),
-and **no command reaches that generator**: `ox run --executor slurm` submits one
+**`OX_JOB_ID` and `OX_WC_<wildcard>` are not reachable today.** Construction is
+visible only in the SLURM job-array script generator
+(`crates/ox-exec-slurm/src/job_script.rs`, `generate_array`), and **no command
+reaches that generator**: `ox run --executor slurm` submits one
 job per wildcard instance, never an array
 ([#75](https://github.com/noogram/oxymake/issues/75)). A single SLURM job, a
 SLURM DAG job, the local executor and the Ray executors do not set `OX_JOB_ID`
@@ -91,6 +92,10 @@ variables below are executor metadata and remain limited to the route stated.
 | `OX_WC_<wildcard>` | One variable per wildcard in the rule's pattern. Example: a rule with output `results/{sample}.txt` would produce `OX_WC_sample=S001`. Same route, same limitation. |
 
 ### Unstable
+
+| Name | Value |
+|------|-------|
+| `OX_ATTEMPT` | Which execution of the job this is, counting from 1. Set on SLURM for a rule that declares `resume`, and only there: SLURM runs such a job again after its time limit, and the command may choose what to do from the number (#72). |
 
 Any other `OX_*` variable observed in a job's environment is
 **implementation detail** and may change without a deprecation

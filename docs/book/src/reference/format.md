@@ -171,7 +171,7 @@ Four mistakes stop the run before it submits anything:
 - `notice` above 65535 s.
 
 `ox plan` and `ox run --dry-run` give the worst case of a rule that resumes,
-`ox status --json --units` the number of the execution in flight (`attempt`),
+`ox status` the last execution that started (`attempt` in `--json --units`),
 and `ox history --json` how many executions the job had (`executions`) with the
 hours of all of them added up.
 
