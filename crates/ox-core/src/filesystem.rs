@@ -190,7 +190,8 @@ fn lock_mount_advice(kind: &str) -> &'static str {
     match kind {
         "lustre" => "ask for it to be mounted with the `flock` option",
         "nfs" | "nfs4" => {
-            "ask the site to check that the lock service (`lockd`, `statd`) is running,              or to mount it with NFS version 4, which carries its own locks"
+            "ask the site to check that the lock service (`lockd`, `statd`) is running, \
+             or to mount it with NFS version 4, which carries its own locks"
         }
         _ => "ask the site how to enable file locks on it",
     }
@@ -792,6 +793,8 @@ mod tests {
             assert!(msg.contains(kind), "{msg}");
             assert!(msg.contains("/scratch/p/.oxymake/state.db"), "{msg}");
             assert!(msg.contains(option), "{msg}");
+            // A lost line continuation leaves the indentation in the text.
+            assert!(!msg.contains("  "), "{msg}");
         }
     }
 
