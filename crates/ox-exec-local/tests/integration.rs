@@ -14,6 +14,7 @@ use serial_test::serial;
 /// Helper: build a minimal [`ConcreteJob`] that runs a shell command.
 fn shell_job(id: &str, command: &str) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(id),
         rule: RuleName("test".into()),
         wildcards: BTreeMap::new(),
@@ -505,6 +506,7 @@ async fn finalize_workspace_no_outputs_is_noop() {
 /// Helper: build a job that writes a file output.
 fn shell_job_with_output(id: &str, command: &str, output_path: &str) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(id),
         rule: RuleName("test".into()),
         wildcards: BTreeMap::new(),
@@ -642,6 +644,7 @@ async fn atomic_write_multi_output_all_or_nothing() {
     let ctx = test_ctx(tmp.path());
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("aw-multi"),
         rule: RuleName("test".into()),
         wildcards: BTreeMap::new(),

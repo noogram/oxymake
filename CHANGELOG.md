@@ -79,6 +79,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A rule can say how many executions a SLURM job may use, so that work longer
+  than one allocation resumes instead of being lost.**
+  `resume = { attempts = 10, notice = "5m" }` beside a `time` resource bounds
+  the hours one job may use — ten executions of twenty hours, and no more — and
+  asks SLURM to tell the command five minutes before each limit. The directives
+  carry `--requeue`, `--open-mode=append` and `--signal=B:USR1@300`, and a
+  `slurmrestd` submission carries their REST fields. Each execution is given
+  `OX_ATTEMPT`; once the notice has been received and the command has ended,
+  the work is unfinished when the exit code is not zero or a declared output
+  is missing, and then the script calls `scontrol requeue` and records
+  nothing, so the job keeps its first inputs record, its outputs, its
+  checkpoints and one log. A command still at work when the limit comes is
+  stopped and resumed too. With no attempt left the job fails, whatever the
+  command's exit code, and says `ox: time limit reached, 10 attempts of 10
+  used`. `ox plan` and `ox run --dry-run` give the worst case per rule, and
+  `ox status` the last execution that started. `resume` is not part of the
+  cache key, and only SLURM acts on it (#72).
+- **The hours of a job SLURM ran more than once are those of every
+  execution**, whether it was requeued after its time limit, a node failure or
+  a preemption, or cancelled while it waited to run again. `ox history
+  --run-id ID --json` gives the number of `executions`, and `state.db` holds it
+  from schema version 15, empty on rows written before (#72).
 - **`ox run --executor slurm` prepares the environment a rule declares, before
   the first submission.** Compute nodes on many sites, Jean Zay among them,
   have no internet access, while the submitting host has one and shares the
@@ -295,6 +317,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A signal to the batch shell now reaches the program, wherever it stands.**
+  A job asked for a checkpoint with `--signal=B:USR1@<notice>` or `scancel
+  --batch --signal=USR1` used to be stopped by it: the script ran the command
+  itself, so the signal ended the script, and the program with it. The script
+  now gives `HUP`, `INT`, `QUIT`, `USR1` and `USR2` once to each program of the
+  command that catches, blocks or ignores it — under `cd data && python
+  train.py`, `bash train.sh`, a pipeline, a launcher of several processes, or
+  a declared environment, whose wrapper is not a program of the command — and
+  stops the whole command when none of them has decided anything. Nothing is
+  recorded while a program the script told is still alive (#72).
+- **A program is told that its SLURM job is being stopped, and has time to
+  save.** Where SLURM tracks processes by cgroup, its default, it sends
+  `SIGTERM` to the batch script and to the tasks of `srun`, and to nothing else:
+  at the time limit and on `scancel`, the script used to end at once and the
+  program was killed without a word. The script now passes the signal to the
+  programs that handle it, once, waits for them until SLURM's `SIGKILL`, and
+  starts no other command of the rule. Where SLURM tells every process itself,
+  it passes nothing on. The shell `ox` puts inside a wrapper carries `trap "exit
+  143" TERM` for the same reason (#72).
 - **A `uv` project in a sub-directory is entered.** `environment = { uv =
   "env/pyproject.toml" }` left the command outside the project on both
   executors: uv looks for a project from the working directory upwards and

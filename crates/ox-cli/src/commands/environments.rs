@@ -146,6 +146,7 @@ mod tests {
 
     fn job(rule: &str, environment: Option<EnvSpec>) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from(rule),
             rule: RuleName::from(rule),
             wildcards: BTreeMap::new(),

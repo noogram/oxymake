@@ -177,14 +177,21 @@ pub struct Wrapped {
 /// wrapper hands to a shell of its own: without them a line that fails in the
 /// middle of a wrapped command would no longer end the job. Only for a shell
 /// that has them — a command written for `fish` or for `python` is left alone.
+///
+/// `trap "exit 143" TERM` goes with them. A job that is stopped gets SIGTERM,
+/// from the scheduler or from the job script, and this shell is told with the
+/// program it runs; without the trap it would die at once and the next command
+/// of the rule would start while the program before it was still writing. With
+/// it the shell waits for the running program, as the job script's own
+/// subshell does (#72).
 fn keep_options(shell: &str) -> &'static str {
     let name = Path::new(shell)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(shell);
     match name {
-        "bash" | "zsh" | "ksh" => "set -euo pipefail\n",
-        "sh" | "dash" => "set -eu\n",
+        "bash" | "zsh" | "ksh" => "set -euo pipefail\ntrap \"exit 143\" TERM\n",
+        "sh" | "dash" => "set -eu\ntrap \"exit 143\" TERM\n",
         _ => "",
     }
 }
@@ -517,23 +524,23 @@ mod tests {
         for (env, expected) in [
             (
                 uv(Some("pyproject.toml"), None),
-                "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\nwork'",
+                "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
             ),
             (
                 uv(None, Some("requirements.txt")),
-                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\nwork'",
+                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
             ),
             (
                 EnvSpec::Nix {
                     expr: ".#default".into(),
                 },
-                "nix develop --offline '.#default' -c '/bin/bash' -c 'set -euo pipefail\nwork'",
+                "nix develop --offline '.#default' -c '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
             ),
             (
                 EnvSpec::Apptainer {
                     image: "img.sif".into(),
                 },
-                "apptainer exec --bind \"$PWD\" 'img.sif' '/bin/bash' -c 'set -euo pipefail\nwork'",
+                "apptainer exec --bind \"$PWD\" 'img.sif' '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
             ),
         ] {
             let wrapped = wrap("work", Some(&env), &offline(SHELL)).unwrap();
@@ -555,7 +562,7 @@ mod tests {
         );
         assert_eq!(
             wrap("work", Some(&env), &offline(SHELL)).unwrap().command,
-            "uv run --project 'env' --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\nwork'"
+            "uv run --project 'env' --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'"
         );
         assert_eq!(
             preparation(&env).unwrap().steps[0].display(),
@@ -585,10 +592,16 @@ mod tests {
     #[test]
     fn a_shell_without_the_options_is_left_alone() {
         for (shell, expected) in [
-            ("/bin/bash", "'set -euo pipefail\nwork'"),
-            ("/usr/bin/zsh", "'set -euo pipefail\nwork'"),
-            ("/bin/sh", "'set -eu\nwork'"),
-            ("/bin/dash", "'set -eu\nwork'"),
+            (
+                "/bin/bash",
+                "'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
+            ),
+            (
+                "/usr/bin/zsh",
+                "'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
+            ),
+            ("/bin/sh", "'set -eu\ntrap \"exit 143\" TERM\nwork'"),
+            ("/bin/dash", "'set -eu\ntrap \"exit 143\" TERM\nwork'"),
             ("/usr/bin/fish", "'work'"),
             ("python3", "'work'"),
         ] {

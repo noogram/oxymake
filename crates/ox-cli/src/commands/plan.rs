@@ -204,6 +204,14 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
                         let tags: serde_json::Value = serde_json::to_value(&job.tags)
                             .unwrap_or(serde_json::Value::Object(Default::default()));
                         let reason = execution.run_reasons.get(job_id).map(ToString::to_string);
+                        let resume = super::resume::worst_case(job).map(|case| {
+                            serde_json::json!({
+                                "attempts": case.attempts,
+                                "time": case.time,
+                                "hours": case.hours,
+                                "gpu_hours": case.gpu_hours,
+                            })
+                        });
                         serde_json::json!({
                             "order": i + 1,
                             "job_id": job_id.as_str(),
@@ -214,6 +222,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
                             "depends_on": depends_on,
                             "reason": reason,
                             "tags": tags,
+                            "resume": resume,
                         })
                     })
                 })
@@ -244,6 +253,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
             theme.highlight.apply_to(targets.join(", "))
         );
 
+        let mut said = std::collections::BTreeSet::new();
         if let Ok(topo) = job_graph.topological_order() {
             for (i, job_id) in topo
                 .iter()
@@ -275,6 +285,13 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
                         theme.muted.apply_to(outputs.join(", ")),
                         reason,
                     );
+                    // The hours a rule that resumes can take, once for the
+                    // rule and not for each of its jobs.
+                    if let Some(case) = super::resume::worst_case(job)
+                        && said.insert(job.rule.as_str().to_string())
+                    {
+                        println!("     {}", theme.muted.apply_to(case.line()));
+                    }
                 }
             }
         }

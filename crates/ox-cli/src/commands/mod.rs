@@ -30,6 +30,7 @@ mod ray_records;
 mod ray_remote;
 mod remote_cache;
 mod remote_follow;
+mod resume;
 mod run;
 mod serve;
 mod slurm_records;

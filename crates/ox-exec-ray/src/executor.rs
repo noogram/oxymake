@@ -974,6 +974,7 @@ mod tests {
     /// Helper to create a minimal ConcreteJob for testing.
     fn test_job(id: &str, command: &str) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from(id),
             rule: RuleName::from("test-rule"),
             wildcards: BTreeMap::new(),

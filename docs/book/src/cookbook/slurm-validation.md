@@ -95,6 +95,21 @@ shell = """
 sleep 180
 echo done > {output}
 """
+
+# For step 8. Told before its limit, it saves and stops; the next execution
+# finds what it saved and finishes.
+[rule.long]
+output = ["long.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:03:00" }
+resume = { attempts = 2, notice = "60s" }
+shell = """
+if [ -e long.state ]; then
+  echo "finished by execution $OX_ATTEMPT" > {output}
+  exit 0
+fi
+trap 'touch long.state; exit 1' USR1
+while :; do sleep 1; done
+"""
 ```
 
 
@@ -208,7 +223,33 @@ Both are `CANCELLED`; a real `sacct` spells it `CANCELLED by <uid>`. `ox
 cancel` calls `scancel` before it touches its own state, so if `scancel` fails
 the command fails and nothing is recorded as cancelled.
 
-### 8. Two login nodes at once
+### 8. A job that resumes after its time limit
+
+```bash
+ox run long.txt --executor slurm
+# about three minutes later, and again two minutes after that
+ox status --json --units | jq -r '.units[] | "\(.job_id) \(.state) \(.submission_id) \(.attempt)"'
+# once the queue is empty
+cat long.txt
+sacct -X --duplicates -j <its submission id> -o JobIDRaw,State,Elapsed
+```
+
+SLURM tells the job between one and two minutes before its limit; the job saves,
+stops and goes back to the queue under the same number. `ox status` says `pending`
+with attempt 1, never `failed`, and SLURM starts the job again about two minutes
+later. `long.txt` then says `finished by execution 2`, and accounting has two rows
+for one job, `REQUEUED` and `COMPLETED`.
+
+If the job fails instead and its log says that `scontrol requeue` failed, the site
+does not let a job requeue itself: a rule cannot use `resume` there.
+
+Then the same with a program that works until its limit, because each site decides
+whom it tells at that moment. Shorten the trap of `long` to `touch long.state`,
+delete `long.txt` and `long.state`, and run it again: SLURM stops the program at the
+limit, the log says `asking SLURM to run this job again`, and `long.txt` ends up
+with the same line.
+
+### 9. Two login nodes at once
 
 Skip this step if a project is only ever driven from one host. A lock file in
 `.oxymake/` keeps two `ox run` from submitting the same jobs, and whether it
@@ -233,11 +274,11 @@ cancel the ten jobs with `scancel`, and start `ox` from one login node only. A
 `5` and a `0` without the `Waiting` line mean that the two did not overlap: run
 the step again.
 
-### 9. Clean up
+### 10. Clean up
 
 ```bash
 ox cancel --all                      # and once in two-hosts/
-rm -rf .oxymake data *.txt two-hosts
+rm -rf .oxymake data *.txt long.state two-hosts
 ```
 
 
@@ -255,6 +296,6 @@ rm -rf .oxymake data *.txt two-hosts
 
 ## What this does not cover
 
-- Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)) and jobs that requeue themselves ([#72](https://github.com/noogram/oxymake/issues/72)).
-- Enforced cgroup limits. The CI cluster runs without cgroups, so a rule's
-  `mem_mb` is recorded and scheduled on, never enforced there.
+- Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)).
+- Enforced cgroup limits. The CI cluster sets none, so a rule's `mem_mb` is
+  recorded and scheduled on, never enforced there.

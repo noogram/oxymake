@@ -16,6 +16,11 @@ OX=target/debug/ox tests/slurm-ci/scenario.sh
 four daemons and leaves them running: give it a machine you are willing to
 reconfigure, not your workstation.
 
+CI runs the scenario twice, because SLURM does not always tell the same
+processes that their job is being stopped: with `OX_CI_TRACKING=cgroup`, SLURM's
+default, the batch script and the tasks of `srun`; with
+`OX_CI_TRACKING=linuxproc`, every process of the job.
+
 Each step of `scenario.sh` asserts its own property and the run continues
 whatever the earlier steps did, so that running it against an old release
 tells you which steps that release fails. A step whose precondition did not

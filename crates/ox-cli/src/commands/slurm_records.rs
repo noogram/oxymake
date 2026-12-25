@@ -38,6 +38,16 @@ pub(super) struct LiveJob {
     trace: Option<JobTrace>,
 }
 
+impl LiveJob {
+    /// The last execution of this job that started, as the job itself
+    /// recorded it (#72): the one in progress, or the one after which SLURM
+    /// queued the job again. `None` before the first, and for a job whose
+    /// rule does not resume.
+    pub(super) fn attempt(&self) -> Option<u32> {
+        self.trace.as_ref()?.attempt()
+    }
+}
+
 /// A job SLURM no longer runs.
 struct EndedJob {
     submission: RemoteJobSubmission,
@@ -58,12 +68,15 @@ impl EndedJob {
             .as_ref()
             .and_then(JobTrace::end)
             .map(|end| SacctRecord::from_end(slurm_job_id, &end));
-        // The queue and slurmrestd give the state of a job but not its times.
+        // The queue and slurmrestd give the state of a job, but neither its
+        // times nor how many executions it had.
         let record = match (record, own) {
             (Some(record), Some(own)) => Some(SacctRecord {
                 elapsed: record.elapsed.or(own.elapsed),
+                first_started_at: record.first_started_at.or(own.first_started_at),
                 started_at: record.started_at.or(own.started_at),
                 ended_at: record.ended_at.or(own.ended_at),
+                executions: record.executions.or(own.executions),
                 ..record
             }),
             (record, own) => record.or(own),
@@ -98,7 +111,10 @@ impl EndedJob {
                     exit_code: self.exit_code(),
                 },
             },
-            started_at: self.record.as_ref().and_then(|record| record.started_at),
+            started_at: self
+                .record
+                .as_ref()
+                .and_then(|record| record.first_started_at),
             ended_at: self.record.as_ref().and_then(|record| record.ended_at),
         }
     }
@@ -129,7 +145,7 @@ impl EndedJob {
     }
 
     fn node(&self) -> Option<String> {
-        node_of(self.record.as_ref()?)
+        self.record.as_ref()?.assigned_node().map(str::to_owned)
     }
 
     fn event(&self) -> Event {
@@ -168,7 +184,7 @@ impl EndedJob {
     }
 }
 
-/// What SLURM says one allocation used.
+/// What SLURM says a job used, over every execution it had (#72).
 fn usage_of(record: &SacctRecord) -> JobUsage {
     let millis = |duration: std::time::Duration| duration.as_millis() as u64;
     JobUsage {
@@ -177,18 +193,11 @@ fn usage_of(record: &SacctRecord) -> JobUsage {
         alloc_billing: record.allocated.billing,
         alloc_ms: record.elapsed.map(millis),
         cpu_time_ms: record.cpu_time.map(millis),
-        node: node_of(record),
-        started_at: record.started_at,
+        node: record.assigned_node().map(str::to_owned),
+        started_at: record.first_started_at,
         completed_at: record.ended_at,
+        executions: record.executions,
     }
-}
-
-/// The node an allocation was placed on. What `sacct` prints for a job that
-/// never reached one — a cancellation, or a dependent SLURM killed — is not
-/// a node.
-fn node_of(record: &SacctRecord) -> Option<String> {
-    let node = &record.node;
-    (!node.is_empty() && node != "None assigned").then(|| node.clone())
 }
 
 /// The directory of a submitted job, found through its log.

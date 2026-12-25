@@ -106,6 +106,45 @@ pub struct JobDescription {
     /// TRES per node, what `--gres` sends: `gres/gpu:2`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tres_per_node: Option<String>,
+    /// Whether SLURM may put the job back in its queue, `--requeue` (#72).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requeue: Option<bool>,
+    /// `--open-mode`, as a list of flag names: `["APPEND"]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_mode: Option<Vec<String>>,
+    /// Who the notice before the time limit goes to: `["BATCH_JOB"]` for the
+    /// batch shell alone, what `--signal=B:` asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kill_warning_flags: Option<Vec<String>>,
+    /// The signal of that notice, `USR1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kill_warning_signal: Option<String>,
+    /// How long before the limit it is sent, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kill_warning_delay: Option<Seconds>,
+}
+
+/// A number of seconds for the REST API, in the shape its schema gives a
+/// `uint32` that may be unset (`kill_warning_delay`).
+#[derive(Debug, Serialize)]
+pub struct Seconds {
+    /// Whether the value is set.
+    pub set: bool,
+    /// Whether it is infinite.
+    pub infinite: bool,
+    /// The number of seconds.
+    pub number: u64,
+}
+
+impl Seconds {
+    /// A set number of seconds.
+    pub fn new(number: u64) -> Self {
+        Self {
+            set: true,
+            infinite: false,
+            number,
+        }
+    }
 }
 
 /// Memory specification for the REST API.
@@ -464,9 +503,14 @@ impl SlurmRestClient {
 
     /// Convert a REST API job info into a SacctRecord-compatible format.
     pub fn job_info_to_sacct_record(info: &JobInfo) -> SacctRecord {
+        // SLURM reports a job that is finishing as two entries, the terminal
+        // state and `COMPLETING`. It has not finished while it is completing:
+        // the batch script may still ask for another execution (#72).
         let state = info
             .job_state
-            .first()
+            .iter()
+            .find(|state| state.eq_ignore_ascii_case("COMPLETING"))
+            .or_else(|| info.job_state.first())
             .cloned()
             .unwrap_or_else(|| "UNKNOWN".to_string());
 
@@ -486,10 +530,12 @@ impl SlurmRestClient {
             peak_memory_bytes: None,
             elapsed: None,
             node: info.nodes.clone().unwrap_or_default(),
+            first_started_at: None,
             started_at: None,
             ended_at: None,
             cpu_time: None,
             allocated: crate::slurm_cli::AllocatedResources::default(),
+            executions: None,
         }
     }
 
@@ -684,7 +730,7 @@ mod tests {
 
     /// The options of a job with no resources of its own: configuration only.
     fn options_of(config: &crate::executor::SlurmConfig) -> crate::job_options::JobOptions {
-        crate::job_options::compute(&std::collections::BTreeMap::new(), None, config)
+        crate::job_options::compute(&std::collections::BTreeMap::new(), None, None, config)
             .unwrap()
             .options
     }
@@ -702,6 +748,23 @@ mod tests {
     fn client_strips_trailing_slash() {
         let client = SlurmRestClient::new("http://localhost:6820/".into(), "testuser".into(), None);
         assert_eq!(client.base_url, "http://localhost:6820");
+    }
+
+    /// A job that is finishing comes back as its terminal state and
+    /// `COMPLETING`: it has not finished, and the batch script may still ask
+    /// for another execution (#72).
+    #[test]
+    fn a_completing_job_is_not_read_as_finished() {
+        let info = JobInfo {
+            job_id: 7,
+            job_state: vec!["TIMEOUT".into(), "COMPLETING".into()],
+            exit_code: None,
+            nodes: None,
+            array_job_id: None,
+            array_task_id: None,
+        };
+        let record = SlurmRestClient::job_info_to_sacct_record(&info);
+        assert_eq!(record.state, "COMPLETING");
     }
 
     #[test]

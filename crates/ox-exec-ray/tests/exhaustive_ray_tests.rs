@@ -18,6 +18,7 @@ use ox_exec_ray::*;
 
 fn test_job(id: &str, command: &str) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(id),
         rule: RuleName::from("test-rule"),
         wildcards: BTreeMap::new(),
@@ -1170,6 +1171,7 @@ async fn test_call_mode_with_params_env_vars() {
     executor.init().await.unwrap();
 
     let mut job = ConcreteJob {
+        resume: None,
         id: JobId::from("call-params"),
         rule: RuleName::from("test-rule"),
         wildcards: BTreeMap::new(),
@@ -1985,6 +1987,7 @@ fn test_call_mode_virtual_input_rejected() {
     use ox_exec_ray::call_mode::generate_wrapper;
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("virt-in"),
         rule: RuleName::from("test"),
         wildcards: BTreeMap::new(),
@@ -2030,6 +2033,7 @@ fn test_call_mode_virtual_output_rejected() {
     use ox_exec_ray::call_mode::generate_wrapper;
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("virt-out"),
         rule: RuleName::from("test"),
         wildcards: BTreeMap::new(),
@@ -2079,6 +2083,7 @@ fn test_call_mode_multiple_unnamed_inputs() {
     use ox_exec_ray::call_mode::generate_wrapper;
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("multi-in"),
         rule: RuleName::from("test"),
         wildcards: BTreeMap::new(),
@@ -2136,6 +2141,7 @@ fn test_call_mode_mixed_named_unnamed_inputs() {
     use ox_exec_ray::call_mode::generate_wrapper;
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("mixed-in"),
         rule: RuleName::from("test"),
         wildcards: BTreeMap::new(),
@@ -2193,6 +2199,7 @@ fn test_call_mode_no_inputs_no_outputs() {
     use ox_exec_ray::call_mode::generate_wrapper;
 
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("no-io"),
         rule: RuleName::from("test"),
         wildcards: BTreeMap::new(),

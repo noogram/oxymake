@@ -148,6 +148,7 @@ mod tests {
 
     fn make_rule(name: &str, inputs: &[&str], outputs: &[&str]) -> Rule {
         Rule {
+            resume: None,
             name: RuleName::from(name),
             priority: None,
             inputs: inputs

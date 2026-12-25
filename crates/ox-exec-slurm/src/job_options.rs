@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use ox_core::model::ResourceValue;
+use ox_core::model::{ResourceValue, Resume};
 
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
@@ -26,15 +26,19 @@ use crate::executor::SlurmConfig;
 pub struct SlurmDirective {
     /// The long option name, `--constraint` for instance.
     pub flag: String,
-    /// Its value, unquoted.
-    pub value: String,
+    /// Its value, unquoted, or `None` for an option that takes none
+    /// (`--requeue`).
+    pub value: Option<String>,
 }
 
 impl std::fmt::Display for SlurmDirective {
     /// The `#SBATCH` line, with the value quoted so `sbatch` reads it back
     /// unchanged. See [`quote`].
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "#SBATCH {}={}", self.flag, quote(&self.value))
+        match &self.value {
+            Some(value) => write!(f, "#SBATCH {}={}", self.flag, quote(value)),
+            None => write!(f, "#SBATCH {}", self.flag),
+        }
     }
 }
 
@@ -107,11 +111,60 @@ pub struct JobOptions {
     /// `nomultithread` can be expressed, so [`compute`] refuses another value
     /// when, and only when, the run submits through `slurmrestd`.
     pub hint: Option<String>,
+    /// `--requeue`, or `--no-requeue` for `false`: whether SLURM may put the
+    /// job back in its queue — after a node failure, a preemption, or a
+    /// `scontrol requeue` the job itself calls before its time limit.
+    pub requeue: Option<bool>,
+    /// `--open-mode`: `append`, so that an execution of a requeued job adds
+    /// to the log of the earlier ones instead of truncating it.
+    pub open_mode: Option<String>,
+    /// `--signal`: the notice a job is given before its time limit.
+    pub kill_warning: Option<KillWarning>,
     /// The options of `extra_flags` this module carries no field for, each
     /// with the words that follow it, written so `sbatch` reads them back
     /// unchanged. The script carries them; `slurmrestd` cannot be told about
     /// them, and the run says so once.
     pub unmapped_flags: Vec<String>,
+}
+
+/// `--signal=[{R|B}:]<signal>[@<seconds>]`: what is signalled, with what, and
+/// how long before the time limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillWarning {
+    /// `B:` — the batch shell alone, and not every process of the job. This
+    /// is what the job script's relay needs, which tells the programs that
+    /// have decided what to do with the signal (#72).
+    pub batch_only: bool,
+    /// `R:` — what `sbatch` documents as letting the job overlap a
+    /// reservation that has `MaxStartDelay`. It combines with `B:`, as `RB:`,
+    /// so it is a flag of its own and not the opposite of one, and its REST
+    /// name is `RESERVATION_JOB`, beside `BATCH_JOB`.
+    pub reservation: bool,
+    /// The signal, as `sbatch` spells it: `USR1`.
+    pub signal: String,
+    /// How long before the limit, in seconds. SLURM may send it up to a
+    /// minute earlier than asked.
+    pub delay_secs: Option<u64>,
+}
+
+impl KillWarning {
+    /// The value of `--signal`.
+    fn value(&self) -> String {
+        let mut flag = String::new();
+        if self.reservation {
+            flag.push('R');
+        }
+        if self.batch_only {
+            flag.push('B');
+        }
+        if !flag.is_empty() {
+            flag.push(':');
+        }
+        match self.delay_secs {
+            Some(secs) => format!("{flag}{}@{secs}", self.signal),
+            None => format!("{flag}{}", self.signal),
+        }
+    }
 }
 
 /// What [`compute`] found: the options, and the resource keys left over.
@@ -142,6 +195,7 @@ pub struct ComputedOptions {
 pub fn compute(
     resources: &BTreeMap<String, ResourceValue>,
     timeout: Option<Duration>,
+    resume: Option<Resume>,
     config: &SlurmConfig,
 ) -> Result<ComputedOptions, SlurmError> {
     let mut options = JobOptions {
@@ -241,8 +295,39 @@ pub fn compute(
         options.time_limit_minutes = Some((secs + secs / 10).div_ceil(60).max(1));
     }
 
+    // What a rule's `resume` needs, before `omit_flags` so that a site which
+    // drops one of them is an error rather than a job SLURM holds for hours.
+    if let Some(resume) = resume {
+        options.requeue = Some(true);
+        options.open_mode = Some("append".into());
+        options.kill_warning = Some(KillWarning {
+            batch_only: true,
+            reservation: options
+                .kill_warning
+                .as_ref()
+                .is_some_and(|warning| warning.reservation),
+            signal: "USR1".into(),
+            delay_secs: Some(resume.notice.as_secs()),
+        });
+    }
+
     for flag in &config.omit_flags {
         clear_option(&mut options, flag);
+    }
+    if resume.is_some() {
+        for (flag, missing) in [
+            ("--requeue", options.requeue.is_none()),
+            ("--open-mode", options.open_mode.is_none()),
+            ("--signal", options.kill_warning.is_none()),
+        ] {
+            if missing {
+                return Err(SlurmError::InvalidOption(format!(
+                    "[executor.slurm] omit_flags drops {flag}, which a rule that declares \
+                     `resume` needs: SLURM would never resume the job. Remove the entry, or \
+                     the rule's `resume`"
+                )));
+            }
+        }
     }
 
     // The hint is checked last: `slurmrestd` has no field for it, and
@@ -348,6 +433,18 @@ fn read_flags(entry: &str, options: &mut JobOptions) -> Result<(), SlurmError> {
         };
 
         if let Some(flag) = long_name(&name) {
+            // `--requeue` and `--no-requeue` take none, so the word after one
+            // of them is not its value.
+            if matches!(flag, "--requeue" | "--no-requeue") {
+                let origin = format!("[executor.slurm] extra_flags {entry:?}");
+                set_option(
+                    options,
+                    flag,
+                    inline.as_deref().unwrap_or_default(),
+                    &origin,
+                )?;
+                continue;
+            }
             let value = match inline {
                 Some(value) => value,
                 None => match words.get(i) {
@@ -404,6 +501,10 @@ fn long_name(name: &str) -> Option<&'static str> {
         "--gres" => "--gres",
         "--hint" => "--hint",
         "-t" | "--time" => "--time",
+        "--requeue" => "--requeue",
+        "--no-requeue" => "--no-requeue",
+        "--open-mode" => "--open-mode",
+        "--signal" => "--signal",
         _ => return None,
     })
 }
@@ -435,6 +536,10 @@ fn set_option(
         "--gpus" => options.gpus = Some(value.to_string()),
         "--gres" => options.gres = Some(value.to_string()),
         "--time" => options.time_limit_minutes = Some(time_minutes(value, origin)?),
+        "--requeue" => options.requeue = Some(true),
+        "--no-requeue" => options.requeue = Some(false),
+        "--open-mode" => options.open_mode = Some(open_mode(value, origin)?),
+        "--signal" => options.kill_warning = Some(kill_warning(value, origin)?),
         // Every value `sbatch` takes is written; `compute` refuses what
         // `slurmrestd` cannot be told, and only on that path.
         "--hint" => options.hint = Some(value.to_string()),
@@ -465,6 +570,10 @@ fn clear_option(options: &mut JobOptions, flag: &str) {
         "--gres" => options.gres = None,
         "--time" => options.time_limit_minutes = None,
         "--hint" => options.hint = None,
+        // Either spelling drops the option itself.
+        "--requeue" | "--no-requeue" => options.requeue = None,
+        "--open-mode" => options.open_mode = None,
+        "--signal" => options.kill_warning = None,
         _ => {}
     }
     options
@@ -540,46 +649,72 @@ pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
     Ok(mb as u64)
 }
 
-/// Read a SLURM time limit as minutes. The accepted spellings are those of
-/// `--time`: `minutes`, `minutes:seconds`, `hours:minutes:seconds`,
-/// `days-hours`, `days-hours:minutes` and `days-hours:minutes:seconds`.
-/// Seconds round up, as SLURM's own limit counts whole minutes.
+/// Read a SLURM time limit as minutes, through the one reader every command
+/// uses ([`ox_core::resource::time_limit_minutes`]), and name what asked for
+/// a value it refuses.
 pub fn time_minutes(value: &str, origin: &str) -> Result<u64, SlurmError> {
-    let text = value.trim();
-    let refuse = || {
+    ox_core::resource::time_limit_minutes(value).ok_or_else(|| {
         SlurmError::InvalidOption(format!(
             "{origin}: {value:?} is not a time limit SLURM reads \
              (90, 4:00, 2:00:00, 1-00:00:00, UNLIMITED)"
         ))
-    };
-    // No limit at all. `arg_set_time_limit` (`src/common/slurm_opt.c`) reads
-    // all three the same way, and turns a zero into INFINITE.
-    if text.eq_ignore_ascii_case("unlimited") || text.eq_ignore_ascii_case("infinite") {
-        return Ok(0);
-    }
-    let number = |s: &str| -> Result<u64, SlurmError> { s.parse::<u64>().map_err(|_| refuse()) };
+    })
+}
 
-    let (days, rest, dashed) = match text.split_once('-') {
-        Some((d, rest)) => (number(d)?, rest, true),
-        None => (0, text, false),
+/// Read `--open-mode`: `append` or `truncate`, the only two `sbatch` takes.
+fn open_mode(value: &str, origin: &str) -> Result<String, SlurmError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "append" | "a" => Ok("append".into()),
+        "truncate" | "t" => Ok("truncate".into()),
+        other => Err(SlurmError::InvalidOption(format!(
+            "{origin}: {other:?} is not an open mode SLURM reads (append, truncate)"
+        ))),
+    }
+}
+
+/// Read `--signal=[{R|B}:]<signal>[@<seconds>]` as `sbatch` documents it: an
+/// optional prefix of `R`, `B` or both, a signal by name or by number, and an
+/// optional delay in seconds.
+fn kill_warning(value: &str, origin: &str) -> Result<KillWarning, SlurmError> {
+    let refuse = || {
+        SlurmError::InvalidOption(format!(
+            "{origin}: {value:?} is not a signal SLURM reads (USR1, B:USR1@300, 10@60)"
+        ))
     };
-    let parts: Vec<&str> = rest.split(':').collect();
-    let (hours, minutes, seconds) = match (dashed, parts.as_slice()) {
-        // days-hours
-        (true, [h]) => (number(h)?, 0, 0),
-        // minutes
-        (false, [m]) => (0, number(m)?, 0),
-        // days-hours:minutes
-        (true, [h, m]) => (number(h)?, number(m)?, 0),
-        // minutes:seconds
-        (false, [m, s]) => (0, number(m)?, number(s)?),
-        (_, [h, m, s]) => (number(h)?, number(m)?, number(s)?),
-        _ => return Err(refuse()),
+    let text = value.trim();
+    let (mut batch_only, mut reservation) = (false, false);
+    let rest = match text.split_once(':') {
+        Some((prefix, rest)) => {
+            for flag in prefix.chars() {
+                match flag.to_ascii_uppercase() {
+                    'B' => batch_only = true,
+                    'R' => reservation = true,
+                    _ => return Err(refuse()),
+                }
+            }
+            rest
+        }
+        None => text,
     };
-    if seconds >= 60 && parts.len() > 1 {
+    let (signal, delay) = match rest.split_once('@') {
+        Some((signal, delay)) => (signal, Some(delay.parse::<u64>().map_err(|_| refuse())?)),
+        None => (rest, None),
+    };
+    if signal.is_empty() {
         return Err(refuse());
     }
-    Ok(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
+    if delay.is_some_and(|secs| secs > Resume::LONGEST_NOTICE_SECS) {
+        return Err(SlurmError::InvalidOption(format!(
+            "{origin}: {value:?} asks for a notice longer than the {} s SLURM takes",
+            Resume::LONGEST_NOTICE_SECS
+        )));
+    }
+    Ok(KillWarning {
+        batch_only,
+        reservation,
+        signal: signal.to_ascii_uppercase(),
+        delay_secs: delay,
+    })
 }
 
 /// Write `minutes` the way `--time` reads it back: `HH:MM:00`, or
@@ -656,57 +791,77 @@ impl JobOptions {
             gpus,
             gres,
             hint,
+            requeue,
+            open_mode,
+            kill_warning,
             unmapped_flags,
         } = self;
 
         let mut directives = Vec::new();
-        let mut push = |flag: &str, value: String| {
+        let mut push = |flag: &str, value: Option<String>| {
             directives.push(SlurmDirective {
                 flag: flag.to_string(),
                 value,
             });
         };
         if let Some(v) = partition {
-            push("--partition", v.clone());
+            push("--partition", Some(v.clone()));
         }
         if let Some(v) = account {
-            push("--account", v.clone());
+            push("--account", Some(v.clone()));
         }
         if let Some(v) = qos {
-            push("--qos", v.clone());
+            push("--qos", Some(v.clone()));
         }
         if let Some(v) = constraint {
-            push("--constraint", v.clone());
+            push("--constraint", Some(v.clone()));
         }
         if let Some(v) = nodes {
-            push("--nodes", v.clone());
+            push("--nodes", Some(v.clone()));
         }
         if let Some(v) = cpus_per_task {
-            push("--cpus-per-task", v.to_string());
+            push("--cpus-per-task", Some(v.to_string()));
         }
         if let Some(v) = tasks {
-            push("--ntasks", v.to_string());
+            push("--ntasks", Some(v.to_string()));
         }
         if let Some(v) = tasks_per_node {
-            push("--ntasks-per-node", v.to_string());
+            push("--ntasks-per-node", Some(v.to_string()));
         }
         if let Some(v) = memory_per_node_mb {
-            push("--mem", format!("{v}M"));
+            push("--mem", Some(format!("{v}M")));
         }
         if let Some(v) = memory_per_cpu_mb {
-            push("--mem-per-cpu", format!("{v}M"));
+            push("--mem-per-cpu", Some(format!("{v}M")));
         }
         if let Some(v) = gpus {
-            push("--gpus", v.clone());
+            push("--gpus", Some(v.clone()));
         }
         if let Some(v) = gres {
-            push("--gres", v.clone());
+            push("--gres", Some(v.clone()));
         }
         if let Some(v) = hint {
-            push("--hint", v.clone());
+            push("--hint", Some(v.clone()));
         }
         if let Some(v) = time_limit_minutes {
-            push("--time", time_directive(*v));
+            push("--time", Some(time_directive(*v)));
+        }
+        // What a rule's `resume` asks for (#72). `--requeue` takes no value.
+        if let Some(allowed) = requeue {
+            push(
+                if *allowed {
+                    "--requeue"
+                } else {
+                    "--no-requeue"
+                },
+                None,
+            );
+        }
+        if let Some(v) = open_mode {
+            push("--open-mode", Some(v.clone()));
+        }
+        if let Some(v) = kill_warning {
+            push("--signal", Some(v.value()));
         }
         // Not a directive of its own: an entry here names no option of this
         // struct, so `as_flags` writes it verbatim and nothing of the rule
@@ -733,6 +888,9 @@ impl JobOptions {
             gpus,
             gres,
             hint,
+            requeue,
+            open_mode,
+            kill_warning,
             // No field: the caller says so once per run (#70).
             unmapped_flags: _,
         } = self;
@@ -754,6 +912,27 @@ impl JobOptions {
             infinite: minutes == 0,
             number: minutes,
         });
+        // Read in SLURM 25.11's source for v0.0.44: `requeue`, `open_mode` as a
+        // list of flag names, and the three fields of `--signal`.
+        job.requeue = *requeue;
+        job.open_mode = open_mode
+            .as_deref()
+            .map(|mode| vec![mode.to_ascii_uppercase()]);
+        job.kill_warning_flags = kill_warning.as_ref().map(|warning| {
+            let mut flags = Vec::new();
+            if warning.batch_only {
+                flags.push("BATCH_JOB".to_string());
+            }
+            if warning.reservation {
+                flags.push("RESERVATION_JOB".to_string());
+            }
+            flags
+        });
+        job.kill_warning_signal = kill_warning.as_ref().map(|warning| warning.signal.clone());
+        job.kill_warning_delay = kill_warning
+            .as_ref()
+            .and_then(|warning| warning.delay_secs)
+            .map(crate::slurm_rest::Seconds::new);
         job.tres_per_job = gpus.as_deref().map(gpus_tres);
         job.tres_per_node = gres.as_deref().map(gres_tres);
         // `--hint=nomultithread` asks for one thread per core. No other
@@ -772,7 +951,10 @@ impl JobOptions {
         let mut flags: Vec<String> = self
             .directives()
             .iter()
-            .map(|d| format!("{}={}", d.flag, quote(&d.value)))
+            .map(|d| match &d.value {
+                Some(value) => format!("{}={}", d.flag, quote(value)),
+                None => d.flag.clone(),
+            })
             .collect();
         flags.extend(self.unmapped_flags.iter().cloned());
         flags
@@ -802,7 +984,7 @@ mod tests {
         pairs: &[(&str, ResourceValue)],
         config: &SlurmConfig,
     ) -> Result<ComputedOptions, SlurmError> {
-        compute(&resources(pairs), None, config)
+        compute(&resources(pairs), None, None, config)
     }
 
     #[test]
@@ -959,7 +1141,7 @@ mod tests {
             .into_iter()
             .find(|d| d.flag == "--time")
             .expect("a --time directive");
-        assert_eq!(directive.value, "UNLIMITED");
+        assert_eq!(directive.value.as_deref(), Some("UNLIMITED"));
         assert_eq!(directive.to_string(), "#SBATCH --time=UNLIMITED");
 
         let mut job = crate::slurm_rest::JobDescription::default();
@@ -1098,20 +1280,154 @@ mod tests {
     #[test]
     fn an_extra_flag_with_no_option_here_stays_in_the_script() {
         let config = SlurmConfig {
-            extra_flags: vec!["--exclusive".into(), "--no-requeue".into()],
+            extra_flags: vec!["--exclusive".into(), "--no-kill".into()],
             ..SlurmConfig::default()
         };
         let computed = options(&[], &config).unwrap();
         assert_eq!(
             computed.options.unmapped_flags,
-            vec!["--exclusive".to_string(), "--no-requeue".to_string()]
+            vec!["--exclusive".to_string(), "--no-kill".to_string()]
         );
         let flags = computed.options.as_flags();
         assert_eq!(
             flags,
-            vec!["--exclusive".to_string(), "--no-requeue".to_string()],
+            vec!["--exclusive".to_string(), "--no-kill".to_string()],
             "a verbatim entry keeps its spelling and gains no empty value"
         );
+    }
+
+    /// The three options a rule's `resume` needs are options this module
+    /// carries, so a site that spells one of them is read and not copied
+    /// through, and a rule that declares `resume` wins over it (#72).
+    #[test]
+    fn the_options_of_a_resume_are_read_from_extra_flags_and_the_rule_wins() {
+        let config = SlurmConfig {
+            extra_flags: vec![
+                "--no-requeue".into(),
+                "--open-mode truncate".into(),
+                "--signal=RB:TERM@120".into(),
+            ],
+            ..SlurmConfig::default()
+        };
+        let site = options(&[], &config).unwrap().options;
+        assert!(site.unmapped_flags.is_empty(), "{:?}", site.unmapped_flags);
+        assert_eq!(site.requeue, Some(false));
+        assert_eq!(site.open_mode.as_deref(), Some("truncate"));
+        assert_eq!(
+            site.kill_warning,
+            Some(KillWarning {
+                batch_only: true,
+                reservation: true,
+                signal: "TERM".into(),
+                delay_secs: Some(120),
+            })
+        );
+        assert!(
+            site.as_flags()
+                .contains(&"--signal=RB:TERM@120".to_string())
+        );
+
+        let resume = Resume {
+            attempts: 4,
+            notice: Duration::from_secs(300),
+        };
+        let ruled = compute(
+            &resources(&[("time", ResourceValue::Str("2:00:00".into()))]),
+            None,
+            Some(resume),
+            &config,
+        )
+        .unwrap()
+        .options;
+        assert_eq!(ruled.requeue, Some(true));
+        assert_eq!(ruled.open_mode.as_deref(), Some("append"));
+        assert_eq!(
+            ruled.kill_warning,
+            Some(KillWarning {
+                batch_only: true,
+                // The site's own `R:` is kept: it is not ours to drop.
+                reservation: true,
+                signal: "USR1".into(),
+                delay_secs: Some(300),
+            })
+        );
+        let flags = ruled.as_flags();
+        assert!(flags.contains(&"--requeue".to_string()), "{flags:?}");
+        assert!(
+            flags.contains(&"--open-mode=append".to_string()),
+            "{flags:?}"
+        );
+        assert!(
+            flags.contains(&"--signal=RB:USR1@300".to_string()),
+            "{flags:?}"
+        );
+    }
+
+    /// A `slurmrestd` submission carries the same three options as the script,
+    /// in the fields the REST schema gives them (#72).
+    #[test]
+    fn a_resume_reaches_slurmrestd_as_its_own_fields() {
+        let options = compute(
+            &resources(&[("time", ResourceValue::Str("20:00:00".into()))]),
+            None,
+            Some(Resume {
+                attempts: 10,
+                notice: Resume::DEFAULT_NOTICE,
+            }),
+            &SlurmConfig::default(),
+        )
+        .unwrap()
+        .options;
+        let mut job = crate::slurm_rest::JobDescription::default();
+        options.apply(&mut job);
+
+        assert_eq!(job.requeue, Some(true));
+        assert_eq!(
+            job.open_mode.as_deref(),
+            Some(["APPEND".to_string()].as_slice())
+        );
+        assert_eq!(
+            job.kill_warning_flags.as_deref(),
+            Some(["BATCH_JOB".to_string()].as_slice())
+        );
+        assert_eq!(job.kill_warning_signal.as_deref(), Some("USR1"));
+        let delay = job
+            .kill_warning_delay
+            .as_ref()
+            .expect("the notice has a delay");
+        assert_eq!(
+            (delay.set, delay.infinite, delay.number),
+            (true, false, 300)
+        );
+
+        let body = serde_json::to_value(&job).unwrap();
+        assert_eq!(body["requeue"], serde_json::json!(true));
+        assert_eq!(body["open_mode"], serde_json::json!(["APPEND"]));
+        assert_eq!(body["kill_warning_flags"], serde_json::json!(["BATCH_JOB"]));
+        assert_eq!(body["kill_warning_signal"], serde_json::json!("USR1"));
+        assert_eq!(body["kill_warning_delay"]["number"], serde_json::json!(300));
+    }
+
+    /// A site that drops one of them makes a `resume` rule impossible, and
+    /// says so by name rather than submit a job SLURM would never resume.
+    #[test]
+    fn omitting_an_option_a_resume_needs_is_refused_by_name() {
+        let config = SlurmConfig {
+            omit_flags: vec!["--requeue".into()],
+            ..SlurmConfig::default()
+        };
+        let error = compute(
+            &resources(&[("time", ResourceValue::Str("2:00:00".into()))]),
+            None,
+            Some(Resume {
+                attempts: 2,
+                notice: Duration::from_secs(60),
+            }),
+            &config,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("omit_flags drops --requeue"), "{error}");
     }
 
     #[test]
@@ -1237,7 +1553,7 @@ mod tests {
         assert_eq!(
             SlurmDirective {
                 flag: "--constraint".into(),
-                value: "a b".into(),
+                value: Some("a b".into()),
             }
             .to_string(),
             "#SBATCH --constraint=\"a b\""
@@ -1275,6 +1591,7 @@ mod tests {
         let computed = compute(
             &BTreeMap::new(),
             Some(Duration::from_secs(3600)),
+            None,
             &SlurmConfig::default(),
         )
         .unwrap();
@@ -1282,6 +1599,7 @@ mod tests {
         let computed = compute(
             &resources(&[("time", ResourceValue::Str("2:00:00".into()))]),
             Some(Duration::from_secs(60)),
+            None,
             &SlurmConfig::default(),
         )
         .unwrap();

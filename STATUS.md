@@ -105,6 +105,10 @@ selector.
   allocation was held; `null` means the source did not report them, never
   zero. A site's own accounting stays the reference. History schema version
   stays at 1 (additive fields).
+- What `resume` adds to the JSON of four commands: `attempt` in
+  `ox status --json --units`, `executions` in `ox history --run-id ID --json`,
+  and `resume`, the worst case of a rule, in `ox plan --json` and in the
+  `dry_run_job` event. The fields are additive: no schema version changes.
 - `ox run --resource-budget KEY=VALUE` enables per-run local admission with
   repeatable, comma-separated capacities. It validates the selected DAG even
   when all jobs are cached; in mixed SLURM runs only selected local jobs
@@ -171,6 +175,9 @@ bump and a `CHANGELOG.md` entry:
   process asks SLURM, added with #70.
 - `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
   keys, added with #70.
+- `resume` (`attempts`, `notice`) in a rule — how many executions a SLURM job
+  may use when it reaches its time limit, added with #72. Every other executor
+  ignores it.
 - Schema-2 `[resource_classes.NAME]` and rule-level `resource_class` — named
   resource bundles resolved across the include graph.
 - Root-level `[env]` and rule-level `env` tables — declared job environment
@@ -222,7 +229,7 @@ The state database is an **internal artifact** of the `ox` process. It
 holds run history, job status, and cache validation metadata. Users
 should not query it directly.
 
-- Schema version: `LATEST_VERSION = 14` (see
+- Schema version: `LATEST_VERSION = 15` (see
   `crates/ox-state/src/migration.rs`).
 - Migrations: forward-only, transactional, run on open.
 - **Public contract:** *opening a state DB written by an older `ox`
@@ -240,7 +247,7 @@ should not query it directly.
 - Table names, column names, indexes, triggers — all internal. Tools
   that parse `state.db` outside of `ox` will break and we will not
   treat that as a regression.
-- The current schema version (`13`) will keep climbing.
+- The current schema version (`15`) will keep climbing.
 
 ---
 
@@ -467,6 +474,8 @@ canonical list lives in `docs/format/env-vars.md`.
 
 ### Unstable
 
+- `OX_ATTEMPT` — which execution of the job this is, counting from 1. Set on
+  SLURM for a rule that declares `resume`.
 - `OX_SESSION_LEASE_SECS` — lease (seconds) of an `ox run` session's job
   claims before a peer may reclaim them (ADR-012); default 90.
 - `OX_SQLITE_JOURNAL` — forces the SQLite journal of `state.db` and

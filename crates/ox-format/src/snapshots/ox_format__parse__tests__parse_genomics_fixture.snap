@@ -1,6 +1,6 @@
 ---
 source: crates/ox-format/src/parse.rs
-assertion_line: 1818
+assertion_line: 2058
 expression: wf
 ---
 Workflow {
@@ -72,6 +72,7 @@ Workflow {
             },
             benchmark: None,
             retries: None,
+            resume: None,
             params: {},
             param_files: [],
             shell_executable: None,
@@ -131,6 +132,7 @@ Workflow {
             },
             benchmark: None,
             retries: None,
+            resume: None,
             params: {},
             param_files: [],
             shell_executable: None,
@@ -197,6 +199,7 @@ Workflow {
             },
             benchmark: None,
             retries: None,
+            resume: None,
             params: {},
             param_files: [],
             shell_executable: None,
@@ -263,6 +266,7 @@ Workflow {
             },
             benchmark: None,
             retries: None,
+            resume: None,
             params: {},
             param_files: [],
             shell_executable: None,

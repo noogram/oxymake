@@ -143,6 +143,7 @@ mod tests {
             wc.insert(k.to_string(), v.to_string());
         }
         ConcreteJob {
+            resume: None,
             id: JobId::from(id),
             rule: RuleName::from(rule),
             wildcards: wc,
