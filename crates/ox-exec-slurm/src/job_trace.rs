@@ -25,6 +25,10 @@ const SCRIPT: &str = "job.sh";
 /// Written by the job: a header line, then one `size mtime path` line per file.
 const STARTED: &str = "started";
 const ENDED: &str = "ended";
+/// The number of the execution running now, written by a job whose rule
+/// declares `resume` (#72). `sacct` and `squeue` do not report it, and a job
+/// requeued by SLURM alone counts too, so the job itself says.
+pub(crate) const ATTEMPT: &str = "attempt";
 
 /// Last line of the script, before the identity of what the job computes.
 const DEFINITION: &str = "# ox-definition: ";
@@ -156,7 +160,7 @@ fn inputs_of(job: &ConcreteJob) -> Vec<&Path> {
         .collect()
 }
 
-fn outputs_of(job: &ConcreteJob) -> Vec<&Path> {
+pub(crate) fn outputs_of(job: &ConcreteJob) -> Vec<&Path> {
     job.outputs
         .iter()
         .filter_map(|output| file(&output.reference))
@@ -298,7 +302,7 @@ mv -f "$ox_dir/{ENDED}.part" "$ox_dir/{ENDED}" 2> /dev/null || true
     )
 }
 
-fn quoted(paths: &[&Path]) -> String {
+pub(crate) fn quoted(paths: &[&Path]) -> String {
     paths
         .iter()
         .map(|path| shell_quote(&path.to_string_lossy()))

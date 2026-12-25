@@ -1058,6 +1058,62 @@ Two things to know before a campaign relies on this:
 The search reads `/proc`, which every Linux compute node has. On a host without
 one the signal reaches the command's own shell and goes no further.
 
+### Resuming after the time limit
+
+A rule whose work needs more hours than one allocation allows says how many
+executions the job may use:
+
+```toml
+[rule.train]
+output = ["model.pt"]
+resources = { time = "20:00:00", gpus = 8 }
+resume = { attempts = 10, notice = "5m" }
+shell = "python train.py --checkpoint ckpt/"
+```
+
+`attempts` counts the first execution, so this job may use ten executions of
+twenty hours: 200 h, and no more. `notice` is how long before each limit the
+command is told, through the SIGUSR1 the section above describes; five minutes
+by default. See [the format reference](../reference/format.md#resuming-after-a-time-limit)
+for what the two values refuse.
+
+What the script does, each execution:
+
+1. exports `OX_ATTEMPT` — 1, 2, … — and stops at its first line if SLURM
+   requeued the job past `attempts`;
+2. runs the command, passing the notice to the program as any other signal;
+3. once the command has ended, **if the notice was given**, decides whether the
+   work is finished.
+
+The work is **unfinished** when the command's exit code is not zero **or** a
+declared output is missing. So a program that caught the notice, wrote its
+checkpoint and exited 0 without producing `model.pt` is resumed — `resume`
+decides, not the
+[output check](#what-a-job-leaves-in-its-directory). Without `resume` that
+same program ends as failed, which is what it should be: nothing is going to
+produce the file.
+
+Unfinished, with an attempt left, the script calls `scontrol requeue` and waits
+for SLURM to stop it. It records **nothing**: the job has not ended, so `ox`
+still sees it as queued, with the inputs recorded by its first execution, the
+outputs and checkpoints the earlier ones wrote, and one log — the directives
+carry `--open-mode=append`. A requeue SLURM refuses is a failure, and the log
+says which call failed.
+
+Unfinished, with no attempt left, the job fails whatever the command's exit
+code, and the log says
+`ox: time limit reached, 10 attempts of 10 used`.
+
+A command that does not handle SIGUSR1 at all is **stopped** by it and starts
+again from its last checkpoint. That is the documented default, not an error:
+the relay sends the notice only to a program that decided what to do with the
+signal, and a program that decided nothing is killed by it.
+
+Three things `resume` does not do: it is not retries of an ordinary failure
+(one before the notice fails at once, as always), it chooses no checkpoint
+format, and it does not apply to a job array yet (#75) — a run that would need
+both is refused by name.
+
 ## Shared Filesystem Constraint
 
 Job scripts, inputs and outputs must live on a filesystem visible to both the

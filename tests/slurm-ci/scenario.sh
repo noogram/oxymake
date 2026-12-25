@@ -810,6 +810,82 @@ else
     told_once "$UVSIGDIR" signal-uv "$uv_sig_job"
 fi
 
+say "resume: a job of one minute that needs two executions, and its dependent"
+# The program finishes nothing on its first execution: it waits for the notice,
+# writes a checkpoint and exits 0 without its declared output. `resume` is what
+# decides there, so SLURM runs the job again; the second execution finds the
+# checkpoint and writes the output at once.
+RESDIR=$WORK/resume
+project "$RESDIR"
+cat > "$RESDIR/step.py" <<'PY'
+import os, signal, sys, time
+
+attempt = int(os.environ.get('OX_ATTEMPT', '0'))
+open('attempts.txt', 'a').write('%d\n' % attempt)
+if os.path.exists('state.txt'):
+    open(sys.argv[1], 'w').write('done at attempt %d\n' % attempt)
+    sys.exit(0)
+
+seen = 0
+
+
+def got(*_):
+    global seen
+    seen = 1
+
+
+signal.signal(signal.SIGUSR1, got)
+end = time.time() + 120
+while time.time() < end and not seen:
+    time.sleep(0.2)
+open('state.txt', 'w').write('checkpoint\n')
+sys.exit(0)
+PY
+cat >> "$RESDIR/Oxymakefile.toml" <<'TOML'
+[rule.long]
+output = ["done.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:01:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 step.py {output}
+"""
+
+[rule.after]
+input = ["done.txt"]
+output = ["after.txt"]
+shell = "cp {input} {output}"
+TOML
+res_before=$(next_id)
+(cd "$RESDIR" && "$OX" run --executor slurm > run.log 2>&1)
+res_job=$(job_named "$res_before" long || true)
+res_dep=$(job_named "$res_before" after || true)
+
+if [ -z "$res_job" ]; then
+    for name in resume-two-executions resume-one-job resume-dependent-ran; do
+        ko "$name" "nothing was submitted: $(tail -3 "$RESDIR/run.log" | tr '\n' ' ')"
+    done
+else
+    # Two executions of up to a minute, plus the queue: 600 s is generous.
+    until_true 600 is_over "$res_job" || echo "   job $res_job had not ended after 600 s"
+    [ -n "$res_dep" ] && { until_true 300 is_over "$res_dep" || true; }
+    attempts=$(tr -d ' \n' < "$RESDIR/attempts.txt" 2> /dev/null || true)
+    case "$attempts" in
+        12) ok resume-two-executions ;;
+        *) ko resume-two-executions "the program recorded attempts '${attempts:-none}', not '12' (state $(state_of "$res_job" || echo unknown))" ;;
+    esac
+    # One submission, however many executions it took.
+    if [ "$(job_named "$res_before" long | wc -l | tr -d ' ')" = 1 ]; then
+        ok resume-one-job
+    else
+        ko resume-one-job "the rule was submitted more than once"
+    fi
+    if [ -s "$RESDIR/after.txt" ]; then
+        ok resume-dependent-ran
+    else
+        ko resume-dependent-ran "the dependent produced nothing (job ${res_dep:-none}, state $(state_of "${res_dep:-0}" || echo unknown))"
+    fi
+fi
+
 # =================================================================================
 # 8. The same work through slurmrestd.
 # =================================================================================

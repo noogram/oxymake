@@ -74,6 +74,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A rule can say how many executions a SLURM job may use, so that work longer
+  than one allocation resumes instead of being lost.**
+  `resume = { attempts = 10, notice = "5m" }` beside a `time` resource bounds
+  the hours one job may use — ten executions of twenty hours, and no more — and
+  asks SLURM to tell the command five minutes before each limit. The directives
+  carry `--requeue`, `--open-mode=append` and `--signal=B:USR1@300`, and a
+  `slurmrestd` submission carries their REST fields. Each execution is given
+  `OX_ATTEMPT`; once the notice has been received and the command has ended,
+  the work is unfinished when the exit code is not zero or a declared output
+  is missing, and then the script calls `scontrol requeue` and records
+  nothing, so the job keeps its first inputs record, its outputs, its
+  checkpoints and one log. With no attempt left it fails, whatever the
+  command's exit code, and says `ox: time limit reached, 10 attempts of 10
+  used`. `resume` is not part of the cache key, and only SLURM acts on it
+  (#72).
 - **`ox run --executor slurm` prepares the environment a rule declares, before
   the first submission.** Compute nodes on many sites, Jean Zay among them,
   have no internet access, while the submitting host has one and shares the

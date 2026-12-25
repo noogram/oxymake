@@ -810,6 +810,7 @@ impl JobGraph {
 /// with default settings, and a no-op shell command.
 pub fn make_test_job(name: &str, inputs: &[&str], outputs: &[&str]) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(name),
         rule: RuleName::from(name),
         wildcards: BTreeMap::new(),

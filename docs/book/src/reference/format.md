@@ -114,6 +114,7 @@ shell = "python process.py {input} {output}"
 | `params` | Table | No | Rule-specific parameters |
 | `clean_outputs` | String | No | `always` (default), `on-failure`, `never`; see Output cleanup below |
 | `cache_platform` | String | No | `exact` (default), `any`; see Cross-platform cache reuse below |
+| `resume` | Table | No | `{ attempts = 10, notice = "5m" }`: how many executions a job may use on SLURM, and how long before its time limit the command is told; see [Resuming after a time limit](#resuming-after-a-time-limit) |
 
 `environment` selects a software backend; `env` declares environment
 variables. The names are intentionally distinct and have no third alias.
@@ -131,6 +132,43 @@ output = [{ path = "a", materialize = "always" }]
 shell = "touch a"
 ```
 <!-- schema2-materialize-example-end -->
+
+### Resuming after a time limit
+
+A job that needs more hours than one SLURM allocation allows declares how many
+executions it may use:
+
+```toml
+[rule.train]
+output = ["model.pt"]
+resources = { time = "20:00:00", gpus = 8 }
+resume = { attempts = 10, notice = "5m" }
+shell = "python train.py --checkpoint ckpt/"
+```
+
+| Key | Type | Required | Description |
+|-----|------|----------|-------------|
+| `attempts` | Integer | Yes | How many executions of the job in all, the first one included. At least 2. With `time`, this is what bounds the hours one job may use: `attempts × time`. |
+| `notice` | Duration | No | How long before the time limit the command is told, through SIGUSR1. Default `5m`, at most 65535 s (SLURM's own limit). |
+
+`resume` is not part of the cache key: adding it, or changing it, does not
+invalidate a result already in the cache.
+
+Each execution is given `OX_ATTEMPT`, counting from 1. A command that handles
+the notice writes a checkpoint and exits; the next execution reads it back.
+What the command does with the notice is the command's own business — OxyMake
+chooses no checkpoint format and writes none.
+
+Four mistakes stop the run before it submits anything:
+
+- `attempts` below 2 — one execution is not a resume.
+- no `time` resource on the rule — nothing would ever send the notice.
+- `notice` as long as the time limit, or longer — the command would be told
+  before it started, or never.
+- `notice` above 65535 s.
+
+Only SLURM acts on `resume`. The local and Ray routes ignore it: they have no
+time limit of their own to resume from.
 
 ### Cross-platform cache reuse
 

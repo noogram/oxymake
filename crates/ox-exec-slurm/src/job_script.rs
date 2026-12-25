@@ -67,6 +67,7 @@ pub fn generate(
     let wrapped = wrap(&resolve_command(job)?, job)?;
     script.push_str("# --- Environment setup ---\n");
     script.push_str("set -euo pipefail\n");
+    script.push_str(&attempt(job, &job_dir));
     // The rule's variables first, as for a local run: they may name the
     // directory its environments are in (`CONDA_ENVS_DIRS`), or the one the
     // tool itself is in (`PATH`).
@@ -100,8 +101,14 @@ pub fn generate(
     script.push('\n');
 
     script.push_str("# --- Execute command ---\n");
-    script.push_str(&run_command(&wrapped.command));
+    script.push_str(&run_command(&wrapped.command, job.resume.is_some()));
     script.push('\n');
+
+    if let Some(resume) = job.resume {
+        script.push_str("# --- Resume after the time limit ---\n");
+        script.push_str(&resume_or_end(job, resume));
+        script.push('\n');
+    }
 
     script.push_str("# --- Record the outputs for ox ---\n");
     script.push_str(&job_trace::record_end(job));
@@ -137,16 +144,22 @@ const SIGNAL_RELAY: &str = include_str!("signal_relay.sh");
 ///
 /// Nothing is recorded while a program the relay signalled is still alive: a
 /// wrong guess may cost a status, never a checkpoint.
-fn run_command(command: &str) -> String {
+fn run_command(command: &str, notice: bool) -> String {
     let mut script = String::with_capacity(SIGNAL_RELAY.len() + command.len() + 512);
     script.push_str(SIGNAL_RELAY);
     script.push_str("(\ntrap - INT QUIT\ntrap 'exit 143' TERM\n");
     script.push_str(command);
     script.push_str(TAIL);
+    if notice {
+        // The same relay, and a note that the notice before the time limit is
+        // what ended this execution (#72).
+        script.push_str("ox_notice=\ntrap 'ox_notice=1; ox_signal USR1' USR1\n");
+    }
+    script.push_str(WAIT);
     script
 }
 
-/// The end of the command section, after the subshell holding the command.
+/// The traps of the command section, after the subshell holding the command.
 const TAIL: &str = r#"
 ) <&0 &
 ox_command=$!
@@ -154,7 +167,10 @@ for ox_signal in HUP INT QUIT USR1 USR2; do
     trap "ox_signal $ox_signal" "$ox_signal"
 done
 trap : TERM
-while :; do
+"#;
+
+/// Waiting for the command, and then for the programs the relay told.
+const WAIT: &str = r#"while :; do
     ox_status=0
     wait "$ox_command" || ox_status=$?
     # A trapped signal interrupts wait while the command still runs.
@@ -163,6 +179,102 @@ done
 # A program that was told may outlive the shell that ran it.
 while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
 "#;
+
+/// The number of this execution, exported for the command, and the refusal
+/// of an execution past the cap.
+///
+/// SLURM counts the restarts of a job in `SLURM_RESTART_COUNT`, and it
+/// requeues a job of its own accord after a node failure or a preemption, so
+/// an execution beyond what the rule allows is possible and is not this
+/// script's to run: it stops at its first line rather than spend the hours.
+fn attempt(job: &ConcreteJob, job_dir: &Path) -> String {
+    let Some(resume) = job.resume else {
+        return String::new();
+    };
+    let attempts = resume.attempts;
+    let dir = shell_quote(&job_dir.display().to_string());
+    let record = job_trace::ATTEMPT;
+    format!(
+        r#"export OX_ATTEMPT=$((${{SLURM_RESTART_COUNT:-0}} + 1))
+if [ "$OX_ATTEMPT" -gt {attempts} ]; then
+    echo "ox: attempt $OX_ATTEMPT of {attempts}: this job has used every attempt its rule allows" >&2
+    exit 1
+fi
+ox_attempt={dir}/{record}
+printf '%s\n' "$OX_ATTEMPT" > "$ox_attempt.part" 2> /dev/null || true
+mv -f "$ox_attempt.part" "$ox_attempt" 2> /dev/null || true
+"#
+    )
+}
+
+/// What the script does once the command has ended and it was given the
+/// notice before the time limit: ask SLURM for another execution, or fail
+/// because the rule allows no more.
+///
+/// The work is unfinished when the command's exit code is not zero or a
+/// declared output is missing — so a program that caught the notice, wrote
+/// its checkpoint and exited 0 without its output is resumed, not failed for
+/// the missing output. With no attempt left the job fails, whatever the
+/// command's own exit code, and the log says so.
+///
+/// A requeued job records nothing: it has not ended, and its `started` and
+/// its outputs are what the next execution resumes from.
+fn resume_or_end(job: &ConcreteJob, resume: ox_core::model::Resume) -> String {
+    let attempts = resume.attempts;
+    // The very list `record_end` checks, so that the two never disagree
+    // about which output is missing.
+    let outputs = job_trace::quoted(&job_trace::outputs_of(job));
+    let missing = if outputs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"    for ox_output in {outputs}; do
+        # Reading the directory makes an NFS client look for the file again.
+        [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
+        [ -e "$ox_output" ] || ox_unfinished=1
+    done
+"#
+        )
+    };
+    format!(
+        r#"if [ -n "${{ox_notice:-}}" ]; then
+    ox_unfinished=
+    [ "$ox_status" -eq 0 ] || ox_unfinished=1
+{missing}    if [ -n "$ox_unfinished" ]; then
+        if [ "$OX_ATTEMPT" -lt {attempts} ]; then
+            # One task of an array has SLURM_JOB_ID equal to
+            # SLURM_ARRAY_JOB_ID, and requeueing that number requeues every
+            # task of the array.
+            if [ -n "${{SLURM_ARRAY_TASK_ID:-}}" ]; then
+                ox_job="${{SLURM_ARRAY_JOB_ID:-${{SLURM_JOB_ID:-}}}}_${{SLURM_ARRAY_TASK_ID}}"
+            else
+                ox_job="${{SLURM_JOB_ID:-}}"
+            fi
+            echo "ox: time limit reached after attempt $OX_ATTEMPT of {attempts}, asking SLURM to run this job again"
+            if scontrol requeue "$ox_job"; then
+                # SLURM stops this script a moment after the call. Nothing is
+                # recorded: the job has not ended, and the next execution
+                # resumes from what this one left.
+                ox_waited=0
+                while [ "$ox_waited" -lt 300 ]; do
+                    sleep 5
+                    ox_waited=$((ox_waited + 5))
+                done
+                echo "ox: SLURM took the requeue but did not stop this script" >&2
+            else
+                echo "ox: scontrol requeue $ox_job failed: this job will not be resumed" >&2
+            fi
+        else
+            echo "ox: time limit reached, {attempts} attempts of {attempts} used" >&2
+        fi
+        # A job nothing will resume has ended, and it failed: a record is what
+        # keeps `ox status` from waiting for an execution that never comes.
+        [ "$ox_status" -ne 0 ] || ox_status=1
+    fi
+fi
+"#
+    )
+}
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8 character.
 /// Rule names are user input and may be non-ASCII; a raw byte slice panics
@@ -209,7 +321,7 @@ fn write_directive(script: &mut String, flag: &str, value: &str) {
 /// Whatever [`job_options::compute`] refuses: a conflict between two
 /// resources, a value it cannot read, or a `hint` `slurmrestd` cannot carry.
 pub fn options(job: &ConcreteJob, config: &SlurmConfig) -> Result<JobOptions, SlurmError> {
-    Ok(job_options::compute(&job.resources, job.timeout, config)?.options)
+    Ok(job_options::compute(&job.resources, job.timeout, job.resume, config)?.options)
 }
 
 /// Resolve the job's `ExecutionBlock` into a shell command string.
@@ -262,6 +374,17 @@ pub fn generate_array(
 
     // Use the first job as a template for shared properties (resources, env, etc.).
     let template = &spec.jobs[0];
+    // A task of an array runs through `eval`, with neither the relay that
+    // carries the notice to the program nor the tail that requeues the task,
+    // and `scontrol requeue` of an array's own ID requeues every task of it
+    // (`job_requeue2`, `job_mgr.c`). Issue #75 is where the two meet.
+    if template.resume.is_some() {
+        return Err(SlurmError::SubmitFailed(format!(
+            "rule '{}' declares `resume`, which a job array does not carry yet (#75); \
+             set job_array.enabled = false for this run",
+            spec.rule
+        )));
+    }
 
     let mut script = String::with_capacity(4096);
 
@@ -451,6 +574,7 @@ mod tests {
 
     fn test_job(id: &str, command: &str) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from(id),
             rule: RuleName::from("test_rule"),
             wildcards: BTreeMap::new(),
@@ -549,6 +673,25 @@ mod tests {
 
     impl ScriptRun {
         async fn prepare(command: &str, inputs: &[&str], outputs: &[&str]) -> Self {
+            Self::prepare_with(command, inputs, outputs, None).await
+        }
+
+        /// The same, for a rule that declares `resume` (#72), with `attempts`
+        /// executions and the shortest notice a one-minute limit allows.
+        async fn prepare_resume(command: &str, outputs: &[&str], attempts: u32) -> Self {
+            let resume = Resume {
+                attempts,
+                notice: Duration::from_secs(30),
+            };
+            Self::prepare_with(command, &[], outputs, Some(resume)).await
+        }
+
+        async fn prepare_with(
+            command: &str,
+            inputs: &[&str],
+            outputs: &[&str],
+            resume: Option<Resume>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let absolute = |name: &&str| dir.path().join(name).display().to_string();
             let inputs: Vec<String> = inputs.iter().map(absolute).collect();
@@ -561,6 +704,11 @@ mod tests {
             job.execution = ExecutionBlock::Shell {
                 command: command.into(),
             };
+            job.resume = resume;
+            if resume.is_some() {
+                job.resources
+                    .insert("time".into(), ResourceValue::Str("0:01:00".into()));
+            }
             let staging = dir.path().join("it's staging");
             let script = generate(&job, &test_config(), &staging, &[], dir.path()).unwrap();
             let trace = JobTrace::new(staging.join("work"));
@@ -586,6 +734,265 @@ mod tests {
         fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
+
+        /// A record the job writes in its own directory.
+        fn record(&self, name: &str) -> PathBuf {
+            self.dir.path().join("it's staging").join("work").join(name)
+        }
+
+        /// How SLURM's own `scontrol` behaves once it has taken a requeue: it
+        /// says nothing, and the controller kills the batch script a moment
+        /// later. `refuse` plays a controller that says no.
+        fn scontrol_stub(&self, refuse: bool) {
+            let bin = self.path("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = bin.join("scontrol");
+            let calls = self.path("scontrol.log").display().to_string();
+            let answer = if refuse {
+                "exit 1"
+            } else {
+                // SIGKILL, as the controller sends it: the script has no say.
+                "kill -KILL \"$PPID\"\nsleep 30"
+            };
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"$*\" >> '{calls}'\n{answer}\n"),
+            )
+            .unwrap();
+            let mut mode = std::fs::metadata(&script).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+            std::fs::set_permissions(&script, mode).unwrap();
+        }
+
+        /// Run the script with `env` on top and the stub on its `PATH`, send
+        /// it SIGUSR1 once the command is waiting for one, and answer with its
+        /// exit code — `None` when a signal ended it, as SLURM ends a script
+        /// it has requeued.
+        fn run_with_notice(&self, env: &[(&str, &str)], notice: bool) -> Option<i32> {
+            let log = std::fs::File::create(self.path("job.log")).unwrap();
+            let mut command = self.command();
+            for (name, value) in env {
+                command.env(name, value);
+            }
+            command
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        self.path("bin").display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .stderr(Stdio::from(log.try_clone().unwrap()))
+                .stdout(Stdio::from(log));
+            let mut child = command.spawn().unwrap();
+            if notice {
+                // `ready` says the command has its trap in place: a notice
+                // sent to a command that is still starting proves nothing.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !self.path("ready").exists() {
+                    assert!(Instant::now() < deadline, "the command never started");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(
+                    std::process::Command::new("kill")
+                        .args(["-USR1", &child.id().to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            child.wait().unwrap().code()
+        }
+
+        /// What the script wrote to its log.
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.path("job.log")).unwrap_or_default()
+        }
+    }
+
+    /// A command that waits for the notice, then runs `after`. It writes
+    /// `ready` as soon as its trap is in place.
+    fn waits_for_the_notice(after: &str) -> String {
+        format!("trap '{after}' USR1\ntouch ready\nsleep 60 &\nwait\n")
+    }
+
+    #[tokio::test]
+    async fn a_command_that_handles_the_notice_and_finishes_is_not_requeued() {
+        let run = ScriptRun::prepare_resume(
+            &waits_for_the_notice("echo done > out.txt; exit 0"),
+            &["out.txt"],
+            3,
+        )
+        .await;
+        run.scontrol_stub(false);
+
+        assert_eq!(
+            run.run_with_notice(&[("SLURM_JOB_ID", "4242")], true),
+            Some(0),
+            "{}",
+            run.log()
+        );
+        assert!(
+            !run.path("scontrol.log").exists(),
+            "SLURM was asked to requeue a job that finished"
+        );
+        let end = run.trace.end().expect("the job recorded its end");
+        assert_eq!(end.exit_code, 0);
+        assert_eq!(
+            std::fs::read_to_string(run.record("attempt")).unwrap(),
+            "1\n"
+        );
+    }
+
+    /// The operator's question of #73: for a job whose rule says `resume`, the
+    /// missing output does not decide — `resume` does.
+    #[tokio::test]
+    async fn a_command_that_checkpoints_without_its_output_is_requeued() {
+        let run = ScriptRun::prepare_resume(
+            &waits_for_the_notice("echo state > ckpt; exit 0"),
+            &["out.txt"],
+            3,
+        )
+        .await;
+        run.scontrol_stub(false);
+
+        // SLURM kills the script once it has taken the requeue.
+        assert_eq!(
+            run.run_with_notice(&[("SLURM_JOB_ID", "4242")], true),
+            None,
+            "{}",
+            run.log()
+        );
+        assert_eq!(
+            std::fs::read_to_string(run.path("scontrol.log")).unwrap(),
+            "requeue 4242\n"
+        );
+        assert_eq!(run.trace.end(), None, "a requeued job records no end");
+        assert!(!run.log().contains("output not produced"), "{}", run.log());
+        assert!(run.path("ckpt").exists(), "the checkpoint was kept");
+    }
+
+    /// The documented default: a command that decided nothing about SIGUSR1 is
+    /// stopped by it, and starts again from its last checkpoint.
+    #[tokio::test]
+    async fn a_command_that_ignores_the_notice_is_stopped_and_requeued() {
+        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        run.scontrol_stub(false);
+
+        assert_eq!(
+            run.run_with_notice(&[("SLURM_JOB_ID", "7")], true),
+            None,
+            "{}",
+            run.log()
+        );
+        assert_eq!(
+            std::fs::read_to_string(run.path("scontrol.log")).unwrap(),
+            "requeue 7\n"
+        );
+        assert_eq!(run.trace.end(), None);
+    }
+
+    #[tokio::test]
+    async fn one_task_of_an_array_requeues_itself_and_not_the_array() {
+        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        run.scontrol_stub(false);
+
+        run.run_with_notice(
+            &[
+                ("SLURM_JOB_ID", "99"),
+                ("SLURM_ARRAY_JOB_ID", "99"),
+                ("SLURM_ARRAY_TASK_ID", "3"),
+            ],
+            true,
+        );
+        assert_eq!(
+            std::fs::read_to_string(run.path("scontrol.log")).unwrap(),
+            "requeue 99_3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_attempt_fails_and_says_how_many_it_used() {
+        let run = ScriptRun::prepare_resume(
+            &waits_for_the_notice("echo state > ckpt; exit 0"),
+            &["out.txt"],
+            2,
+        )
+        .await;
+        run.scontrol_stub(false);
+
+        let status = run.run_with_notice(
+            &[("SLURM_JOB_ID", "4242"), ("SLURM_RESTART_COUNT", "1")],
+            true,
+        );
+
+        assert_eq!(status, Some(1), "it fails whatever the command returned");
+        assert!(!run.path("scontrol.log").exists(), "nothing was requeued");
+        assert!(
+            run.log()
+                .contains("ox: time limit reached, 2 attempts of 2 used"),
+            "{}",
+            run.log()
+        );
+        let end = run.trace.end().expect("the job recorded its end");
+        assert_eq!(end.exit_code, 1);
+        assert_eq!(
+            std::fs::read_to_string(run.record("attempt")).unwrap(),
+            "2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_requeue_fails_the_job_and_records_it() {
+        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        run.scontrol_stub(true);
+
+        let status = run.run_with_notice(&[("SLURM_JOB_ID", "4242")], true);
+
+        assert!(status.is_some_and(|code| code != 0), "{status:?}");
+        assert!(
+            run.log().contains("scontrol requeue 4242 failed"),
+            "{}",
+            run.log()
+        );
+        assert!(
+            !run.log().contains("attempts of 3 used"),
+            "it still had attempts left: {}",
+            run.log()
+        );
+        let end = run
+            .trace
+            .end()
+            .expect("a job nothing will resume has ended");
+        assert_ne!(end.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn an_execution_past_the_cap_stops_at_the_first_line() {
+        let run = ScriptRun::prepare_resume("touch out.txt", &["out.txt"], 2).await;
+
+        assert_eq!(
+            run.run_with_notice(
+                &[("SLURM_JOB_ID", "4242"), ("SLURM_RESTART_COUNT", "5")],
+                false
+            ),
+            Some(1)
+        );
+        assert!(!run.trace.has_started(), "the job did not start");
+        assert!(!run.path("out.txt").exists(), "the command did not run");
+        assert!(run.log().contains("attempt 6 of 2"), "{}", run.log());
+    }
+
+    /// Without `resume` the same command ends as failed, which is right:
+    /// nothing is going to produce the file.
+    #[tokio::test]
+    async fn without_resume_a_missing_output_fails_the_job() {
+        let run = ScriptRun::prepare("echo state > ckpt", &[], &["out.txt"]).await;
+
+        assert_eq!(run.run(), Some(1));
+        assert_eq!(run.trace.end().unwrap().exit_code, 1);
     }
 
     #[tokio::test]
@@ -1728,7 +2135,7 @@ mod tests {
     /// exactly the signals SLURM gives the batch shell alone.
     #[test]
     fn the_script_carries_the_relay_and_sends_no_sigterm() {
-        let script = run_command("train");
+        let script = run_command("train", false);
         assert!(SIGNAL_RELAY.contains("ox_signal() {"), "{SIGNAL_RELAY}");
         // Through a wrapper, down to the programs it hides.
         assert!(SIGNAL_RELAY.contains("/proc/$pid/comm"), "{SIGNAL_RELAY}");

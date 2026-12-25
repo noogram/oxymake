@@ -458,8 +458,9 @@ fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<Slurm
         if job.executor.as_deref() == Some("local") {
             continue;
         }
-        let computed = ox_exec_slurm::job_options::compute(&job.resources, job.timeout, config)
-            .with_context(|| format!("rule '{}'", job.rule.as_str()))?;
+        let computed =
+            ox_exec_slurm::job_options::compute(&job.resources, job.timeout, job.resume, config)
+                .with_context(|| format!("rule '{}'", job.rule.as_str()))?;
         for key in &computed.unused_keys {
             if said.insert((job.rule.as_str().to_string(), key.clone())) {
                 warnings.push(format!(
@@ -468,6 +469,18 @@ fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<Slurm
                     job.rule.as_str()
                 ));
             }
+        }
+        // `retries` belongs to the local scheduler, which runs the command
+        // again itself. A SLURM job is one submission, and nothing re-runs it
+        // after an ordinary failure (#72).
+        if let ox_core::model::ErrorStrategy::Retry { count, .. } = job.error_strategy
+            && said.insert((job.rule.as_str().to_string(), "retries".into()))
+        {
+            warnings.push(format!(
+                "warning: rule '{}' asks for {count} retries, which the SLURM backend does not \
+                 apply; for work that runs out of its time limit, declare `resume` instead",
+                job.rule.as_str()
+            ));
         }
         if unmapped.is_none() && !computed.options.unmapped_flags.is_empty() {
             unmapped = Some(computed.options.unmapped_flags.clone());
@@ -3772,6 +3785,7 @@ mod cache_key_tests {
 
     fn make_job(execution: ExecutionBlock) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId("job-1".into()),
             rule: RuleName("test".into()),
             wildcards: Default::default(),

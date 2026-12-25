@@ -896,6 +896,7 @@ mod tests {
         use std::path::PathBuf;
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-job-1"),
             rule: RuleName::from("features"),
             wildcards: BTreeMap::new(),
@@ -949,6 +950,7 @@ mod tests {
         use std::path::PathBuf;
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-job-2"),
             rule: RuleName::from("split"),
             wildcards: BTreeMap::new(),
@@ -1010,6 +1012,7 @@ mod tests {
         use std::path::PathBuf;
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-job-3"),
             rule: RuleName::from("config"),
             wildcards: BTreeMap::new(),
@@ -1067,6 +1070,7 @@ mod tests {
         params.insert("model_name".to_string(), "ridge".to_string());
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-job-params"),
             rule: RuleName::from("features"),
             wildcards: BTreeMap::new(),
@@ -1119,6 +1123,7 @@ mod tests {
         use std::path::PathBuf;
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-job-err"),
             rule: RuleName::from("features"),
             wildcards: BTreeMap::new(),

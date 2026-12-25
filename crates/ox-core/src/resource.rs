@@ -150,6 +150,54 @@ pub enum ResourceError {
 }
 
 /// Resolve a raw resource key to its canonical identity.
+/// Read a `time` resource as whole minutes, the way SLURM's `--time` reads it:
+/// `minutes`, `minutes:seconds`, `hours:minutes:seconds`, `days-hours`,
+/// `days-hours:minutes`, `days-hours:minutes:seconds`, and `UNLIMITED` or
+/// `INFINITE` for no limit at all, which `arg_set_time_limit`
+/// (`src/common/slurm_opt.c`) turns into a zero. Seconds round up, as a
+/// SLURM limit counts whole minutes.
+///
+/// `None` is a value SLURM would not read. One reader, because two of them
+/// disagreeing is a job submitted with a limit the run never checked.
+///
+/// ```
+/// use ox_core::resource::time_limit_minutes;
+///
+/// assert_eq!(time_limit_minutes("90"), Some(90));
+/// assert_eq!(time_limit_minutes("2:00:00"), Some(120));
+/// assert_eq!(time_limit_minutes("1-00:00:00"), Some(24 * 60));
+/// assert_eq!(time_limit_minutes("UNLIMITED"), Some(0));
+/// assert_eq!(time_limit_minutes("soon"), None);
+/// ```
+pub fn time_limit_minutes(value: &str) -> Option<u64> {
+    let text = value.trim();
+    if text.eq_ignore_ascii_case("unlimited") || text.eq_ignore_ascii_case("infinite") {
+        return Some(0);
+    }
+    let (days, rest, dashed) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest, true),
+        None => (0, text, false),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let number = |s: &str| s.parse::<u64>().ok();
+    let (hours, minutes, seconds) = match (dashed, parts.as_slice()) {
+        // days-hours
+        (true, [h]) => (number(h)?, 0, 0),
+        // minutes
+        (false, [m]) => (0, number(m)?, 0),
+        // days-hours:minutes
+        (true, [h, m]) => (number(h)?, number(m)?, 0),
+        // minutes:seconds
+        (false, [m, s]) => (0, number(m)?, number(s)?),
+        (_, [h, m, s]) => (number(h)?, number(m)?, number(s)?),
+        _ => return None,
+    };
+    if seconds >= 60 && parts.len() > 1 {
+        return None;
+    }
+    Some(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
+}
+
 pub fn canonicalize_resource_key(key: &str) -> Result<CanonicalResource, ResourceError> {
     if key.trim().is_empty() {
         return Err(ResourceError::EmptyName);

@@ -604,6 +604,7 @@ mod tests {
         outputs: Vec<ResolvedOutput>,
     ) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from(id),
             rule: RuleName::from("test-rule"),
             wildcards: BTreeMap::new(),

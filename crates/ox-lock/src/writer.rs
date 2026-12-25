@@ -141,6 +141,7 @@ mod tests {
 
     fn make_rule(name: &str, execution: ExecutionBlock) -> Rule {
         Rule {
+            resume: None,
             name: RuleName(name.into()),
             priority: None,
             inputs: vec![],

@@ -698,6 +698,7 @@ impl<'a> ResolveState<'a> {
             clean_outputs: rule.clean_outputs,
             platform_scope: rule.platform_scope,
             reproducibility: rule.reproducibility,
+            resume: rule.resume,
         };
 
         self.jobs.push(job);
@@ -1673,6 +1674,7 @@ mod tests {
     /// patterns.  Uses shell execution with a placeholder command.
     fn make_rule(name: &str, inputs: &[&str], outputs: &[&str]) -> Rule {
         Rule {
+            resume: None,
             name: RuleName::from(name),
             priority: None,
             inputs: inputs

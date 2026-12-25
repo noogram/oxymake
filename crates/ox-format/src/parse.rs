@@ -13,7 +13,7 @@ use ox_core::error::ParseError;
 use ox_core::model::{
     Backoff, CleanOutputs, EnvSpec, ErrorStrategy, ExecutionBlock, ExpandMode, GuardExpr,
     InputPattern, LogConfig, MaterializePolicy, OutputLifecycle, OutputPattern, PlatformScope,
-    ReproducibilityClass, ResourceValue, Rule, RuleMeta, RuleName,
+    ReproducibilityClass, ResourceValue, Resume, Rule, RuleMeta, RuleName,
 };
 use ox_core::resource::canonicalize_resource_key;
 
@@ -298,6 +298,7 @@ struct RawRule {
     description: Option<String>,
     benchmark: Option<String>,
     retries: Option<u32>,
+    resume: Option<RawResume>,
 
     #[serde(default)]
     wildcard_constraints: BTreeMap<String, String>,
@@ -326,6 +327,15 @@ struct RawRule {
     // was produced by `ox translate`. Surfaced by ox-plan errors so failures
     // can cite the original source location.
     source_line: Option<usize>,
+}
+
+/// `resume = { attempts = 10, notice = "5m" }`. `attempts` is mandatory, so
+/// serde refuses a table without it and names the field.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResume {
+    attempts: u32,
+    notice: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +416,7 @@ pub(crate) fn parse_sources(
     let mut visited = vec![root_id];
     let mut workflow = parse_workflow_inner(content, file_path, &mut visited, sources)?;
     resolve_resource_classes(&mut workflow)?;
+    check_resume_against_time(&workflow)?;
     Ok(workflow)
 }
 
@@ -1171,6 +1182,7 @@ fn parse_rule(
         log,
         benchmark: raw.benchmark.clone(),
         retries: raw.retries,
+        resume: parse_resume(name, raw)?,
         params: parse_params(&raw.params),
         param_files: raw.param_files.clone(),
         shell_executable: raw.shell_executable.clone(),
@@ -1799,6 +1811,97 @@ fn parse_error_strategy(raw: &Option<toml::Value>) -> Result<ErrorStrategy, Pars
 // ---------------------------------------------------------------------------
 
 /// Parse a human-friendly duration string like "30m", "2h", "90s".
+/// Read `resume = { attempts = 10, notice = "5m" }`.
+///
+/// Every refusal names the field, so that a run stops before it submits
+/// anything rather than sending a job SLURM would hold for hours (#72).
+fn parse_resume(name: &str, raw: &RawRule) -> Result<Option<Resume>, ParseError> {
+    let Some(resume) = &raw.resume else {
+        return Ok(None);
+    };
+    let field = |what: &str| format!("rule.{name}.resume.{what}");
+    // The cap is what bounds the hours one job may use, so one execution is
+    // not a resume at all.
+    if resume.attempts < 2 {
+        return Err(ParseError::InvalidField {
+            field: field("attempts"),
+            reason: format!(
+                "{} is not a number of executions to resume from; it counts the first \
+                 execution too, so it must be at least 2",
+                resume.attempts
+            ),
+        });
+    }
+    let notice = match &resume.notice {
+        None => Resume::DEFAULT_NOTICE,
+        Some(text) => parse_duration(text).ok_or_else(|| ParseError::InvalidField {
+            field: field("notice"),
+            reason: format!("{text:?} is not a duration (30s, 5m, 2h)"),
+        })?,
+    };
+    if notice.as_secs() > Resume::LONGEST_NOTICE_SECS {
+        return Err(ParseError::InvalidField {
+            field: field("notice"),
+            reason: format!(
+                "{} s is longer than the {} s SLURM takes for the notice before a time limit",
+                notice.as_secs(),
+                Resume::LONGEST_NOTICE_SECS
+            ),
+        });
+    }
+    Ok(Some(Resume {
+        attempts: resume.attempts,
+        notice,
+    }))
+}
+
+/// Check a rule's `resume` against its time limit, once the resource classes
+/// it inherits from have been merged into its own resources.
+///
+/// Without a time limit nothing ever sends the notice, so the job would be
+/// killed and never resumed; with a notice as long as the limit the notice
+/// arrives before the job starts, or not at all.
+fn check_resume_against_time(workflow: &Workflow) -> Result<(), ParseError> {
+    for rule in &workflow.rules {
+        let Some(resume) = rule.resume else {
+            continue;
+        };
+        let name = rule.name.as_str();
+        let Some(limit) = rule.resources.get("time") else {
+            return Err(ParseError::InvalidField {
+                field: format!("rule.{name}.resume"),
+                reason: "the rule asks for no `time` resource, so SLURM would never warn it \
+                         before its limit; declare resources = { time = \"20:00:00\" }"
+                    .into(),
+            });
+        };
+        let limit = match limit {
+            ResourceValue::Str(text) => text.clone(),
+            other => format!("{other}"),
+        };
+        let minutes = ox_core::resource::time_limit_minutes(&limit).ok_or_else(|| {
+            ParseError::InvalidField {
+                field: format!("rule.{name}.resources.time"),
+                reason: format!(
+                    "{limit:?} is not a time limit SLURM reads (90, 4:00, 2:00:00, 1-00:00:00)"
+                ),
+            }
+        })?;
+        // `0` is no limit at all, which no notice can be shorter than.
+        if minutes > 0 && resume.notice.as_secs() >= minutes * 60 {
+            return Err(ParseError::InvalidField {
+                field: format!("rule.{name}.resume.notice"),
+                reason: format!(
+                    "{} s is not shorter than the {limit:?} time limit of the rule, so the \
+                     command would never be told in time",
+                    resume.notice.as_secs()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -1953,6 +2056,85 @@ env = { OVERRIDE = "rule" }
     fn parse_genomics_fixture() {
         let wf = parse_fixture("genomics");
         assert_debug_snapshot!(wf);
+    }
+
+    /// `resume` and what it refuses, before anything is submitted (#72).
+    #[test]
+    fn a_resume_is_read_with_its_default_notice() {
+        let toml = r#"
+[rule.train]
+output = ["model.pt"]
+resources = { time = "20:00:00" }
+resume = { attempts = 10 }
+shell = "python train.py"
+"#;
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(
+            wf.rules[0].resume,
+            Some(Resume {
+                attempts: 10,
+                notice: Resume::DEFAULT_NOTICE,
+            })
+        );
+    }
+
+    #[test]
+    fn a_rule_inherits_the_time_limit_its_resume_needs_from_its_class() {
+        let toml = r#"
+format_version = "2"
+
+[resource_classes.gpu]
+time = "20:00:00"
+
+[rule.train]
+output = ["model.pt"]
+resource_class = "gpu"
+resume = { attempts = 3, notice = "10m" }
+shell = "python train.py"
+"#;
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(wf.rules[0].resume.unwrap().attempts, 3);
+    }
+
+    #[test]
+    fn a_resume_that_could_never_work_is_refused_by_name() {
+        let cases: [(&str, &str, &str); 4] = [
+            (
+                "one execution is not a resume",
+                r#"resources = { time = "2:00:00" }
+resume = { attempts = 1 }"#,
+                "rule.train.resume.attempts",
+            ),
+            (
+                "nothing would send the notice",
+                "resume = { attempts = 3 }",
+                "rule.train.resume",
+            ),
+            (
+                "the notice is as long as the limit",
+                r#"resources = { time = "0:10:00" }
+resume = { attempts = 3, notice = "10m" }"#,
+                "rule.train.resume.notice",
+            ),
+            (
+                "SLURM takes no notice that long",
+                r#"resources = { time = "100:00:00" }
+resume = { attempts = 3, notice = "20h" }"#,
+                "rule.train.resume.notice",
+            ),
+        ];
+        for (why, lines, field) in cases {
+            let toml = format!(
+                "[rule.train]\noutput = [\"model.pt\"]\n{lines}\nshell = \"python train.py\"\n"
+            );
+            let error = parse_workflow(&toml, Path::new("test.toml")).unwrap_err();
+            match &error {
+                ParseError::InvalidField { field: named, .. } => {
+                    assert_eq!(named, field, "{why}: {error}")
+                }
+                other => panic!("{why}: {other}"),
+            }
+        }
     }
 
     #[test]
