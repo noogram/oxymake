@@ -424,7 +424,7 @@ fn resolve_environment(
                 let wrapped = format!(
                     "conda env create -f {} -n {} --yes 2>/dev/null || \
                      conda env update -f {} -n {} --prune; \
-                     conda run --no-banner -n {} -- {} -c {}",
+                     conda run --no-capture-output -n {} -- {} -c {}",
                     shell_escape(env_val),
                     shell_escape(env_name),
                     shell_escape(env_val),
@@ -437,7 +437,7 @@ fn resolve_environment(
             } else {
                 // Named environment: activate directly via `conda run`.
                 let wrapped = format!(
-                    "conda run --no-banner -n {} -- {} -c {}",
+                    "conda run --no-capture-output -n {} -- {} -c {}",
                     shell_escape(env_val),
                     shell_escape(shell),
                     shell_escape(command),
@@ -1530,6 +1530,67 @@ mod tests {
         assert!(!is_conda_file_spec("yaml_env"));
     }
 
+    /// Every command the local executor builds, as a whole string. The
+    /// wrapper moved to `ox_core::environment` must keep producing these
+    /// (#73): only the conda ones changed, `--no-banner` (an option conda
+    /// does not have) for `--no-capture-output`.
+    #[test]
+    fn wrapped_commands_are_what_the_shell_receives() {
+        let shell = ox_core::model::DEFAULT_SHELL;
+        for (environment, expected) in [
+            (None, "python train.py"),
+            (Some(EnvSpec::System), "python train.py"),
+            (
+                Some(EnvSpec::Conda { env: "ml".into() }),
+                "conda run --no-capture-output -n 'ml' -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Conda {
+                    env: "configs/ml-env.yaml".into(),
+                }),
+                "conda env create -f 'configs/ml-env.yaml' -n 'ml-env' --yes 2>/dev/null || \
+                 conda env update -f 'configs/ml-env.yaml' -n 'ml-env' --prune; \
+                 conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Docker {
+                    image: "python:3.12".into(),
+                }),
+                "docker run --rm 'python:3.12' '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Uv {
+                    project: Some("pyproject.toml".into()),
+                    requirements: None,
+                }),
+                "uv run -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Uv {
+                    project: None,
+                    requirements: Some("requirements.txt".into()),
+                }),
+                "uv run --with-requirements 'requirements.txt' -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Nix {
+                    expr: ".#default".into(),
+                }),
+                "nix develop '.#default' -c '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Apptainer {
+                    image: "image.sif".into(),
+                }),
+                "apptainer exec 'image.sif' '/bin/bash' -c 'python train.py'",
+            ),
+        ] {
+            let (cmd, vars) = resolve_environment("python train.py", &environment, shell).unwrap();
+            assert_eq!(cmd, expected, "{environment:?}");
+            assert!(vars.is_empty(), "{environment:?}");
+        }
+    }
+
     #[test]
     fn resolve_env_none_passthrough() {
         let (cmd, vars) =
@@ -1578,7 +1639,7 @@ mod tests {
         assert!(cmd.contains("conda env create -f 'env.yaml'"));
         assert!(cmd.contains("-n 'env'"));
         assert!(cmd.contains("conda env update -f 'env.yaml'"));
-        assert!(cmd.contains("conda run --no-banner -n 'env'"));
+        assert!(cmd.contains("conda run --no-capture-output -n 'env'"));
     }
 
     #[test]
