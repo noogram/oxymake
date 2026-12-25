@@ -713,18 +713,13 @@ ray start --head
 # Dashboard: http://127.0.0.1:8265
 ```
 
-### 2. Configure OxyMake
-
-```toml
-# Oxymakefile.toml
-[executor.ray]
-dashboard_address = "http://127.0.0.1:8265"
-```
-
-### 3. Run your workflow on Ray
+### 2. Run your workflow on Ray
 
 ```bash
 ox run --executor ray
+
+# With a dashboard at another address
+ox run --executor ray --ray-address http://ray-head:8265
 ```
 
 OxyMake handles caching, DAG optimization, and driver generation. Ray
@@ -774,7 +769,7 @@ before running the command. File presence alone is not a successful cache entry:
 cache identity uses the computation key, and a failed task must not be recorded
 as a successful cached computation. Failed tasks remain eligible to run again.
 
-### 4. Monitor execution
+### 3. Monitor execution
 
 ```bash
 ox status                 # OxyMake's view (aggregated)

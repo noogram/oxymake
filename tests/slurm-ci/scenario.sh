@@ -1528,11 +1528,12 @@ NESTDIR=$WORK/nested
 project "$NESTDIR"
 saving_program "$NESTDIR"
 # The three things a script does around its program: it copies the finished
-# checkpoint back when it ends, it reads what the program prints, and it has a
-# next command that must not run once the job is being stopped.
+# checkpoint back when it ends, it packs what the program prints, and it has a
+# next command that must not run once the job is being stopped. `gzip` catches
+# SIGTERM itself, to remove a file it has not finished.
 cat > "$NESTDIR/train.sh" <<'SCRIPT'
 trap 'cp -f "$1.saved" "$1.back" 2> /dev/null || true' EXIT
-python3 save.py "$1" | (sleep 1; cat) > "$1.copy"
+python3 save.py "$1" | gzip > "$1.copy.gz"
 echo next > "$1.next"
 SCRIPT
 cat >> "$NESTDIR/Oxymakefile.toml" <<'TOML'
@@ -1575,11 +1576,12 @@ else
         ko nested-exit-trap-copies-the-checkpoint \
             "job ${nest_job:-none} ($nest_state): the EXIT trap copied '$nest_back', not the finished checkpoint"
     fi
-    if grep -q saved "$NESTDIR/nested.txt.copy" 2> /dev/null; then
+    nest_copy=$(gzip -dc "$NESTDIR/nested.txt.copy.gz" 2>&1 | tr '\n' ' ')
+    if [ "$nest_copy" = "saved " ]; then
         ok nested-reader-reads-everything
     else
         ko nested-reader-reads-everything \
-            "job ${nest_job:-none} ($nest_state): the reader wrote '$(tr '\n' ' ' < "$NESTDIR/nested.txt.copy" 2> /dev/null)'"
+            "job ${nest_job:-none} ($nest_state): gzip packed '$nest_copy'"
     fi
 fi
 

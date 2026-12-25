@@ -402,13 +402,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes a scratch directory under a program that is still writing, and no next
   command of the script runs; each is given `SIGTERM` and then `SIGCONT` once
   the programs have ended, and its `trap … EXIT` runs there. What reads a
-  program's output — `| tee log`, `python train.py | zstd > ckpt.zst` — is left
-  to end by itself, so its last line is written. A monitor in the background is
-  stopped last, rather than hold the node. `srun` is waited for and never told.
-  Where SLURM tells every process itself the script passes nothing on, and waits
-  for everything left in its process group instead of ending while a program
-  still writes. The shell `ox` puts inside a wrapper carries
-  `trap "exit 143" TERM` for the same reason (#72).
+  program's output — `| tee log`, `| gzip > log.gz`, `python train.py | zstd >
+  ckpt.zst` — is left to end by itself, so its last line is written. A monitor in
+  the background is stopped last, rather than hold the node. `srun` is waited for
+  and never told. Where SLURM tells every process itself the script passes
+  nothing on, and waits for everything left in its process group instead of
+  ending while a program still writes. The shell `ox` puts inside a wrapper
+  carries `trap "exit 143" TERM` for the same reason (#72).
 - **A `uv` project in a sub-directory is entered.** `environment = { uv =
   "env/pyproject.toml" }` left the command outside the project on both
   executors: uv looks for a project from the working directory upwards and

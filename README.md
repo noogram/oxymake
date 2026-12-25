@@ -233,13 +233,11 @@ ox run --executor ray
 The Ray executor submits jobs via the Ray Jobs API, supports GPU scheduling,
 and uses Ray's object store for in-memory data passing between `call`-mode rules.
 
-Configure the Ray dashboard address in your project settings:
+The Ray dashboard is expected at `http://127.0.0.1:8265`. Name another one on
+the command line:
 
-```toml
-# .oxymake/config.toml
-[executor.ray]
-dashboard_address = "http://127.0.0.1:8265"
-working_dir = "/shared/oxymake"
+```bash
+ox run --executor ray --ray-address http://ray-head:8265
 ```
 
 ## Workflow Format

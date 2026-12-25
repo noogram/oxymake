@@ -1,7 +1,8 @@
 # Configuration
 
-OxyMake uses a layered configuration system. Workflow-level settings live in
-`Oxymakefile.toml`, and project-level settings live in `.oxymake/config.toml`.
+The settings of a workflow live in its `Oxymakefile.toml`, and options of the
+command line override them. Two preferences of a user may live in
+`~/.config/oxymake/config.toml`.
 
 ## Workflow Configuration
 
@@ -89,8 +90,11 @@ OxyMake reads the following environment variables:
 |----------|-------------|---------|
 | `OX_CACHE_VALIDATION` | Cache validation strategy (`mtime`, `mtime+hash`, `hash`) | `mtime+hash` |
 | `OX_SHUTDOWN_GRACE_SECS` | Seconds a cancelled job may take to exit after `SIGTERM` before `ox run` sends `SIGKILL` to its process group. `0` escalates immediately. | `10` |
+| `OX_SQLITE_JOURNAL` | Journal of `state.db` and `cache.db`: `wal` or `rollback` | chosen from the filesystem |
 
-Everything else is set with a command-line flag or in the Oxymakefile.
+The [full list](https://github.com/noogram/oxymake/blob/main/docs/format/env-vars.md)
+also has the variables that backends read. Everything else is set with a
+command-line flag or in the Oxymakefile.
 
 ## Configuration Precedence
 

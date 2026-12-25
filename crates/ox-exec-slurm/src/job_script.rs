@@ -148,11 +148,11 @@ const SIGNAL_RELAY: &str = include_str!("signal_relay.sh");
 ///   above them are held with SIGSTOP meanwhile, so that no `trap … EXIT` of a
 ///   script runs and no next command starts while a program still writes, and
 ///   are given SIGTERM and SIGCONT once the programs have ended; what reads a
-///   program's output (`| tee log`) is left to end by itself, and a monitor in
-///   the background is stopped last. Where every process was told, the script
-///   waits instead for all that is left in its process group. Either way it
-///   waits for the running program, and `trap 'exit 143' TERM` in the
-///   command's own shell keeps the next commands of the rule from starting.
+///   program's output (`| tee log`, `| gzip > log.gz`) is left to end by itself,
+///   and a monitor in the background is stopped last. Where every process was
+///   told, the script waits instead for all that is left in its process group.
+///   Either way it waits for the running program, and `trap 'exit 143' TERM` in
+///   the command's own shell keeps the next commands of the rule from starting.
 ///
 /// Nothing is recorded while a program the relay signalled is still alive: a
 /// wrong guess may cost a status, never a checkpoint.
@@ -2783,6 +2783,23 @@ mod tests {
         panic!("no date command formats an epoch");
     }
 
+    /// What a case left in `file`, unpacked by the tool its name calls for. A
+    /// compressed file cut short counts as none.
+    fn left_in(file: &Path) -> Option<String> {
+        let unpack = match file.extension().and_then(|kind| kind.to_str()) {
+            Some("gz") => "gzip",
+            Some("xz") => "xz",
+            _ => return std::fs::read_to_string(file).ok(),
+        };
+        let unpacked = std::process::Command::new(unpack)
+            .arg("-dc")
+            .arg(file)
+            .output()
+            .expect("the tool that packed the file unpacks it");
+        (unpacked.status.success() && !unpacked.stdout.is_empty())
+            .then(|| String::from_utf8_lossy(&unpacked.stdout).into_owned())
+    }
+
     /// The process group of the test runner itself. Nothing may ever be
     /// signalled there: this host runs other work beside this suite.
     fn own_group() -> u32 {
@@ -2991,7 +3008,7 @@ mod tests {
             wrong.push(format!("recorded its end: {ended}, not {}", case.ended));
         }
         for (name, body) in &case.holds {
-            let found = std::fs::read_to_string(dir.join(name)).ok();
+            let found = left_in(&dir.join(name));
             if found.as_deref() != body.as_deref() {
                 wrong.push(format!("{name} holds {found:?}, not {body:?}"));
             }
@@ -3174,6 +3191,21 @@ mod tests {
                 ),
                 To::Script,
                 &saved_and(("copy", PRINTED)),
+            ),
+            // `gzip` and `xz` catch SIGTERM, to remove a file they have not
+            // finished. Told with the program, they would close its output
+            // while it saves, and this one prints before it has saved.
+            nested(
+                "a gzip behind the program",
+                &format!("python3 save.py | gzip > copy.gz{NEXT}"),
+                To::Script,
+                &saved_and(("copy.gz", PRINTED)),
+            ),
+            nested(
+                "an xz behind the program",
+                &format!("python3 save.py | xz > copy.xz{NEXT}"),
+                To::Script,
+                &saved_and(("copy.xz", PRINTED)),
             ),
             nested(
                 "a tee on the script's own output",
