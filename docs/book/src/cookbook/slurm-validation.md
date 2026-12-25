@@ -251,8 +251,5 @@ rm -rf .oxymake data *.txt two-hosts
 ## What this does not cover
 
 - Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)) and jobs that requeue themselves ([#72](https://github.com/noogram/oxymake/issues/72)).
-- `slurmrestd` submissions carry none of a rule's CPU, memory or time
-  ([#70](https://github.com/noogram/oxymake/issues/70)): with `--slurm-api`, a
-  job gets the partition's defaults. Steps 5 and 6 above assume `sbatch`.
 - Enforced cgroup limits. The CI cluster runs without cgroups, so a rule's
   `mem_mb` is recorded and scheduled on, never enforced there.

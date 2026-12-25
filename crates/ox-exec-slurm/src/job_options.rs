@@ -255,6 +255,19 @@ fn split_flag(entry: &str) -> Option<(&'static str, String)> {
     if value.is_empty() {
         return None;
     }
+    // One entry used to be one `#SBATCH` line, so it may hold several options
+    // or a quoted value. Unwrap a value quoted as a whole, and leave anything
+    // still holding a separator to the script, where it has always gone.
+    let quoted = value.len() > 1
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')));
+    let value = if quoted {
+        value[1..value.len() - 1].to_string()
+    } else if value.contains([' ', '\t', '"', '\'']) {
+        return None;
+    } else {
+        value
+    };
     long_name(&name).map(|long| (long, value))
 }
 
@@ -363,9 +376,13 @@ fn count(value: &str, origin: &str) -> Result<u32, SlurmError> {
     })
 }
 
-/// Read a SLURM memory size as megabytes. A bare number is megabytes, as
-/// `--mem` reads it; `K`, `M`, `G` and `T` are the suffixes SLURM accepts,
-/// and a fraction is allowed as long as it comes out whole in megabytes.
+/// Read a memory size as megabytes.
+///
+/// A bare number is megabytes, as `--mem` reads it. The suffixes are those
+/// `ox_core::resource` already accepts for the same declaration, so a value
+/// that works for `--resource-budget` works here too: `K`, `M`, `G`, `T`,
+/// their `B` and `iB` spellings, and `B` itself, in any case. A fraction is
+/// allowed as long as it comes out whole in megabytes.
 pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
     let text = value.trim();
     let refuse = || {
@@ -373,17 +390,31 @@ pub fn memory_mb(value: &str, origin: &str) -> Result<u64, SlurmError> {
             "{origin}: {value:?} is not a memory size SLURM reads (512M, 8G, 1.5G, 90)"
         ))
     };
-    let (digits, per_mb) = if let Some(d) = text.strip_suffix(['K', 'k']) {
-        (d, 1.0 / 1024.0)
-    } else if let Some(d) = text.strip_suffix(['M', 'm']) {
-        (d, 1.0)
-    } else if let Some(d) = text.strip_suffix(['G', 'g']) {
-        (d, 1024.0)
-    } else if let Some(d) = text.strip_suffix(['T', 't']) {
-        (d, 1024.0 * 1024.0)
-    } else {
-        (text, 1.0)
-    };
+    let upper = text.to_ascii_uppercase();
+    const KIB: f64 = 1.0 / 1024.0;
+    let mut digits = text;
+    let mut per_mb = 1.0;
+    for (suffix, factor) in [
+        ("KIB", KIB),
+        ("MIB", 1.0),
+        ("GIB", 1024.0),
+        ("TIB", 1024.0 * 1024.0),
+        ("KB", KIB),
+        ("MB", 1.0),
+        ("GB", 1024.0),
+        ("TB", 1024.0 * 1024.0),
+        ("K", KIB),
+        ("M", 1.0),
+        ("G", 1024.0),
+        ("T", 1024.0 * 1024.0),
+        ("B", KIB / 1024.0),
+    ] {
+        if upper.ends_with(suffix) {
+            digits = &text[..text.len() - suffix.len()];
+            per_mb = factor;
+            break;
+        }
+    }
     let amount: f64 = digits.trim().parse().map_err(|_| refuse())?;
     if !amount.is_finite() || amount < 0.0 {
         return Err(refuse());
@@ -411,19 +442,20 @@ pub fn time_minutes(value: &str, origin: &str) -> Result<u64, SlurmError> {
     };
     let number = |s: &str| -> Result<u64, SlurmError> { s.parse::<u64>().map_err(|_| refuse()) };
 
-    let (days, rest) = match text.split_once('-') {
-        Some((d, rest)) => (number(d)?, rest),
-        None => (0, text),
+    let (days, rest, dashed) = match text.split_once('-') {
+        Some((d, rest)) => (number(d)?, rest, true),
+        None => (0, text, false),
     };
     let parts: Vec<&str> = rest.split(':').collect();
-    let (hours, minutes, seconds) = match (days, parts.as_slice()) {
+    let (hours, minutes, seconds) = match (dashed, parts.as_slice()) {
         // days-hours
-        (_, [h]) if text.contains('-') => (number(h)?, 0, 0),
+        (true, [h]) => (number(h)?, 0, 0),
         // minutes
-        (_, [m]) => (0, number(m)?, 0),
-        // days-hours:minutes, or minutes:seconds without days
-        (0, [m, s]) => (0, number(m)?, number(s)?),
-        (_, [h, m]) => (number(h)?, number(m)?, 0),
+        (false, [m]) => (0, number(m)?, 0),
+        // days-hours:minutes
+        (true, [h, m]) => (number(h)?, number(m)?, 0),
+        // minutes:seconds
+        (false, [m, s]) => (0, number(m)?, number(s)?),
         (_, [h, m, s]) => (number(h)?, number(m)?, number(s)?),
         _ => return Err(refuse()),
     };
@@ -452,10 +484,9 @@ fn time_directive(minutes: u64) -> String {
 
 /// The value of `--gpus` as `tres_per_job`.
 ///
-/// `sbatch` prefixes every element of the list with `gres/gpu:`
-/// (`xfmt_tres`, `src/common/proc_args.c`), so `2` becomes `gres/gpu:2` and a
-/// typed request `a100:2` becomes `gres/gpu:a100:2`. `--gres` is not
-/// transformed at all: `slurm_opt.c` copies it into `tres_per_node` verbatim.
+/// `sbatch` prefixes every element of the list with `gres/gpu:` (`xfmt_tres`,
+/// `src/common/proc_args.c`), so `2` becomes `gres/gpu:2` and a typed request
+/// `a100:2` becomes `gres/gpu:a100:2`.
 fn gpus_tres(value: &str) -> String {
     let mut out = String::new();
     for (i, element) in value.split(',').enumerate() {
@@ -463,6 +494,30 @@ fn gpus_tres(value: &str) -> String {
             out.push(',');
         }
         let _ = write!(out, "gres/gpu:{element}");
+    }
+    out
+}
+
+/// The value of `--gres` as `tres_per_node`.
+///
+/// `sbatch` prefixes every element with `gres/` and does not double a prefix
+/// already there (`gres_prepend_tres_type`, `src/interfaces/gres.c`), so
+/// `gpu:2` becomes `gres/gpu:2`. `none` is left alone: the controller reads it
+/// as "give the step no GRES" (`arg_set_gres`, `src/common/slurm_opt.c`).
+fn gres_tres(value: &str) -> String {
+    if value.eq_ignore_ascii_case("none") {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    for (i, element) in value.split(',').enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if element.starts_with("gres/") {
+            out.push_str(element);
+        } else {
+            let _ = write!(out, "gres/{element}");
+        }
     }
     out
 }
@@ -578,7 +633,7 @@ impl JobOptions {
         job.memory_per_cpu = memory_per_cpu_mb.map(crate::slurm_rest::MemorySpec::megabytes);
         job.time_limit = time_limit_minutes.map(crate::slurm_rest::TimeLimit::minutes);
         job.tres_per_job = gpus.as_deref().map(gpus_tres);
-        job.tres_per_node = gres.clone();
+        job.tres_per_node = gres.as_deref().map(gres_tres);
         // `--hint=nomultithread` asks for one thread per core; `compute`
         // refuses every other hint, which has no REST field at all.
         job.threads_per_core = hint.as_ref().map(|_| 1);
@@ -634,10 +689,15 @@ mod tests {
             ("90", 90),
             ("2048K", 2),
             ("1T", 1024 * 1024),
+            // The spellings ox-core accepts for the same declaration.
+            ("1GiB", 1024),
+            ("512MB", 512),
+            ("2097152B", 2),
+            ("8g", 8192),
         ] {
             assert_eq!(memory_mb(text, "mem").unwrap(), mb, "{text}");
         }
-        for bad in ["", "eight", "8Z", "1.5M", "-4G"] {
+        for bad in ["", "eight", "8Z", "1.5M", "-4G", "1B"] {
             assert!(memory_mb(bad, "mem").is_err(), "{bad} must be refused");
         }
     }
@@ -653,6 +713,9 @@ mod tests {
             ("1-00:00:00", 1440),
             ("1-12", 2160),
             ("1-12:30", 2190),
+            // The days are what a dash means, not a number that must be there.
+            ("0-12:30", 750),
+            ("0-0:0:30", 1),
         ] {
             assert_eq!(time_minutes(text, "time").unwrap(), minutes, "{text}");
         }
@@ -721,6 +784,37 @@ mod tests {
             );
             assert!(computed.options.unmapped_flags.is_empty(), "{spelling}");
         }
+    }
+
+    /// An entry used to be one `#SBATCH` line and may hold several options or
+    /// a quoted value. A quoted value is one argument and is read; anything
+    /// else that still holds a separator keeps going to the script alone.
+    #[test]
+    fn an_extra_flag_holding_more_than_one_option_is_not_read() {
+        let config = SlurmConfig {
+            extra_flags: vec![
+                "--constraint=a --exclusive".into(),
+                "--comment=two words".into(),
+            ],
+            ..SlurmConfig::default()
+        };
+        let computed = options(&[], &config).unwrap();
+        assert_eq!(computed.options.constraint, None);
+        assert_eq!(
+            computed.options.unmapped_flags,
+            vec![
+                "--constraint=a --exclusive".to_string(),
+                "--comment=two words".to_string()
+            ]
+        );
+
+        let config = SlurmConfig {
+            extra_flags: vec!["--constraint=\"a&b\"".into()],
+            ..SlurmConfig::default()
+        };
+        let computed = options(&[], &config).unwrap();
+        assert_eq!(computed.options.constraint.as_deref(), Some("a&b"));
+        assert!(computed.options.unmapped_flags.is_empty());
     }
 
     #[test]
@@ -839,14 +933,17 @@ mod tests {
         );
     }
 
-    /// What `sbatch` itself sends, read in `slurm_opt.c` and `proc_args.c` of
-    /// branch `slurm-25.11`: `--gpus` is prefixed element by element, `--gres`
-    /// is copied as it stands.
+    /// What `sbatch` itself sends, read on branch `slurm-25.11`: `xfmt_tres`
+    /// for `--gpus`, `gres_prepend_tres_type` for `--gres`.
     #[test]
-    fn gpus_are_prefixed_and_gres_is_sent_as_it_stands() {
+    fn gpus_and_gres_become_the_tres_lists_sbatch_sends() {
         assert_eq!(gpus_tres("2"), "gres/gpu:2");
         assert_eq!(gpus_tres("a100:2"), "gres/gpu:a100:2");
         assert_eq!(gpus_tres("2,4"), "gres/gpu:2,gres/gpu:4");
+        assert_eq!(gres_tres("gpu:2"), "gres/gpu:2");
+        assert_eq!(gres_tres("gpu:2,mps:100"), "gres/gpu:2,gres/mps:100");
+        assert_eq!(gres_tres("gres/gpu:2"), "gres/gpu:2");
+        assert_eq!(gres_tres("none"), "none");
 
         let mut job = crate::slurm_rest::JobDescription::default();
         let computed = options(
@@ -859,7 +956,7 @@ mod tests {
         .unwrap();
         computed.options.apply(&mut job);
         assert_eq!(job.tres_per_job.as_deref(), Some("gres/gpu:2"));
-        assert_eq!(job.tres_per_node.as_deref(), Some("gpu:2"));
+        assert_eq!(job.tres_per_node.as_deref(), Some("gres/gpu:2"));
     }
 
     #[test]

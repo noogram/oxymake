@@ -155,10 +155,14 @@ bump and a `CHANGELOG.md` entry:
 - `[gate.<name>]` — `after`, `before`, `message`.
 - `[profile.<name>]` — flag-overrides documented in the book.
 - `[environment]` (global) — `uv`, `conda`, `docker`, `nix`, `apptainer`.
-- `[executor.slurm]` — fields documented in `docs/book/src/concepts/slurm-integration.md`, `omit_flags` among them.
+- `[executor.slurm]` — fields documented in `docs/book/src/concepts/slurm-integration.md`.
 
 ### Unstable
 
+- `[executor.slurm] omit_flags` — SLURM options never sent, on either
+  submission path.
+- `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
+  keys, added with #70.
 - Schema-2 `[resource_classes.NAME]` and rule-level `resource_class` — named
   resource bundles resolved across the include graph.
 - Root-level `[env]` and rule-level `env` tables — declared job environment

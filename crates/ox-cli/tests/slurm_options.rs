@@ -21,14 +21,17 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// Two rules, two accounts, two constraints. The configuration sets an
-/// account and a constraint of its own, which every rule overrides.
-fn two_rules(staging: &Path, rest: Option<&str>, omit: &str) -> String {
+/// account and a constraint of its own, which every rule overrides. `extra`
+/// is further `[executor.slurm]` lines, `extra_flags` included.
+fn two_rules(staging: &Path, rest: Option<&str>, extra: &str) -> String {
     let mut toml = String::from("format_version = \"2\"\nox_version = \">=0.7.0\"\n\n");
     toml.push_str("[executor.slurm]\n");
     toml.push_str("partition = \"debug\"\n");
     toml.push_str("account = \"site@cpu\"\n");
-    toml.push_str("extra_flags = [\"--constraint=generic\"]\n");
-    toml.push_str(omit);
+    if !extra.contains("extra_flags") {
+        toml.push_str("extra_flags = [\"--constraint=generic\"]\n");
+    }
+    toml.push_str(extra);
     toml.push_str(&format!("staging_dir = {:?}\n", staging.to_str().unwrap()));
     if let Some(url) = rest {
         toml.push_str(&format!("api_url = {url:?}\n"));
@@ -248,14 +251,14 @@ fn omit_flags_drops_the_memory_on_the_sbatch_path() {
 
 /// A `slurmrestd` that accepts every submission and reports every job
 /// complete. Returns the bodies it received, in submission order.
-async fn rest_submissions(omit: &str) -> (Vec<Value>, TempDir, PathBuf, String) {
+async fn rest_submissions(extra: &str) -> (Vec<Value>, TempDir, PathBuf, String) {
     let server = MockServer::start().await;
     let dir = TempDir::new().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let staging = root.join("staging");
     fs::write(
         root.join("Oxymakefile.toml"),
-        two_rules(&staging, Some(&server.uri()), omit),
+        two_rules(&staging, Some(&server.uri()), extra),
     )
     .unwrap();
 
@@ -390,6 +393,20 @@ async fn slurmrestd_says_extra_flags_it_cannot_send() {
         !printed.contains("extra_flags"),
         "a mapped extra flag is sent, not reported: {printed}"
     );
+
+    // `--exclusive` has no field: it reaches the script and nothing else.
+    let (_bodies, _dir, _staging, printed) =
+        rest_submissions("extra_flags = [\"--exclusive\"]\n").await;
+    let said: Vec<&str> = printed
+        .lines()
+        .filter(|l| l.contains("extra_flags"))
+        .collect();
+    assert_eq!(
+        said.len(),
+        1,
+        "one warning per run, naming the entry: {printed}"
+    );
+    assert!(said[0].contains("--exclusive"), "{printed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

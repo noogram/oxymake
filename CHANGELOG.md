@@ -78,15 +78,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   belongs to that cluster. `ox clean --state`, the escape hatch for a corrupt
   database, is unchanged (#67).
 
+### Breaking changes
+
+- **A rule's resources now override `[executor.slurm] extra_flags`.**
+  `extra_flags` is configuration, and it used to be written last in the job
+  script, so `sbatch` kept it and it beat the rule. Whichever of its entries
+  name an option a rule can set — whatever the spelling, `-C x`, `-Cx`,
+  `--constraint x` or `--constraint=x` — now apply at configuration
+  precedence, and the rule wins. Two consequences for a workflow that relied
+  on an entry being copied verbatim: a value such entries carry is now read
+  and validated, so `--hint` other than `nomultithread`, and a `--time` or
+  `--mem` OxyMake cannot read (`UNLIMITED`, for instance), stop the run where
+  they used to reach `sbatch`; and the value is rewritten with OxyMake's own
+  quoting. An entry that names no option a rule can set (`--exclusive`), that
+  holds several options (`"--constraint=a --exclusive"`), or whose value this
+  reader cannot take apart is unchanged: the script carries it verbatim, and
+  nothing of the rule is overridden by it (#70).
+
 ### Changed
 
-- **A rule's resources now override `extra_flags`.** `extra_flags` is
-  configuration, and it used to be written last in the job script, so `sbatch`
-  kept it and it beat the rule. Whichever of its entries name an option a rule
-  can set — whatever the spelling, `-C x`, `-Cx`, `--constraint x` or
-  `--constraint=x` — now apply at configuration precedence, and the rule wins.
-  An entry that names no such option, `--exclusive` for example, is unchanged:
-  the script still carries it verbatim (#70).
 - A SLURM `--time` directive is written from the limit in whole minutes
   (`01:30:00` for `time = "90"`), and seconds round up rather than down. SLURM's
   own limit counts whole minutes, so a job keeps at least the time it asked for

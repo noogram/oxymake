@@ -405,7 +405,7 @@ errors. These checks normalize a declaration without rewriting the original
 is a SLURM time limit; on Ray it would request a custom token named `time`
 and the default feasibility check rejects it unless a node advertises 60 units.
 Do not copy SLURM-only keys into a Ray workflow. A resource key the SLURM
-backend does not map is dropped without a message
+backend does not map draws a warning that names the rule and the key
 ([#70](https://github.com/noogram/oxymake/issues/70)); the keys it maps are
 listed in [OxyMake × SLURM](../concepts/slurm-integration.md#resource-mapping).
 

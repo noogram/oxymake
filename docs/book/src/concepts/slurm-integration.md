@@ -574,9 +574,9 @@ own fields from the same values, so both paths submit the same options.
 | `hint` | `--hint` | `threads_per_core` | Only `"nomultithread"` |
 | `time` | `--time` | `time_limit` | Wall time limit |
 
-`partition`, `account`, `qos` and `constraint` also exist in
-`[executor.slurm]`; a rule overrides the configuration, including whichever
-`extra_flags` entries name the same option.
+`partition`, `account` and `qos` are also `[executor.slurm]` keys, and every
+option of the table can be set there through `extra_flags`. A rule overrides
+the configuration either way.
 
 A rule can therefore describe a workflow whose steps run on different hardware
 and are charged to different accounts:
@@ -914,7 +914,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `account` | none | Account for resource accounting (`--account`) |
 | `qos` | none | Quality of Service (`--qos`) |
 | `staging_dir` | `.oxymake/runs` | Where job directories go; must be readable by the compute nodes |
-| `extra_flags` | `[]` | Additional `#SBATCH` flags; configuration, so a rule overrides those that name an option of the [resource table](#resource-mapping) |
+| `extra_flags` | `[]` | Additional `#SBATCH` flags; configuration, so a rule overrides an entry that names one option of the [resource table](#resource-mapping) in any spelling (`-C x`, `--constraint=x`). An entry holding several options, or a value this reader cannot take apart, still goes to the script alone |
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
