@@ -1423,27 +1423,49 @@ shell = "mkdir -p out && cp {input} {output}"
 TOML
 # One of the node's two CPUs is held, and every task downstream asks for both:
 # none starts before the controller has forgotten the array upstream.
-holder=$(sbatch --parsable --job-name=holder --cpus-per-task=1 --mem=64M --time=0:15:00 \
-    --output=/dev/null --wrap "sleep 900" 2> /dev/null)
-until_true 120 is_state "$holder" RUNNING || echo "   the job that holds a CPU did not start"
+pair_site="--partition=$PARTITION --account=$ACCOUNT"
+# shellcheck disable=SC2086 # two options
+holder=$(sbatch --parsable $pair_site --job-name=holder --cpus-per-task=1 --mem=64M --time=0:10:00 \
+    --output=/dev/null --wrap "sleep 600")
+pair_doubt=""
+until_true 120 is_state "$holder" RUNNING ||
+    pair_doubt="the job that holds a CPU is $(state_of "$holder" || echo unknown)"
 pair_before=$(next_id)
 # shellcheck disable=SC2086 # each word is a target
 (cd "$PAIRDIR" && "$OX" run $pair_targets --executor slurm > run.log 2>&1)
 pair_first=$(job_named "$pair_before" pairfirst || true)
-pair_held=no
-if [ -n "$pair_first" ] && until_true 400 forgotten "$pair_first" &&
-    is_state "$holder" RUNNING && [ ! -e "$PAIRDIR/out" ]; then
-    pair_held=yes
+if [ -z "$pair_first" ]; then
+    pair_doubt="nothing was submitted: $(tail -3 "$PAIRDIR/run.log" | tr '\n' ' ')"
 fi
-scancel "$holder" 2> /dev/null
+if [ -z "$pair_doubt" ]; then
+    # The control: the same pairing in one array of eleven, submitted without
+    # ox. SLURM starts its last task, whose upstream failed.
+    # shellcheck disable=SC2086
+    sbatch --parsable $pair_site --job-name=plainpair --array=1-11 --cpus-per-task=2 --mem=64M \
+        --time=0:05:00 --output=/dev/null --dependency="aftercorr:$pair_first" \
+        --kill-on-invalid-dep=yes --wrap "touch '$PAIRDIR'/plain.\$SLURM_ARRAY_TASK_ID" > /dev/null
+    until_true 400 forgotten "$pair_first" ||
+        pair_doubt="the controller still had array $pair_first after 400 s"
+    is_state "$holder" RUNNING ||
+        pair_doubt="the job that holds a CPU was $(state_of "$holder" || echo unknown) before the end"
+    [ ! -e "$PAIRDIR/out" ] || pair_doubt="a task downstream started before the array was forgotten"
+    [ -s "$PAIRDIR/failed" ] || pair_doubt="no task upstream failed"
+fi
+[ -z "$holder" ] || scancel "$holder" 2> /dev/null
 until_true 300 queue_empty || echo "   the queue was not empty after 300 s"
-pair_failed=$(cat "$PAIRDIR/failed" 2> /dev/null)
-pair_states=$(units_say "$PAIRDIR" | tr ' ' '\n')
-if [ "$pair_held" = no ] || [ -z "$pair_failed" ]; then
-    for id in array-pair-failed-upstream array-pair-the-others-ran; do
-        ko "$id" "array '$pair_first' was not forgotten with a failed task ('$pair_failed') before the next started: $(tail -3 "$PAIRDIR/run.log" | tr '\n' ' ')"
+if [ -n "$pair_doubt" ]; then
+    for id in array-pair-why-ten array-pair-failed-upstream array-pair-the-others-ran; do
+        ko "$id" "$pair_doubt"
     done
 else
+    if [ -e "$PAIRDIR/plain.11" ]; then
+        ok array-pair-why-ten
+    else
+        ko array-pair-why-ten \
+            "SLURM did not start the last task of a plain array of eleven whose upstream failed: is the limit of ten still needed?"
+    fi
+    pair_failed=$(cat "$PAIRDIR/failed")
+    pair_states=$(units_say "$PAIRDIR" | tr ' ' '\n')
     if [ ! -e "$PAIRDIR/out/$pair_failed.txt" ] &&
         [ "$(grep -c '^pairsecond=cancelled$' <<< "$pair_states")" = 1 ]; then
         ok array-pair-failed-upstream
