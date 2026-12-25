@@ -4464,7 +4464,7 @@ shell = "echo"
                     set.len() == names.len()
                 })
                 .prop_flat_map(|names| {
-                    let rule_strats: Vec<_> = names.into_iter().map(|n| arb_rule_toml(n)).collect();
+                    let rule_strats: Vec<_> = names.into_iter().map(arb_rule_toml).collect();
                     rule_strats
                 })
                 .prop_map(|rules| rules.join("\n"))
