@@ -153,7 +153,7 @@ anything is submitted, and the message names the filesystem and the mount
 option to ask for. Some mounts accept the lock but keep it to one host: Lustre
 with `localflock`, NFS with `nolock` or `local_lock`. `ox` reads those options
 and warns once; there, start `ox` from one login node only. [Validate on a Real
-Cluster](../cookbook/slurm-validation.md#8-two-login-nodes-at-once) has the
+Cluster](../cookbook/slurm-validation.md#9-two-login-nodes-at-once) has the
 check.
 
 **A submission refused half-way.** Sites cap how many jobs one user may submit.
@@ -221,9 +221,10 @@ Plainly, before you plan a campaign around this:
   route to the network is the normal case. A missing or refused environment
   stops the run before the first `sbatch`. See
   [Environments on HPC](#environment-support-on-hpc).
-- **A time limit is a failure.** Nothing requeues a `TIMEOUT` job and `retries`
-  is not applied on SLURM
-  ([#72](https://github.com/noogram/oxymake/issues/72)).
+- **A time limit is a failure, unless the rule declares `resume`.** SLURM then
+  runs the same job again, up to the number of executions the rule allows: see
+  [Resuming after the time limit](#resuming-after-the-time-limit). `retries` is
+  not applied on SLURM, and `ox run` says so for a rule that asks for it.
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
   whole run back on the scheduler, which needs the `ox` process to stay alive.
 - **The project must be where both sides can reach it.** On a shared
@@ -745,10 +746,10 @@ jobs it kills, so any terminal state other than `COMPLETED` is a failure
 whatever the exit code. A state OxyMake does not know is treated as running,
 which keeps a command from recording an end it cannot describe.
 
-A **time limit is a failure**, not a pause. Nothing requeues the job and
-`retries` is not applied on SLURM; a long computation that needs more wall time
-than the queue allows has to checkpoint and be resubmitted by hand. See
-[#72](https://github.com/noogram/oxymake/issues/72).
+A **time limit is a failure** unless the rule declares
+[`resume`](#resuming-after-the-time-limit), which has SLURM run the same job
+again from its last checkpoint. `retries` is not applied on SLURM: nothing
+submits a job again after an ordinary failure.
 
 ### Failed node exclusion
 
@@ -1025,10 +1026,16 @@ before the time limit. What the job script does with it:
   of a pipeline — it is the one told, and the programs that have decided
   nothing are left alone. If no program of the command has decided anything,
   the signal stops the whole command and leaves nothing running.
-- **`SIGTERM` is not passed on.** SLURM already sends it to every process of
-  the job, at the time limit and on `scancel`, and waits `KillWait` before
-  `SIGKILL`; a second one would reach a program twice. The script waits for
-  the running program to end, and the next commands of the rule do not start.
+- **`SIGTERM`**, which SLURM sends at the time limit and on `scancel`, `KillWait`
+  seconds before `SIGKILL`, **reaches the program whatever the site**. Where
+  SLURM tracks the processes of a job by cgroup, its default, it tells only the
+  batch shell and the tasks of `srun`: the script passes the signal on, about a
+  second later, once to each program that handles it and to the shells above
+  it. What stands beside such a program (`| tee log`) is left to end with it. If
+  no program handles the signal, every process of the command gets it.
+  Elsewhere SLURM tells every process itself, and the script passes nothing on.
+  In both cases the script waits for the running program to end, and the next
+  commands of the rule do not start.
 - **Nothing is recorded while a program the script told is still alive**,
   whatever the guess was. A wrong guess may cost a status, never a checkpoint.
 
@@ -1047,16 +1054,20 @@ when SLURM stops the job.
 |---|---|
 | none, `conda` | nothing: conda is activated in the script's own shell |
 | `nix` | nothing: `nix develop -c` replaces itself with the command (read in its source) |
-| `uv` | `uv run`, which catches the signal and gives it to the shell it started; the search goes through it, by its name in `/proc` |
-| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well (read in its source, not tried) |
+| `uv` | `uv run`, which catches the signal and gives it to the shell it started; the search goes through it, by the file it runs |
+| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well (tried with Singularity 3.8.5) |
 
 Two things to know before a campaign relies on this:
 
-- **A program started by `srun` hears the notice, not the kill.** `srun` blocks
-  `USR1` and `USR2`, waits for them and passes them to its tasks, but on
-  `SIGTERM` or `SIGHUP` it kills its tasks at once (`srun.c`, `srun_job.c`,
-  SLURM 25.11). At the time limit a program under `srun` therefore has no time
-  to write a checkpoint unless it was given the notice.
+- **Under `srun`, start the program itself**: `srun python train.py`, not `srun
+  bash train.sh`, unless the script ends with `exec python train.py`. `srun`
+  passes the notice to its tasks and, on a site that tracks processes by cgroup,
+  SLURM sends them `SIGTERM` itself; but there both reach only the first process
+  of a task, and stop it if it is a script that does not handle them. On the
+  other sites `srun` receives `SIGTERM` too and kills its tasks at once
+  (`srun.c`, `srun_job.c`, SLURM 25.11): only the notice leaves them time to
+  write a checkpoint. `scontrol show config | grep ProctrackType` says which
+  kind of site it is.
 - **A program that stops early must exit with a non-zero code** when other
   commands follow it in the rule. It handled the signal and returned, so the
   rule's next command runs; exiting non-zero is how it says the work is
@@ -1084,13 +1095,19 @@ command is told, through the SIGUSR1 the section above describes; five minutes
 by default. See [the format reference](../reference/format.md#resuming-after-a-time-limit)
 for what the two values refuse.
 
+The job is submitted with `--requeue`, so SLURM also runs it again after a node
+failure, or after a preemption where the site requeues preempted jobs. Those
+executions count in `attempts` like the others.
+
 What the script does, each execution:
 
 1. exports `OX_ATTEMPT` — 1, 2, … — and stops at its first line if SLURM
    requeued the job past `attempts`;
 2. runs the command, passing the notice to the program as any other signal;
 3. once the command has ended, **if the notice was given**, decides whether the
-   work is finished.
+   work is finished;
+4. at the time limit, if the command is still running, asks for the next
+   execution without waiting for it.
 
 The work is **unfinished** when the command's exit code is not zero **or** a
 declared output is missing. So a program that caught the notice, wrote its
@@ -1122,8 +1139,11 @@ Three more things to know:
   sends it once `notice + 30 s` of the limit is left, so a notice of five
   minutes can arrive five and a half or six minutes before the end.
 - **A program still working at the limit is stopped and resumed all the same**,
-  from its last checkpoint. Nothing is lost, but the hours since that
-  checkpoint are: make `notice` longer than a checkpoint takes to write.
+  from its last checkpoint. It has `KillWait` seconds after `SIGTERM` to write
+  one, 30 unless the site changed it, and what it computed since the last one is
+  lost: make `notice` longer than a checkpoint takes to write. This needs SLURM
+  23.02 or later, which tells a job when it ends; on an older one only a job
+  whose program stops at the notice is resumed.
 - **A cancelled job is not resumed.** `scancel` sends the same SIGTERM as the
   time limit; the script tells the two apart by the job's end time, and a job
   stopped before it records its end like any other.
