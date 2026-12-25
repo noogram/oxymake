@@ -779,8 +779,15 @@ command line. A file's `token_cmd` is therefore used for a recorded address
 only when the file names no `api_url` or names that one; for another address
 `SLURM_JWT` is used if it is set, and otherwise that address is not asked at
 all and the command says which one it was. The runs at every other address are
-still read. `--slurm-api` follows the same rule: pointing it at another server
-does not send it the token the file mints.
+still read. `ox status --run` fails for a run whose own jobs are there, rather
+than report them as pending, and `ox cancel` cancels the jobs at the other
+addresses, leaves these rows as they are and ends in an error: a row that said
+`cancelled` while SLURM still ran the job would strand it, since its submission
+ID is the only way back. Addresses are compared as the client uses them, so the
+same server with and without a trailing `/` is the same server. The rule is
+about the addresses `state.db` recorded: `--slurm-api` still submits with the
+file's `token_cmd`, so a run sent to an address the file does not name can
+later be read only with `SLURM_JWT`.
 
 ```bash
 # Obtain a token for the current user (valid 1 hour)
@@ -950,7 +957,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd`, for the address this file names |
-| `poll_interval` | `30` | Seconds between two questions to SLURM, at least 1 |
+| `poll_interval` | `30` | Seconds between two questions to SLURM, 1 to 86 400 |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
 
@@ -978,8 +985,8 @@ rejects the unknown ones. Nothing caps how many jobs OxyMake submits at once
 beyond the site's own limit, and `api_url` alone selects REST mode, with or
 without `mode`.
 
-`poll_interval` is a whole number of seconds, one at least; anything else is an
-error when the file is read. It is the shortest time between two questions one
+`poll_interval` is a whole number of seconds, between 1 and 86 400; anything
+else is an error when the file is read. It is the shortest time between two questions one
 `ox` process asks SLURM — for `--follow` and for a mixed run alike — and the
 time grows to four times it while no job changes state.
 

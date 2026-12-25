@@ -94,8 +94,20 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     // A failed stop leaves those rows retryable. One Ray driver owns the DAG,
     // so selecting any member also cancels its active siblings.
     let selected = super::ray_remote::stop_selected(&db, selected)?;
-    let slurm_cancelled =
-        slurm_records::cancel(&db, &selected, || slurm_records::file_token(&args.file))?;
+    let slurm = slurm_records::cancel(&db, &selected, || slurm_records::file_token(&args.file))?;
+    let slurm_cancelled = slurm.count;
+    // A job SLURM was not asked to cancel keeps its row: it is still running
+    // there, and its submission ID is the only way back to it.
+    let stranded: std::collections::HashSet<&str> = slurm
+        .refused
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let selected: Vec<String> = selected
+        .into_iter()
+        .filter(|id| !stranded.contains(id.as_str()))
+        .collect();
     let cancelled_ids = db.cancel_job_ids(&selected)?;
     slurm_records::close_runs(&db)?;
 
@@ -133,6 +145,18 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         for id in &cancelled_ids {
             println!("  {id}");
         }
+    }
+
+    // Said last, and as an error: what the command was asked to cancel is
+    // still running, and nothing here can reach it.
+    if let Some((address, jobs)) = slurm.refused.iter().next() {
+        let total: usize = slurm.refused.values().map(Vec::len).sum();
+        anyhow::bail!(
+            "{total} job(s) were not cancelled: {} of them are with {address}, and no token \
+             this project holds may be sent there. Their rows are unchanged. Set SLURM_JWT, \
+             or cancel them with the workflow file that names {address}",
+            jobs.len()
+        );
     }
 
     Ok(())

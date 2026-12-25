@@ -169,6 +169,32 @@ impl Round {
     }
 }
 
+/// What a job SLURM no longer answers for becomes.
+#[derive(Debug, PartialEq)]
+enum Absent<T> {
+    /// It ended, and its own directory says how.
+    Ended(T),
+    /// SLURM does not have it and it left no end behind.
+    Lost,
+    /// Nothing is concluded yet.
+    Waiting,
+}
+
+/// What to do with a job SLURM no longer answers for.
+///
+/// Its own end record settles it whatever the interface: `slurmrestd` forgets
+/// a finished job once `MinJobAge` has passed, so a round that misses the
+/// window would otherwise wait for ever. Without that record the CLI declares
+/// it lost — `sacct` knows every job of the day — while `slurmrestd` keeps
+/// waiting, because it may not show a job it has just accepted.
+fn absent_outcome<T>(end: Option<T>, cli: bool) -> Absent<T> {
+    match (end, cli) {
+        (Some(end), _) => Absent::Ended(end),
+        (None, true) => Absent::Lost,
+        (None, false) => Absent::Waiting,
+    }
+}
+
 /// Internal tracking info for a submitted SLURM job.
 #[derive(Debug, Clone)]
 struct SlurmJobInfo {
@@ -784,20 +810,26 @@ impl Executor for SlurmExecutor {
                     return Ok(record_to_job_result(&job.id, &record, log_path));
                 }
                 // Accounting may lag behind the end of a job that has left
-                // the queue: it is asked about twice before it is declared
-                // lost. slurmrestd may not show a job right after its
-                // submission, so there a job is never declared lost.
-                Seen::Absent(rounds) if rounds > 1 && self.rest_client.is_none() => {
-                    self.running_jobs.lock().await.remove(job.id.as_str());
-                    let end = JobTrace::new(&workspace.work_dir)
-                        .end()
-                        .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
-                    let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                    return Ok(record_to_job_result(
-                        &job.id,
-                        &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
-                        log_path,
-                    ));
+                // the queue: it is asked about twice before anything is
+                // concluded.
+                Seen::Absent(rounds) if rounds > 1 => {
+                    let end = JobTrace::new(&workspace.work_dir).end();
+                    match absent_outcome(end, self.rest_client.is_none()) {
+                        Absent::Ended(end) => {
+                            self.running_jobs.lock().await.remove(job.id.as_str());
+                            let log_path = ctx.log_dir.join(format!("{}.log", job.id));
+                            return Ok(record_to_job_result(
+                                &job.id,
+                                &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
+                                log_path,
+                            ));
+                        }
+                        Absent::Lost => {
+                            self.running_jobs.lock().await.remove(job.id.as_str());
+                            return Err(SlurmError::JobNotFound { slurm_job_id });
+                        }
+                        Absent::Waiting => {}
+                    }
                 }
                 // A failed question says nothing about any job of the round.
                 Seen::Known(_) | Seen::Absent(_) | Seen::Unavailable => {}
@@ -1135,6 +1167,17 @@ fn record_to_job_result(
 
 #[cfg(test)]
 mod tests {
+    /// A job SLURM no longer answers for: its own end record settles it
+    /// whatever the interface, and without one only the CLI declares it lost
+    /// — through `slurmrestd` a job just accepted may not show yet (#70).
+    #[test]
+    fn an_absent_job_is_ended_by_its_own_record_on_either_interface() {
+        use super::{Absent, absent_outcome};
+        assert_eq!(absent_outcome(Some(7), true), Absent::Ended(7));
+        assert_eq!(absent_outcome(Some(7), false), Absent::Ended(7));
+        assert_eq!(absent_outcome(None::<u32>, true), Absent::Lost);
+        assert_eq!(absent_outcome(None::<u32>, false), Absent::Waiting);
+    }
 
     #[tokio::test]
     async fn unsupported_local_override_dag() {
@@ -1244,8 +1287,15 @@ mod tests {
     fn default_config() {
         let config = SlurmConfig::default();
         assert!(config.partition.is_none());
-        assert_eq!(config.poll_interval_min, Duration::from_secs(5));
-        assert_eq!(config.poll_interval_max, Duration::from_secs(60));
+        // 30 seconds, not 5: a shared controller is asked about a run no
+        // more often than `[executor.slurm] poll_interval` says, and the
+        // default is the one a site that said nothing can live with (#70).
+        assert_eq!(config.poll_interval_min, DEFAULT_POLL_INTERVAL);
+        assert_eq!(
+            config.poll_interval_max,
+            DEFAULT_POLL_INTERVAL * POLL_BACKOFF
+        );
+        assert_eq!(config.poll_interval_min, Duration::from_secs(30));
         // `/tmp` is local to one host on most clusters, so a detached run's
         // scripts and logs went where the submitting host could not read them.
         assert_eq!(config.staging_dir, PathBuf::from(".oxymake/runs"));

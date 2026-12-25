@@ -232,10 +232,17 @@ fn credential<'a>(address: Option<&str>, file: &'a FileToken, jwt: bool) -> Cred
     };
     match file.api_url.as_deref() {
         None => Credential::Command(command),
-        Some(named) if named == address => Credential::Command(command),
+        Some(named) if same_address(named, address) => Credential::Command(command),
         Some(_) if jwt => Credential::Environment,
         Some(_) => Credential::Refused,
     }
+}
+
+/// Whether two spellings name the same server. The REST client drops a
+/// trailing `/` from the address it is given, so a file changed from
+/// `http://host:6820/` to `http://host:6820` still names its own runs.
+fn same_address(one: &str, other: &str) -> bool {
+    one.trim_end_matches('/') == other.trim_end_matches('/')
 }
 
 /// Whether `SLURM_JWT` holds a token.
@@ -363,7 +370,9 @@ fn file_token_if_needed(
 /// Say that the jobs recorded at `address` were not asked about, and why.
 fn warn_refused(address: &str, jobs: usize) {
     eprintln!(
-        "warning: {jobs} job(s) of this project were submitted to {address}, and no token it          holds may be sent there: the token_cmd of this workflow file is for another address.          Set SLURM_JWT, or use the workflow file that names {address}."
+        "warning: {jobs} job(s) of this project were submitted to {address}, and no token it \
+         holds may be sent there: the token_cmd of this workflow file is for another \
+         address. Set SLURM_JWT, or use the workflow file that names {address}."
     );
 }
 
@@ -373,7 +382,19 @@ pub(super) struct Reconciled {
     pub live: HashMap<String, LiveJob>,
     /// Jobs nothing was asked about, because no token of this project may be
     /// sent to the address they were submitted to, by that address.
-    pub unread: BTreeMap<String, Vec<String>>,
+    pub unread: BTreeMap<String, Vec<RemoteJobSubmission>>,
+}
+
+impl Reconciled {
+    /// The address of the run `run`, when its jobs are among those nothing
+    /// was asked about. Such a run has no status to give: `pending` with exit
+    /// code 0 would be a guess.
+    pub fn unread_run(&self, run: &str) -> Option<&str> {
+        self.unread
+            .iter()
+            .find(|(_, jobs)| jobs.iter().any(|job| job.run_id == run))
+            .map(|(address, _)| address.as_str())
+    }
 }
 
 /// Bring state.db up to date with SLURM, and return the jobs it still has by
@@ -399,7 +420,7 @@ pub(super) fn reconcile(db: &StateDb, file: impl FnOnce() -> FileToken) -> Resul
                 if credential == Credential::Refused {
                     let address = address.expect("only an address can be refused");
                     warn_refused(&address, jobs.len());
-                    unread.insert(address, jobs.into_iter().map(|job| job.job_id).collect());
+                    unread.insert(address, jobs);
                     continue;
                 }
                 let executor = executor_at(address, &credential);
@@ -483,7 +504,7 @@ pub(super) fn earlier_jobs(
             for (address, jobs) in &unread {
                 let mut ours: Vec<&str> = jobs
                     .iter()
-                    .map(String::as_str)
+                    .map(|job| job.job_id.as_str())
                     .filter(|id| graph.get_job(&JobId::from(*id)).is_some())
                     .collect();
                 ours.sort_unstable();
@@ -532,36 +553,58 @@ pub(super) fn earlier_jobs(
     Ok(earlier)
 }
 
-/// Cancel the jobs among `selected` that SLURM may still have, and return how
-/// many there were. After an error, state.db still names them.
+/// What a cancellation reached, and what it did not.
+pub(super) struct Cancelled {
+    /// How many jobs SLURM was asked to cancel.
+    pub count: usize,
+    /// Jobs SLURM was not asked about, by the address they are with: no token
+    /// of this project may be sent there. Their rows must stay as they are,
+    /// because SLURM still has them and the submission IDs in state.db are
+    /// the only way back.
+    pub refused: BTreeMap<String, Vec<String>>,
+}
+
+/// Cancel the jobs among `selected` that SLURM may still have. After an
+/// error, state.db still names them.
 pub(super) fn cancel(
     db: &StateDb,
     selected: &[String],
     file: impl FnOnce() -> FileToken,
-) -> Result<usize> {
+) -> Result<Cancelled> {
     let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let submitted = in_flight(db)?;
     let file = file_token_if_needed(&submitted, file);
     let jwt = slurm_jwt_is_set();
-    let mut cancelled = 0;
+    let mut cancelled = Cancelled {
+        count: 0,
+        refused: BTreeMap::new(),
+    };
     for (address, jobs) in submitted {
-        let ids: Vec<u32> = jobs
+        let chosen: Vec<&RemoteJobSubmission> = jobs
             .iter()
             .filter(|job| selected.contains(job.job_id.as_str()))
-            .filter_map(|job| job.submission_id.parse().ok())
             .collect();
-        if ids.is_empty() {
+        if chosen.is_empty() {
             continue;
         }
         let credential = credential(address.as_deref(), &file, jwt);
+        // The jobs at the other addresses are still cancelled; these keep
+        // their rows, and the command ends in an error that names them.
         if credential == Credential::Refused {
-            warn_refused(&address.expect("only an address can be refused"), ids.len());
+            cancelled.refused.insert(
+                address.expect("only an address can be refused"),
+                chosen.iter().map(|job| job.job_id.clone()).collect(),
+            );
             continue;
         }
+        let ids: Vec<u32> = chosen
+            .iter()
+            .filter_map(|job| job.submission_id.parse().ok())
+            .collect();
         super::ray_remote::runtime()?
             .block_on(executor_at(address, &credential).cancel_slurm_jobs(&ids))
             .context("could not cancel SLURM jobs; local cancellation not recorded")?;
-        cancelled += ids.len();
+        cancelled.count += ids.len();
     }
     Ok(cancelled)
 }

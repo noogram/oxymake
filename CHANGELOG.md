@@ -31,9 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `token_cmd` now authenticates only an address the file names, or any address
   when the file names none; for another address `SLURM_JWT` is used if it is
   set, and otherwise that address is not asked at all and the command names it.
-  The runs at every other address are still read, and a run whose own jobs sit
-  at an unreadable address stops instead of running under them. `--slurm-api`
-  follows the same rule on submission (#70).
+  The runs at every other address are still read; a run whose own jobs sit at
+  an unreadable address stops instead of running under them; `ox status --run`
+  fails for such a run instead of reporting its jobs as pending; and
+  `ox cancel` cancels the jobs at the other addresses, leaves these rows
+  untouched and ends in an error, rather than mark a row `cancelled` while
+  SLURM still runs the job. Submission is unchanged: `--slurm-api` still
+  carries the file's `token_cmd`, so a run sent to an address the file does not
+  name can later be read only with `SLURM_JWT` (#70).
 - **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).

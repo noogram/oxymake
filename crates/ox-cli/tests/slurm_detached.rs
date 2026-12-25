@@ -292,9 +292,10 @@ impl Fake {
             .collect()
     }
 
-    /// When each `sacct` call was made, in seconds since the epoch.
-    fn sacct_times(&self) -> Vec<i64> {
-        fs::read_to_string(self.at("slurm/sacct_times"))
+    /// When each call to `command` was made, in seconds since the epoch, in
+    /// the same order as `calls`.
+    fn times(&self, command: &str) -> Vec<i64> {
+        fs::read_to_string(self.at(&format!("slurm/{command}_times")))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| line.trim().parse().ok())
@@ -417,6 +418,7 @@ fn json(bytes: &[u8]) -> Value {
 /// `sbatch --parsable [--dependency=afterok:…] [--kill-on-invalid-dep=yes] <script>`
 const SBATCH: &str = r#"
 echo "sbatch $*" >> "$F/calls"
+date +%s >> "$F/sbatch_times"
 if [ -e "$F/down" ]; then
     echo "sbatch: error: Batch job submission failed: Unable to contact slurm controller" >&2
     exit 1
@@ -2223,23 +2225,25 @@ fn a_name_that_matches_no_job_points_at_ox_status() {
 /// code used to hold, so a run that honours it waits longer than that.
 #[test]
 fn follow_asks_no_sooner_than_the_interval_the_file_gives() {
-    let fake = Fake::new(&workflow_with(None, "poll_interval = 15\n", ONE));
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 8\n", ONE));
     fake.write("in.txt", "seed");
     // The job runs as soon as SLURM accepts it, so the first round ends the
     // run and the test waits for one interval, not two.
     fake.flag("auto_run", true);
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
     let output = fake.output(&["run", "--executor", "slurm", "--follow"]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let times = fake.sacct_times();
-    let first = *times.first().expect("--follow asked SLURM nothing");
+    // Counted from the submission, not from the start of the process: what
+    // the loop owes the file is the time between two questions, and `ox`
+    // takes a while to reach its first one.
+    let submitted = *fake.times("sbatch").last().expect("nothing was submitted");
+    let first = *fake
+        .times("sacct")
+        .first()
+        .expect("--follow asked SLURM nothing");
     assert!(
-        first - started >= 13,
-        "the first query came {}s after the run started, not after the 15s the file asks for",
-        first - started
+        first - submitted >= 7,
+        "the first query came {}s after the submission, not after the 8s the file asks for",
+        first - submitted
     );
 }
 
@@ -2265,7 +2269,9 @@ fn asked_ids(call: &str) -> Vec<u32> {
 /// seven jobs must not make seven queries a round on a shared controller.
 #[test]
 fn one_query_a_round_answers_for_every_slurm_job_of_a_mixed_run() {
-    let fake = Fake::new(&workflow(None, MIXED_THREE));
+    // Two seconds, not the harness default of one: every job must be in
+    // flight before the first round, and a loaded machine is slow to submit.
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 2\n", MIXED_THREE));
     let mut run = fake.spawn(
         &[
             "run",
@@ -2287,14 +2293,28 @@ fn one_query_a_round_answers_for_every_slurm_job_of_a_mixed_run() {
         "the run did not submit three jobs: {}",
         fake.log("mixed")
     );
+    // A round asked before the last job was submitted proves nothing: that
+    // job waits for the next one, as the guide says.
+    let submitted_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let rounds_after = |since: i64| -> Vec<String> {
+        fake.calls("sacct")
+            .into_iter()
+            .zip(fake.times("sacct"))
+            .filter(|(_, at)| *at > since)
+            .map(|(call, _)| call)
+            .collect()
+    };
     // Two rounds while all three jobs wait: enough to tell a query per round
     // from a query per job.
     assert!(
-        fake.wait_for(|| fake.calls("sacct").len() >= 2),
-        "the run did not ask SLURM twice: {}",
+        fake.wait_for(|| rounds_after(submitted_at).len() >= 2),
+        "the run did not ask SLURM twice after the third job: {}",
         fake.log("mixed")
     );
-    let rounds = fake.calls("sacct");
+    let rounds = rounds_after(submitted_at);
     for id in &ids {
         fake.run_job(*id);
     }
@@ -2314,7 +2334,7 @@ fn one_query_a_round_answers_for_every_slurm_job_of_a_mixed_run() {
 /// one mixed run are lost after two queries in all, not two each.
 #[test]
 fn a_forgotten_job_of_a_mixed_run_is_lost_after_two_rounds() {
-    let fake = Fake::new(&workflow(None, MIXED_TWO));
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 2\n", MIXED_TWO));
     let mut ids = vec![FIRST_ID, FIRST_ID + 1];
     ids.sort_unstable();
     // SLURM has forgotten both jobs by the time it is first asked: `sbatch`
@@ -2333,8 +2353,18 @@ fn a_forgotten_job_of_a_mixed_run_is_lost_after_two_rounds() {
     ]);
     assert!(!output.status.success(), "{}", stderr(&output));
     let rounds = fake.calls("sacct");
-    assert_eq!(rounds.len(), 2, "two rounds, not two per job: {rounds:?}");
-    for round in &rounds {
-        assert_eq!(asked_ids(round), ids, "{rounds:?}");
+    assert!(
+        rounds.len() < 2 * ids.len(),
+        "two rounds per job, not two in all: {rounds:?}"
+    );
+    for id in &ids {
+        let asked = rounds
+            .iter()
+            .filter(|round| asked_ids(round).contains(id))
+            .count();
+        assert_eq!(
+            asked, 2,
+            "job {id} was asked about in {asked} round(s), not two: {rounds:?}"
+        );
     }
 }

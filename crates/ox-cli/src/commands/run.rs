@@ -396,10 +396,6 @@ fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
 /// directory is known. The same precedence as the executor branch below:
 /// a command-line flag, then the file.
 fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> SlurmConfig {
-    let api_url = args
-        .slurm_api
-        .clone()
-        .or_else(|| slurm_toml.and_then(|s| s.api_url.clone()));
     let interval = slurm_toml.and_then(|s| s.poll_interval).map_or(
         ox_exec_slurm::DEFAULT_POLL_INTERVAL,
         std::time::Duration::from_secs,
@@ -417,16 +413,11 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
             .qos
             .clone()
             .or_else(|| slurm_toml.and_then(|s| s.qos.clone())),
-        api_url: api_url.clone(),
-        token_cmd: slurm_toml.and_then(|s| {
-            // A command the file gives mints a token for the address the
-            // file names: `--slurm-api` pointing elsewhere does not inherit
-            // it, or one server would be handed another's authorisation.
-            let named = s.api_url.as_deref();
-            (named.is_none() || named == api_url.as_deref())
-                .then(|| s.token_cmd.clone())
-                .flatten()
-        }),
+        api_url: args
+            .slurm_api
+            .clone()
+            .or_else(|| slurm_toml.and_then(|s| s.api_url.clone())),
+        token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
         extra_flags: slurm_toml
             .map(|s| s.extra_flags.clone())
             .unwrap_or_default(),

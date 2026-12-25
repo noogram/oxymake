@@ -18,7 +18,8 @@ impl FollowPolicy {
     /// two transient failures without aborting a long run, but bounds retries
     /// when the endpoint disappears. Only an entirely successful round resets
     /// the count: a healthy job must not mask another job's persistent error.
-    /// Ray waits 3 seconds between rounds; SLURM waits 5. Request latency is
+    /// Ray waits 3 seconds between rounds; SLURM waits its `poll_interval`,
+    /// 30 seconds by default. Request latency is
     /// additional, so this is a round bound, not a wall-clock deadline.
     /// Tests inject both the interval and limit without waiting in real time.
     pub fn new(interval: Duration) -> Self {
