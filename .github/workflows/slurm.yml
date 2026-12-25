@@ -33,9 +33,15 @@ env:
 
 jobs:
   scenario:
-    name: Scenario against a real SLURM
+    name: Scenario against a real SLURM (${{ matrix.tracking }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Whom SLURM tells that a job is being stopped depends on how it tracks
+        # processes: the batch script alone, or every process of the job.
+        tracking: [cgroup, linuxproc]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,6 +86,8 @@ jobs:
 
       - name: Bring up a one-node cluster
         run: tests/slurm-ci/cluster-up.sh
+        env:
+          OX_CI_TRACKING: ${{ matrix.tracking }}
 
       - name: Run the scenario
         run: tests/slurm-ci/scenario.sh

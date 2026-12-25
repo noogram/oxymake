@@ -15,11 +15,28 @@
 # The node is declared with two CPUs wherever this runs, so that a graph wider
 # than two jobs has queued, running and completed jobs at the same time on a
 # CI runner as in a container.
+#
+# OX_CI_TRACKING says how SLURM knows the processes of a job, which decides
+# whom it tells at the time limit and on scancel:
+#   cgroup     the batch script and the tasks of srun. SLURM's default, and the
+#              default here where systemd runs, which gives slurmd its cgroup.
+#   linuxproc  every process of the job. The default elsewhere: a container has
+#              no cgroup of its own to give a job.
 set -euo pipefail
 
 host=$(hostname -s)
 rest_port=${OX_CI_REST_PORT:-6820}
 user=${SUDO_USER:-$(id -un)}
+systemd=no
+[ ! -d /run/systemd/system ] || systemd=yes
+tracking=${OX_CI_TRACKING:-$([ "$systemd" = yes ] && echo cgroup || echo linuxproc)}
+case "$tracking:$systemd" in
+    cgroup:yes | linuxproc:*) ;;
+    *)
+        echo "cluster-up: OX_CI_TRACKING=$tracking is not linuxproc, nor cgroup on a host where systemd runs" >&2
+        exit 2
+        ;;
+esac
 
 as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 # A daemon's log must be opened by root, not by the shell that calls sudo.
@@ -28,7 +45,7 @@ as_root_bg() { as_root sh -c "$1"; }
 # Not `sinfo -V` or `slurmctld -V`: with no slurm.conf yet, both go looking for
 # a configuration source and exit before they print anything.
 version=$(dpkg-query -W -f '${Version}' slurm-wlm 2> /dev/null || echo unknown)
-echo "== cluster-up: SLURM $version, host $host, submitting user $user"
+echo "== cluster-up: SLURM $version, host $host, submitting user $user, processes tracked by $tracking"
 
 # Where the packages install their own units, they start their own daemons at
 # install time; those read a configuration this script has not written yet.
@@ -105,9 +122,9 @@ SlurmdPidFile=/run/slurm/slurmd.pid
 SlurmctldLogFile=/var/log/slurm/slurmctld.log
 SlurmdLogFile=/var/log/slurm/slurmd.log
 MailProg=/bin/true
-# A container has no cgroup of its own to give a job, and the suite asserts on
-# job states and on accounting, never on an enforced limit.
-ProctrackType=proctrack/linuxproc
+# The suite asserts on job states, on accounting and on what a program is told,
+# never on an enforced limit.
+ProctrackType=proctrack/$tracking
 TaskPlugin=task/none
 SelectType=select/cons_tres
 SelectTypeParameters=CR_CPU_Memory
@@ -134,10 +151,11 @@ PartitionName=debug Nodes=ALL Default=YES MaxTime=10 State=UP
 PartitionName=oxpart Nodes=ALL Default=NO MaxTime=10 State=UP
 CONF
 
-# Without this, slurmd of 25.11 asks systemd for a scope for every slurmstepd
-# and refuses to start where there is no session bus.
-as_root tee /etc/slurm/cgroup.conf > /dev/null <<'CONF'
-CgroupPlugin=disabled
+# Unless told otherwise, slurmd of 25.11 asks systemd for a scope for every
+# slurmstepd and refuses to start where there is no session bus.
+# SignalChildrenProcesses keeps its default, which is what a site has.
+as_root tee /etc/slurm/cgroup.conf > /dev/null <<CONF
+CgroupPlugin=$([ "$tracking" = cgroup ] && echo autodetect || echo disabled)
 CONF
 
 as_root tee /etc/slurm/slurmdbd.conf > /dev/null <<CONF
@@ -183,7 +201,13 @@ done
 as_root sacctmgr -i add cluster ox-ci > /dev/null 2>&1 || true
 as_root /usr/sbin/slurmctld
 started slurmctld 15
-as_root /usr/sbin/slurmd
+if [ "$tracking" = cgroup ]; then
+    # Its unit asks systemd to let it manage the cgroup it is given.
+    as_root systemctl start slurmd ||
+        as_root journalctl --no-pager -n 20 -u slurmd 2>&1 | sed 's/^/      /'
+else
+    as_root /usr/sbin/slurmd
+fi
 started slurmd 15
 
 # The suite asks for an account that is not the user's default, for the same

@@ -821,7 +821,8 @@ say "resume: two jobs that need two executions, and one cancelled after its noti
 #   pause.py  ends when it is told, with exit code 0 and without its output:
 #             the missing output is what says that the work is unfinished
 #   work.py   saves when it is told and works on until SLURM stops it at the
-#             limit, as a program that trains and writes checkpoints does
+#             limit, as a program that trains and writes checkpoints does;
+#             <output>.stopped then has one line per SIGTERM
 resuming_programs() {
     cat > "$1/pause.py" <<'PY'
 import os, signal, sys, time
@@ -868,8 +869,13 @@ def notice(*_):
 
 
 signal.signal(signal.SIGUSR1, notice)
-while True:
-    time.sleep(1)
+stopped = []
+signal.signal(signal.SIGTERM, lambda *_: stopped.append(time.time()))
+while not stopped or time.time() < stopped[0] + 2:
+    time.sleep(0.1)
+with open(output + '.stopped', 'w') as record:
+    record.writelines('%d\n' % when for when in stopped)
+sys.exit(1)
 PY
 }
 # The executions one output took, as `OX_ATTEMPT` named them: "1 2".
@@ -930,7 +936,7 @@ can_before=$(next_id)
 (cd "$CANDIR" && "$OX" run --executor slurm > run.log 2>&1)
 can_job=$(job_named "$can_before" stopped || true)
 res_before=$(next_id)
-(cd "$RESDIR" && "$OX" run --executor slurm > run.log 2>&1)
+(cd "$RESDIR" && "$OX" run paused-after.txt worked-after.txt --executor slurm > run.log 2>&1)
 
 # A job cancelled once its program was told stays cancelled: the script gets the
 # same SIGTERM as at the time limit, and must not take one for the other.
@@ -1001,6 +1007,20 @@ resumed() {
 resumed resume-after-the-notice pauses paused.txt
 resumed resume-after-the-limit works worked.txt
 
+# <step name> <project> <output>: a program at work when SLURM stops the job is
+# told once, whether SLURM tells it or the script does, and has time to save.
+stopped_once() {
+    local seen
+    seen=$(grep -c . "$2/$3.stopped" 2> /dev/null) || seen=0
+    if [ "$seen" = 1 ]; then ok "$1"; else ko "$1" "the program saved with $seen SIGTERM seen"; fi
+}
+stopped_once resume-program-told-at-the-limit "$RESDIR" worked.txt
+if [ -n "$cancelled_at" ]; then
+    stopped_once resume-program-told-on-cancel "$CANDIR" stopped.txt
+else
+    ko resume-program-told-on-cancel "no job was cancelled between its notice and its limit"
+fi
+
 # SLURM starts a requeued job about two minutes later: look at the cancelled one
 # once that time has gone.
 if [ -z "$cancelled_at" ]; then
@@ -1014,6 +1034,69 @@ else
         ko resume-cancelled-stays-cancelled \
             "the job is $(state_of "$can_job" || echo unknown) after attempts '$attempts': $(tail -3 "$CANDIR/cancel.log" 2> /dev/null | tr '\n' ' ')"
     fi
+fi
+
+# =================================================================================
+# 7d. A program is told that its job is being stopped, and what reads its output
+# lives until it has saved (#72). Where SLURM tells every process itself, it
+# stops `tee` with the rest and `srun` kills its tasks: nothing to assert there.
+# =================================================================================
+say "scancel: a program behind a pipe and one started by srun save before the job ends"
+stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
+if [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" != proctrack/cgroup ]; then
+    for name in $stop_names; do skip "$name" "SLURM tells every process on this cluster"; done
+else
+    STOPDIR=$WORK/stop
+    project "$STOPDIR"
+    # It prints before it saves: with its reader gone, it fails.
+    cat > "$STOPDIR/save.py" <<'PY'
+import signal, sys, time
+
+output, told = sys.argv[1], []
+signal.signal(signal.SIGTERM, lambda *_: told.append(time.time()))
+open(output + '.ready', 'w').close()
+while not told or time.time() < told[0] + 2:
+    time.sleep(0.1)
+print('saving', flush=True)
+with open(output + '.saved', 'w') as saved:
+    saved.write('%d\n' % len(told))
+PY
+    cat >> "$STOPDIR/Oxymakefile.toml" <<'TOML'
+[rule.piped]
+output = ["piped.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:03:00" }
+shell = """
+cd . && python3 save.py {output} | tee {output}.log
+"""
+
+[rule.stepped]
+output = ["stepped.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:03:00" }
+shell = """
+cd . && srun python3 save.py {output} | tee {output}.log
+"""
+TOML
+    stop_before=$(next_id)
+    (cd "$STOPDIR" && "$OX" run piped.txt stepped.txt --executor slurm > run.log 2>&1)
+    both_ready() { [ -e "$STOPDIR/piped.txt.ready" ] && [ -e "$STOPDIR/stepped.txt.ready" ]; }
+    until_true 180 both_ready ||
+        echo "   the two programs did not start: $(tail -3 "$STOPDIR/run.log" | tr '\n' ' ')"
+    (cd "$STOPDIR" && "$OX" cancel > cancel.log 2>&1) || true
+    # <step name> <rule>: told once, its last line read, its file written.
+    saved_before_the_end() {
+        local job seen
+        job=$(job_named "$stop_before" "$2" || true)
+        # Accounting says CANCELLED before the processes of the job have ended.
+        until_true 30 test -s "$STOPDIR/$2.txt.saved" || true
+        seen=$(cat "$STOPDIR/$2.txt.saved" 2> /dev/null || echo none)
+        if [ "$seen" = 1 ] && grep -q saving "$STOPDIR/$2.txt.log"; then
+            ok "$1"
+        else
+            ko "$1" "job ${job:-none} ($(state_of "${job:-}" || echo unknown)): it saved with '$seen' SIGTERM seen, tee read '$(tr '\n' ' ' < "$STOPDIR/$2.txt.log" 2> /dev/null)'"
+        fi
+    }
+    saved_before_the_end cancel-program-behind-a-pipe-saves piped
+    saved_before_the_end cancel-program-under-srun-saves stepped
 fi
 
 # =================================================================================
