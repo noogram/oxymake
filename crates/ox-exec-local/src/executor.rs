@@ -384,12 +384,6 @@ threads = {threads}"#,
     )
 }
 
-/// Returns `true` if the conda `env` value looks like a YAML file spec
-/// (ends with `.yaml` or `.yml`) rather than a named environment.
-fn is_conda_file_spec(env: &str) -> bool {
-    ox_core::environment::is_conda_file(env)
-}
-
 /// Resolve a job's environment specification into a command wrapper.
 ///
 /// Returns the (possibly wrapped) command string and any extra environment
@@ -1437,14 +1431,18 @@ mod tests {
     }
 
     #[test]
-    fn is_conda_file_spec_detects_yaml() {
-        assert!(is_conda_file_spec("env.yaml"));
-        assert!(is_conda_file_spec("env.yml"));
-        assert!(is_conda_file_spec("path/to/environment.yaml"));
-        assert!(is_conda_file_spec("path/to/environment.yml"));
-        assert!(!is_conda_file_spec("myenv"));
-        assert!(!is_conda_file_spec("bioinfo"));
-        assert!(!is_conda_file_spec("yaml_env"));
+    fn a_conda_value_that_is_a_file_is_told_from_a_name() {
+        assert!(ox_core::environment::is_conda_file("env.yaml"));
+        assert!(ox_core::environment::is_conda_file("env.yml"));
+        assert!(ox_core::environment::is_conda_file(
+            "path/to/environment.yaml"
+        ));
+        assert!(ox_core::environment::is_conda_file(
+            "path/to/environment.yml"
+        ));
+        assert!(!ox_core::environment::is_conda_file("myenv"));
+        assert!(!ox_core::environment::is_conda_file("bioinfo"));
+        assert!(!ox_core::environment::is_conda_file("yaml_env"));
     }
 
     /// Every command the local executor builds, as a whole string. The
