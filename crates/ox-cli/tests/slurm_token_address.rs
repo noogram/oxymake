@@ -285,8 +285,14 @@ async fn status_of_a_run_at_an_unreadable_address_is_an_error() {
     let unread = status("theirs");
     let said = printed(&unread);
     assert!(!unread.status.success(), "{said}");
-    assert!(said.contains("run_remote_unavailable"), "{said}");
-    assert!(said.contains(&theirs.uri()), "{said}");
+    // The warning before it names the address too: look inside the error.
+    let error = String::from_utf8_lossy(&unread.stderr)
+        .lines()
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .unwrap_or_else(|| panic!("no structured error: {said}"));
+    assert_eq!(error["error"]["code"], "run_remote_unavailable", "{said}");
+    let reason = error["error"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(&theirs.uri()), "{said}");
 
     let read = status("ours");
     assert!(read.status.success(), "{}", printed(&read));

@@ -198,10 +198,9 @@ pub(super) fn has_jobs_in_flight(db: &StateDb, run_id: &str) -> Result<bool> {
 /// any, and the command that mints a token for that address.
 #[derive(Debug, Clone, Default)]
 pub(super) struct FileToken {
-    /// The addresses this command names for that token: the file's own
-    /// `api_url`, and for `ox run` the address `--slurm-api` gives, which the
-    /// operator named for this very command. Empty means the file names none,
-    /// so the token is not tied to any address.
+    /// The addresses that may be sent that token. Empty when the file names
+    /// no `api_url`: the token is then tied to no address. Otherwise that
+    /// address and, for `ox run`, the one `--slurm-api` gives.
     pub addresses: Vec<String>,
     pub token_cmd: Option<String>,
 }
