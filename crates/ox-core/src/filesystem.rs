@@ -389,8 +389,7 @@ pub fn warn_once(message: &str) {
 /// The path does not have to exist: the nearest existing ancestor answers,
 /// which is what a database about to be created needs.
 pub fn network_filesystem(path: &Path) -> Option<NetworkFilesystem> {
-    let path = canonical_existing(path)?;
-    probe(&path)
+    mounted_on(&canonical_existing(path)?)
 }
 
 /// `path` made absolute and canonical, or its nearest existing ancestor.
@@ -405,57 +404,65 @@ fn canonical_existing(path: &Path) -> Option<PathBuf> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn probe(path: &Path) -> Option<NetworkFilesystem> {
+#[cfg(target_os = "macos")]
+use macos::mounted_on;
+
+#[cfg(not(target_os = "macos"))]
+fn mounted_on(path: &Path) -> Option<NetworkFilesystem> {
+    parse_mountinfo(&mount_table()?, path)
+}
+
+/// The mounts this process sees, or `None` on a system without `/proc`.
+#[cfg(not(target_os = "macos"))]
+fn mount_table() -> Option<String> {
     // Bytes, not a string: one mount point that is not UTF-8 would make
     // `read_to_string` fail on the whole file and turn the detection off for
     // every path, including the one we are asked about.
     let mountinfo = std::fs::read("/proc/self/mountinfo").ok()?;
-    parse_mountinfo(&String::from_utf8_lossy(&mountinfo), path)
+    Some(String::from_utf8_lossy(&mountinfo).into_owned())
 }
 
 /// macOS has no `/proc`: `statfs` reports whether the mount is local, and
 /// which filesystem it is, but not its options.
 #[cfg(target_os = "macos")]
-fn probe(path: &Path) -> Option<NetworkFilesystem> {
+mod macos {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a NUL-terminated string that outlives the call,
-    // and `statfs` only writes the struct it is handed.
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
-        return None;
+    use super::NetworkFilesystem;
+
+    pub(super) fn mounted_on(path: &Path) -> Option<NetworkFilesystem> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a NUL-terminated string that outlives the call,
+        // and `statfs` only writes the struct it is handed.
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
+            return None;
+        }
+        // `MNT_LOCAL` is declared signed; the flag word is not.
+        if buf.f_flags & (libc::MNT_LOCAL as u32) != 0 {
+            return None;
+        }
+        // No name filter here: the flag has already said the mount is not
+        // local, and the names macOS uses are not the ones in
+        // NETWORK_FILESYSTEMS.
+        Some(NetworkFilesystem {
+            kind: text(&buf.f_fstypename)?.to_ascii_lowercase(),
+            mount_point: PathBuf::from(text(&buf.f_mntonname)?),
+            options: Vec::new(),
+        })
     }
-    // `MNT_LOCAL` is declared signed; the flag word is not.
-    if buf.f_flags & (libc::MNT_LOCAL as u32) != 0 {
-        return None;
+
+    /// Read a NUL-terminated field of a `statfs` struct.
+    fn text(field: &[libc::c_char]) -> Option<String> {
+        let bytes: Vec<u8> = field
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        String::from_utf8(bytes).ok()
     }
-    // No name filter here: the flag has already said the mount is not local,
-    // and the names macOS uses are not the ones in NETWORK_FILESYSTEMS.
-    let kind = c_array_to_string(&buf.f_fstypename)?.to_ascii_lowercase();
-    Some(NetworkFilesystem {
-        kind,
-        mount_point: PathBuf::from(c_array_to_string(&buf.f_mntonname)?),
-        options: Vec::new(),
-    })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn probe(_path: &Path) -> Option<NetworkFilesystem> {
-    None
-}
-
-/// Read a NUL-terminated field of a `statfs` struct.
-#[cfg(target_os = "macos")]
-fn c_array_to_string(field: &[libc::c_char]) -> Option<String> {
-    let bytes: Vec<u8> = field
-        .iter()
-        .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
-        .collect();
-    String::from_utf8(bytes).ok()
 }
 
 /// The network filesystem `path` lives on according to `mountinfo`, the text
@@ -539,23 +546,19 @@ fn covers(mount_point: &Path, path: &Path) -> bool {
 /// Byte by byte, because a mount point is bytes: anything that is not an
 /// escape is copied as it is, so a multi-byte character survives.
 fn unescape_octal(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // `get` and not a slice: a backslash before a multi-byte character
-        // would cut it, and this function takes any text, not only what the
-        // kernel wrote.
-        if bytes[i] == b'\\'
-            && let Some(digits) = field.get(i + 1..i + 4)
-            && let Ok(code) = u8::from_str_radix(digits, 8)
-        {
-            out.push(code);
-            i += 4;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+    let mut out: Vec<u8> = Vec::with_capacity(field.len());
+    let mut rest = field.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        // The three bytes after a backslash may be anything, half a character
+        // included: this function takes any text, not only what the kernel
+        // wrote.
+        let code = tail
+            .get(..3)
+            .filter(|_| byte == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        out.push(code.unwrap_or(byte));
+        rest = if code.is_some() { &tail[3..] } else { tail };
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -831,14 +834,92 @@ mod tests {
         assert!(is_missing_lock_failure(&lockless, SqliteFailure::Busy));
     }
 
+    fn lustre(option: &str) -> NetworkFilesystem {
+        NetworkFilesystem {
+            kind: "lustre".into(),
+            mount_point: PathBuf::from("/scratch"),
+            options: vec![option.into()],
+        }
+    }
+
+    /// Whether this process has printed `message`.
+    fn said(message: &str) -> bool {
+        let guard = WARNED.lock().unwrap();
+        guard.as_ref().is_some_and(|seen| seen.contains(message))
+    }
+
+    #[test]
+    fn only_a_lock_that_stops_at_the_node_is_warned_about() {
+        let path = Path::new("/scratch/one-node/.oxymake/state.db");
+        let warning = node_local_lock_warning(&lustre("localflock"), path, LockKind::Flock);
+        for part in ["lustre", "flock", "/scratch/one-node/", "one login node"] {
+            assert!(warning.contains(part), "{part} is missing: {warning}");
+        }
+        assert!(!warning.contains("  "), "{warning}");
+
+        warn_if_node_local(&lustre("flock"), path, LockKind::Flock);
+        assert!(!said(&warning), "a lock every host sees needs no warning");
+        warn_if_node_local(&lustre("localflock"), path, LockKind::Flock);
+        assert!(said(&warning));
+    }
+
+    #[test]
+    fn a_blocked_conversion_names_the_database_and_what_asked_for_it() {
+        let path = Path::new("/scratch/p/.oxymake/state.db");
+        let on_fs = wal_conversion_blocked_warning(Some(&lustre("flock")), path);
+        let forced = wal_conversion_blocked_warning(None, path);
+        assert!(on_fs.contains("lustre"), "{on_fs}");
+        assert!(forced.contains(JOURNAL_ENV), "{forced}");
+        for message in [on_fs, forced] {
+            assert!(message.contains("/scratch/p/.oxymake/state.db"));
+            assert!(!message.contains("  "), "{message}");
+        }
+    }
+
+    /// The only test of this process that touches the variable.
+    #[test]
+    fn the_variable_forces_the_journal_and_refuses_anything_else() {
+        let with = |value: &str| {
+            unsafe { std::env::set_var(JOURNAL_ENV, value) };
+            let read = journal_override();
+            unsafe { std::env::remove_var(JOURNAL_ENV) };
+            read
+        };
+        assert_eq!(with("wal"), Ok(Some(JournalMode::Wal)));
+        assert_eq!(with(" Rollback "), Ok(Some(JournalMode::Rollback)));
+        let error = with("journal").expect_err("not a journal").to_string();
+        assert!(
+            error.contains(JOURNAL_ENV) && error.contains("journal"),
+            "{error}"
+        );
+        assert_eq!(journal_override(), Ok(None));
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_answers_from_its_nearest_ancestor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        assert_eq!(canonical_existing(dir.path()), Some(real.clone()));
+        assert_eq!(canonical_existing(&dir.path().join("a/b.db")), Some(real));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mount_table_of_this_process_lists_the_root() {
+        let table = mount_table().expect("Linux has /proc/self/mountinfo");
+        let mut mounts = table.lines().filter_map(parse_mountinfo_line);
+        assert!(
+            mounts.any(|entry| entry.mount_point == Path::new("/")),
+            "{table}"
+        );
+    }
+
     #[test]
     fn warn_once_prints_a_message_once() {
         let unique = format!("warning: test message {}", std::process::id());
         warn_once(&unique);
         warn_once(&unique);
-        let guard = WARNED.lock().unwrap();
-        let seen = guard.as_ref().unwrap();
-        assert!(seen.contains(&unique));
+        assert!(said(&unique));
     }
 
     #[test]

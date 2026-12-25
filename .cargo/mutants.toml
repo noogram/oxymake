@@ -11,4 +11,10 @@ exclude_re = [
     # cannot differ on any accepted migration; weakening this defensive check
     # is equivalent. Preservation is asserted in schema2 integration tests.
     'replace \|\| with && in prepare$',
+    # Compiled on macOS only; the job runs on Linux.
+    ' macos::',
+    # No runner has a network mount, so `None` is their right answer for every
+    # path there. What they put together is tested on its own: the mount table,
+    # its parsing, the nearest existing ancestor of a path.
+    'replace (network_filesystem|mounted_on) -> .* with None$',
 ]
