@@ -2532,17 +2532,37 @@ fn clean_no_oxymake_dir() {
         .stdout(predicates::str::contains("Nothing to clean"));
 }
 
+/// Write a corrupt state.db with every sidecar a crash can leave behind.
+///
+/// `-journal` is the rollback journal, which is what a database on a network
+/// filesystem uses: after a crash during a commit it is a hot journal, and
+/// SQLite replays it into whatever database it finds at that path.
+fn corrupt_state_db_with_sidecars(oxdir: &std::path::Path) {
+    std::fs::create_dir_all(oxdir).unwrap();
+    std::fs::write(oxdir.join("state.db"), b"garbage, not a sqlite database").unwrap();
+    std::fs::write(oxdir.join("state.db-wal"), b"stale wal").unwrap();
+    std::fs::write(oxdir.join("state.db-shm"), b"stale shm").unwrap();
+    std::fs::write(oxdir.join("state.db-journal"), b"stale rollback journal").unwrap();
+}
+
+fn assert_no_state_db_left(oxdir: &std::path::Path) {
+    assert!(!oxdir.join("state.db").exists(), "state.db must be removed");
+    for sidecar in ["state.db-wal", "state.db-shm", "state.db-journal"] {
+        assert!(
+            !oxdir.join(sidecar).exists(),
+            "stale {sidecar} must be removed with the main file"
+        );
+    }
+}
+
 /// `ox clean --state` is the corruption escape hatch: it must delete
-/// state.db (and its WAL/SHM sidecars) WITHOUT opening the database,
+/// state.db (and every sidecar) WITHOUT opening the database,
 /// because a corrupt DB cannot be opened.
 #[test]
 fn clean_state_removes_corrupt_state_db() {
     let dir = tempfile::tempdir().unwrap();
     let oxdir = dir.path().join(".oxymake");
-    std::fs::create_dir_all(&oxdir).unwrap();
-    std::fs::write(oxdir.join("state.db"), b"garbage, not a sqlite database").unwrap();
-    std::fs::write(oxdir.join("state.db-wal"), b"stale wal").unwrap();
-    std::fs::write(oxdir.join("state.db-shm"), b"stale shm").unwrap();
+    corrupt_state_db_with_sidecars(&oxdir);
 
     ox().args(["clean", "--state", "--yes"])
         .current_dir(dir.path())
@@ -2550,19 +2570,28 @@ fn clean_state_removes_corrupt_state_db() {
         .success()
         .stdout(predicates::str::contains("state.db"));
 
-    assert!(!oxdir.join("state.db").exists(), "state.db must be removed");
-    assert!(
-        !oxdir.join("state.db-wal").exists(),
-        "stale -wal sidecar must be removed with the main file"
-    );
-    assert!(
-        !oxdir.join("state.db-shm").exists(),
-        "stale -shm sidecar must be removed with the main file"
-    );
+    assert_no_state_db_left(&oxdir);
 
     // The next open regenerates a fully usable DB at the latest schema.
     let db = ox_state::db::StateDb::open(&oxdir.join("state.db")).unwrap();
     assert_eq!(db.schema_version().unwrap(), 13);
+}
+
+/// `ox clean --all` removes the database too, and must take the same
+/// sidecars with it: one left behind is applied to the next database
+/// created at that path.
+#[test]
+fn clean_all_removes_state_db_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let oxdir = dir.path().join(".oxymake");
+    corrupt_state_db_with_sidecars(&oxdir);
+
+    ox().args(["clean", "--all", "--yes"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+
+    assert_no_state_db_left(&oxdir);
 }
 
 /// A corrupt state.db hit by the normal clean path (which opens the DB)

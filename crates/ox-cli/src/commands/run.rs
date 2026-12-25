@@ -1577,6 +1577,11 @@ fn local_executor(args: &RunArgs, event_bus: &EventBus) -> LocalExecutor {
 }
 
 pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
+    // Before anything else: a value OX_SQLITE_JOURNAL does not define makes
+    // both databases refuse to open, and the two warnings that follow would
+    // leave the run without cache or history — every job recomputed, nothing
+    // recorded. A typo must stop the command, not change what it does.
+    let _ = ox_core::filesystem::journal_override()?;
     let metadata: BTreeMap<String, String> = args.metadata.iter().cloned().collect();
     if args.profile.is_none() {
         validate_ray_flags(&args)?;
@@ -2465,8 +2470,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     }
     // Say which journal the databases are on, when it is not the usual one.
     // Only `ox run`: a reading command says nothing, so that `ox status`
-    // during a run stays one screen of state.
-    if let Some(ref db) = state_db
+    // during a run stays one screen of state. Not with --json: stdout is the
+    // event stream there, and one English line in it is not parseable.
+    if !args.json
+        && let Some(ref db) = state_db
         && let Some(line) = ox_core::filesystem::journal_notice(
             db.journal_mode(),
             ox_core::filesystem::network_filesystem(&state_db_path).as_ref(),
