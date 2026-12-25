@@ -76,8 +76,9 @@ writer's, in `reset_inactive_job_rows` at run start-up.
   *Dispatch-time claim* below).
 - Crash recovery is automatic: stale heartbeat → reclaim. No manual cleanup
   required.
-- The claim protocol works on NFS/network filesystems where SQLite WAL is
-  supported (same guarantees as local disk). The output-path locks do
+- The claim protocol works on a network filesystem whose file locks reach
+  every host sharing the database; the database takes a rollback journal
+  there, since WAL needs shared memory (ADR-004). The output-path locks do
   **not** carry that guarantee (see below); they are no longer what the
   exactly-once property rests on.
 - Session identity includes UUIDv4 suffix, preventing PID-reuse collisions.

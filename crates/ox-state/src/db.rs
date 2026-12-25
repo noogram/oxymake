@@ -42,6 +42,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ox_core::filesystem::{JournalMode, NetworkFilesystem, SqliteFailure};
 use ox_core::model::ContentHash;
 use rusqlite::Connection;
 
@@ -500,9 +501,11 @@ pub struct GateRecord {
 /// retains the name `StateDb` for source-level backward compatibility ; see
 /// the [`Ledger`](crate::Ledger) type alias for the new vocabulary.
 ///
-/// Wraps a single `rusqlite::Connection` with WAL mode enabled for
-/// concurrent reader access.  All write operations use transactions
-/// to maintain atomicity.
+/// Wraps a single `rusqlite::Connection`.  Its journal follows the
+/// filesystem: WAL on a local disk, for concurrent reader access, and a
+/// rollback journal on a network filesystem, which has no shared memory for
+/// the log (ADR-004).  All write operations use transactions to maintain
+/// atomicity.
 ///
 /// # Example
 ///
@@ -520,6 +523,10 @@ pub struct GateRecord {
 /// ```
 pub struct StateDb {
     conn: Connection,
+    /// The journal the database is actually on, which is not always the one
+    /// the filesystem asked for: a conversion another process blocks leaves
+    /// it in WAL.
+    journal_mode: JournalMode,
 }
 
 /// Does this SQLite error indicate a corrupt database file?
@@ -537,50 +544,139 @@ fn is_corruption(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// `PRAGMA journal_mode=WAL`, retried for up to ~30 s while another
-/// connection holds the lock the switch needs (SQLITE_BUSY / SQLITE_LOCKED
-/// bypass `busy_timeout` for this pragma).
-fn set_wal_journal_mode(conn: &Connection) -> Result<(), StateError> {
+/// Which journal `conn` is on now.
+fn current_journal_mode(conn: &Connection) -> Result<Option<JournalMode>, StateError> {
+    let value: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    Ok(JournalMode::from_pragma(&value))
+}
+
+/// Put `conn` on `wanted`, and report the journal it ended up on.
+///
+/// Switching the journal mode needs an exclusive lock that SQLite does not
+/// route through `busy_timeout`, so the two directions are not waited for
+/// the same way:
+///
+/// - To WAL, a peer opening the same fresh database holds the file for as
+///   long as it takes to create the schema, so the switch is retried for
+///   ~30 s (two cold-start `ox run`).
+/// - Out of WAL, whoever holds the lock is a process *using* the database,
+///   and waiting for it would stop `ox status` for 30 s during
+///   `ox run --follow`. The database stays in WAL, with one warning, and
+///   the next opening tries again.
+fn set_journal_mode(
+    conn: &Connection,
+    wanted: JournalMode,
+    path: &Path,
+    fs: Option<&NetworkFilesystem>,
+) -> Result<JournalMode, StateError> {
+    if current_journal_mode(conn)? == Some(wanted) {
+        return Ok(wanted);
+    }
+    let statement = format!("PRAGMA journal_mode={};", wanted.pragma_value());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
-            Ok(()) => return Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(e.into()),
+        let err = match conn.execute_batch(&statement) {
+            Ok(()) => return Ok(wanted),
+            Err(err) => err,
+        };
+        if failure_kind(&err) != SqliteFailure::Busy {
+            return Err(err.into());
         }
+        if wanted == JournalMode::Rollback {
+            ox_core::filesystem::warn_once(&ox_core::filesystem::wal_conversion_blocked_warning(
+                fs, path,
+            ));
+            return Ok(JournalMode::Wal);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(err.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// How `err` reads to the filesystem layer.
+///
+/// Only the four extended codes SQLite reserves for a refused lock call say
+/// that the filesystem serves no lock; plain `SQLITE_IOERR` covers a full
+/// quota, a stale handle and a server that went away, which a mount option
+/// would not cure.
+fn failure_kind(err: &rusqlite::Error) -> SqliteFailure {
+    let rusqlite::Error::SqliteFailure(err, _) = err else {
+        return SqliteFailure::Other;
+    };
+    match err.extended_code {
+        rusqlite::ffi::SQLITE_IOERR_LOCK
+        | rusqlite::ffi::SQLITE_IOERR_RDLOCK
+        | rusqlite::ffi::SQLITE_IOERR_UNLOCK
+        | rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK => SqliteFailure::LockRefused,
+        _ => match err.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                SqliteFailure::Busy
+            }
+            _ => SqliteFailure::Other,
+        },
+    }
+}
+
+/// Say what an error from the open-and-migrate sequence really is.
+///
+/// SQLite reports corruption lazily — `Connection::open` succeeds and the
+/// first pragma or statement fails — so the whole sequence is wrapped.
+fn classify_open_error(err: StateError, path: &Path, fs: Option<&NetworkFilesystem>) -> StateError {
+    let StateError::Db(db_err) = err else {
+        return err;
+    };
+    // A corrupt database must not bubble as a raw SQLite error: state.db is
+    // a regenerable cache, and the user needs to learn the escape hatch
+    // (`ox clean --state`).
+    if is_corruption(&db_err) {
+        return StateError::Corrupt {
+            path: path.display().to_string(),
+            source: db_err,
+        };
+    }
+    // A filesystem that refuses the lock call says so with one of four
+    // extended codes. Said plainly it is something to ask the site for, so
+    // the message names the filesystem and what to ask.
+    if let Some(fs) = fs
+        && ox_core::filesystem::is_missing_lock_failure(fs, failure_kind(&db_err))
+    {
+        return StateError::NoFileLocks {
+            message: ox_core::filesystem::lock_failure_message(
+                fs,
+                path,
+                ox_core::filesystem::LockKind::Fcntl,
+            ),
+            source: db_err,
+        };
+    }
+    StateError::Db(db_err)
 }
 
 impl StateDb {
     /// Open (or create) the state database at `path`.
     ///
-    /// Enables WAL mode for concurrent access and runs any pending
-    /// schema migrations.  After this call the database is guaranteed
-    /// to be at the latest schema version.
+    /// Chooses the journal from the filesystem — WAL on a local disk, a
+    /// rollback journal on a network one, `OX_SQLITE_JOURNAL` overriding —
+    /// converting a database left in the other mode, and runs any pending
+    /// schema migrations.  After this call the database is guaranteed to be
+    /// at the latest schema version.
     pub fn open(path: &Path) -> Result<Self, StateError> {
-        Self::open_inner(path).map_err(|err| match err {
-            // A corrupt database must not bubble as a raw SQLite error:
-            // state.db is a regenerable cache, and the user needs to learn
-            // the escape hatch (`ox clean --state`). SQLite reports
-            // corruption lazily — Connection::open succeeds and the first
-            // pragma or statement fails — so the mapping wraps the whole
-            // open-and-migrate sequence.
-            StateError::Db(db_err) if is_corruption(&db_err) => StateError::Corrupt {
-                path: path.display().to_string(),
-                source: db_err,
-            },
-            other => other,
-        })
+        // WAL shares memory between the processes that open the database,
+        // which a network filesystem does not provide between hosts, so a
+        // database on one takes the rollback journal instead. One function
+        // answers for both databases; `OX_SQLITE_JOURNAL` decides instead.
+        let (wanted, fs) = ox_core::filesystem::journal_for_path(path)?;
+        Self::open_inner(path, wanted, fs.as_ref())
+            .map_err(|err| classify_open_error(err, path, fs.as_ref()))
     }
 
-    fn open_inner(path: &Path) -> Result<Self, StateError> {
+    fn open_inner(
+        path: &Path,
+        wanted: JournalMode,
+        fs: Option<&NetworkFilesystem>,
+    ) -> Result<Self, StateError> {
         let conn = Connection::open(path)?;
 
         // busy_timeout=30s: when another session holds the write lock,
@@ -589,12 +685,12 @@ impl StateDb {
         // cluster, two terminals, parallel CI) break the daemon-free
         // "atomic SQLite claims" concurrency model on first contention.
         conn.execute_batch("PRAGMA busy_timeout=30000;")?;
-        // WAL mode allows concurrent readers and a single writer —
-        // essential for the cooperative multi-session model. Switching the
-        // journal mode needs an exclusive lock that SQLite does not route
-        // through the busy handler, so retry while a peer opening the same
-        // fresh database holds the file (two cold-start `ox run`).
-        set_wal_journal_mode(&conn)?;
+        let journal_mode = set_journal_mode(&conn, wanted, path, fs)?;
+        if let Some(fs) = fs {
+            // Locks that stop at the node keep two processes of this host
+            // apart and nothing else, so only one host may use the project.
+            ox_core::filesystem::warn_if_node_local(fs, path, ox_core::filesystem::LockKind::Fcntl);
+        }
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         // synchronous=FULL: fsync on every commit AND on every WAL checkpoint.
         // The SQLite default with WAL is NORMAL, which skips the per-commit
@@ -607,7 +703,16 @@ impl StateDb {
 
         migration::migrate(&conn)?;
 
-        Ok(Self { conn })
+        Ok(Self { conn, journal_mode })
+    }
+
+    /// The journal this connection is on.
+    ///
+    /// Not always the one the filesystem asks for: a conversion out of WAL
+    /// that another process blocked leaves the database in WAL until the
+    /// next opening.
+    pub fn journal_mode(&self) -> JournalMode {
+        self.journal_mode
     }
 
     /// Return the current schema version.
@@ -2809,6 +2914,57 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// A network filesystem that serves locks, for the classification tests.
+    fn lustre_with_flock() -> ox_core::filesystem::NetworkFilesystem {
+        ox_core::filesystem::NetworkFilesystem {
+            kind: "lustre".into(),
+            mount_point: std::path::PathBuf::from("/scratch"),
+            options: vec!["rw".into(), "flock".into()],
+        }
+    }
+
+    fn sqlite_failure(result_code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(result_code),
+            Some("disk I/O error".into()),
+        )
+    }
+
+    #[test]
+    fn a_refused_lock_names_the_filesystem_and_a_write_error_does_not() {
+        let fs = lustre_with_flock();
+        let path = std::path::Path::new("/scratch/p/.oxymake/state.db");
+
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_RDLOCK,
+            rusqlite::ffi::SQLITE_IOERR_LOCK,
+            rusqlite::ffi::SQLITE_IOERR_UNLOCK,
+            rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
+        ] {
+            let classified =
+                classify_open_error(StateError::Db(sqlite_failure(code)), path, Some(&fs));
+            assert!(
+                matches!(classified, StateError::NoFileLocks { .. }),
+                "{code:#x} must read as a refused lock, got {classified:?}"
+            );
+        }
+
+        // A full quota, a stale handle or a server that went away is an I/O
+        // error too, and a mount option would not cure it.
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_READ,
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+        ] {
+            let classified =
+                classify_open_error(StateError::Db(sqlite_failure(code)), path, Some(&fs));
+            assert!(
+                matches!(classified, StateError::Db(_)),
+                "{code:#x} must stay the plain error, got {classified:?}"
+            );
+        }
+    }
 
     fn temp_db() -> (NamedTempFile, StateDb) {
         let tmp = NamedTempFile::new().unwrap();

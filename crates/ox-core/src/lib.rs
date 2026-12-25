@@ -79,6 +79,8 @@
 //! - [`disk_writer`] / [`memory_map`] — output materialization
 //!   helpers. Where the engine touches the filesystem, it goes through
 //!   these.
+//! - [`filesystem`] — which kind of filesystem a path lives on, and what
+//!   its mount options say about SQLite's journal and about file locks.
 //!
 //! ## What this crate never does
 //!
@@ -124,6 +126,7 @@ pub mod dag;
 pub mod disk_writer;
 pub mod error;
 pub mod event;
+pub mod filesystem;
 pub mod hashing;
 pub mod job_graph;
 pub mod memory_map;

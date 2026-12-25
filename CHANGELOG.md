@@ -23,6 +23,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A project on a shared filesystem is supported.** `state.db` and `cache.db`
+  read the kind of filesystem they are on and take SQLite's rollback journal
+  on a network one (NFS, Lustre, GPFS, CIFS/SMB, BeeGFS, CephFS, AFS, PanFS,
+  9p) instead of the write-ahead log, which needs memory shared between the
+  processes that open the database and so does not work between hosts. Several
+  login nodes can therefore share one project, as far as that filesystem's
+  file locks reach. A database left in WAL mode is converted the first time an
+  `ox` command opens it alone; a command that finds another process using it
+  says so once and carries on in WAL rather than refuse. `ox run` prints one
+  line when the rollback journal is in use; the reading commands print
+  nothing. Measured between two login nodes on Lustre mounted with `flock`;
+  nothing was measured on NFS or GPFS (#71). **Upgrade every host of a shared
+  project together:** 0.9.2 and earlier switch the database back to WAL every
+  time they open it, so one old `ox` left on a login node undoes the
+  conversion for everyone.
+- **A mount that serves no file lock now says what to ask the site for.**
+  SQLite answers a refused lock call with one of four extended codes
+  (`SQLITE_IOERR_LOCK`, `_RDLOCK`, `_UNLOCK`, `_CHECKRESERVEDLOCK`), and only
+  those: `ox` turns them into a message naming the filesystem, the path and
+  what to ask for — the `flock` mount option on Lustre, the lock service
+  (`lockd`, `statd`) or NFS version 4 on NFS. A full quota or a server that
+  went away stays the error it is. The databases then fail to open, so a
+  SLURM run stops and a local run goes on without cache or history. A mount
+  whose locks stop at the node (`localflock`, `nolock`, `local_lock`) warns
+  once: use one login node. The SLURM submission lock, which takes `flock`
+  where SQLite takes `fcntl`, gives the same message and the same warning
+  (#71).
+- `OX_SQLITE_JOURNAL=wal|rollback` forces the journal of both databases, for a
+  filesystem OxyMake does not recognise or to keep the write-ahead log on one
+  it does. Any other value is an error. Unstable; see
+  `docs/format/env-vars.md` (#71).
+- `ox_core::filesystem`, a new module: the kind and mount options of the
+  network filesystem a path is on, the journal that follows from it, and how
+  far that mount's file locks reach. Unstable (#71).
 - A rule can choose its SLURM account, node feature and threading: `account`,
   `constraint` and `hint` join the keys a rule's `resources` accepts, with the
   same precedence as `partition` and `qos` — the rule overrides

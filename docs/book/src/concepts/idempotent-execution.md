@@ -52,8 +52,10 @@ conflicts.
 
 ### How It Works
 
-OxyMake uses SQLite (WAL mode) as a coordination layer. When a session
-wants to execute a job, it claims it atomically:
+OxyMake uses SQLite as a coordination layer — WAL mode on a local disk, a
+rollback journal on a network filesystem, which has no shared memory for the
+log (ADR-004). When a session wants to execute a job, it claims it
+atomically:
 
 ```sql
 UPDATE jobs SET status = 'running', session_id = ?, locked_by = ?

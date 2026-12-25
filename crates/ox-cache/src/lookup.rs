@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use ox_core::filesystem::{JournalMode, NetworkFilesystem, SqliteFailure};
 use ox_core::model::{ContentHash, PlatformScope};
 use ox_core::output_visibility::output_exists;
 
@@ -101,25 +102,99 @@ pub struct CacheStore {
     input_memo: HashMap<PathBuf, ContentHash>,
 }
 
-/// `PRAGMA journal_mode=wal`, retried for up to ~30 s while another
-/// connection holds the lock the switch needs (SQLITE_BUSY / SQLITE_LOCKED
-/// are not routed through `busy_timeout` for this pragma).
-fn set_wal_journal_mode(conn: &Connection) -> Result<(), CacheError> {
+/// Which journal `conn` is on now.
+fn current_journal_mode(conn: &Connection) -> Option<JournalMode> {
+    let value: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .ok()?;
+    JournalMode::from_pragma(&value)
+}
+
+/// Put `conn` on `wanted`, and report the journal it ended up on.
+///
+/// The switch needs an exclusive lock that SQLite does not route through
+/// `busy_timeout`. Going to WAL waits ~30 s for a peer that is creating the
+/// same fresh database; coming out of WAL does not wait at all, because
+/// whoever holds the lock is a process using the cache and a reading
+/// command must not stop for it. The database then stays in WAL, with one
+/// warning, and the next opening tries again.
+fn set_journal_mode(
+    conn: &Connection,
+    wanted: JournalMode,
+    path: &Path,
+    fs: Option<&NetworkFilesystem>,
+) -> Result<JournalMode, CacheError> {
+    if current_journal_mode(conn) == Some(wanted) {
+        return Ok(wanted);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match conn.pragma_update(None, "journal_mode", "wal") {
-            Ok(()) => return Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(CacheError::Manifest(format!("sqlite pragma: {e}"))),
+        let err = match conn.pragma_update(None, "journal_mode", wanted.pragma_value()) {
+            Ok(()) => return Ok(wanted),
+            Err(err) => err,
+        };
+        if failure_kind(&err) != SqliteFailure::Busy {
+            return Err(sqlite_error("sqlite pragma", err, path, fs));
         }
+        if wanted == JournalMode::Rollback {
+            ox_core::filesystem::warn_once(&ox_core::filesystem::wal_conversion_blocked_warning(
+                fs, path,
+            ));
+            return Ok(JournalMode::Wal);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(sqlite_error("sqlite pragma", err, path, fs));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// How `err` reads to the filesystem layer.
+///
+/// Only the four extended codes SQLite reserves for a refused lock call say
+/// that the filesystem serves no lock; plain `SQLITE_IOERR` covers a full
+/// quota, a stale handle and a server that went away, which a mount option
+/// would not cure.
+fn failure_kind(err: &rusqlite::Error) -> SqliteFailure {
+    let rusqlite::Error::SqliteFailure(err, _) = err else {
+        return SqliteFailure::Other;
+    };
+    match err.extended_code {
+        rusqlite::ffi::SQLITE_IOERR_LOCK
+        | rusqlite::ffi::SQLITE_IOERR_RDLOCK
+        | rusqlite::ffi::SQLITE_IOERR_UNLOCK
+        | rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK => SqliteFailure::LockRefused,
+        _ => match err.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                SqliteFailure::Busy
+            }
+            _ => SqliteFailure::Other,
+        },
+    }
+}
+
+/// Turn a SQLite failure into the message an operator can act on: a
+/// filesystem that serves no file lock answers SQLite with an I/O error,
+/// which on its own says nothing about the mount option to ask for.
+fn sqlite_error(
+    context: &str,
+    err: rusqlite::Error,
+    path: &Path,
+    fs: Option<&NetworkFilesystem>,
+) -> CacheError {
+    if let Some(fs) = fs
+        && ox_core::filesystem::is_missing_lock_failure(fs, failure_kind(&err))
+    {
+        return CacheError::NoFileLocks {
+            message: ox_core::filesystem::lock_failure_message(
+                fs,
+                path,
+                ox_core::filesystem::LockKind::Fcntl,
+            ),
+            source: err,
+        };
+    }
+    CacheError::Manifest(format!("{context}: {err}"))
 }
 
 /// Add cache-entry provenance columns introduced after the original SQLite
@@ -197,21 +272,32 @@ impl CacheStore {
         std::fs::create_dir_all(&cache_dir)?;
         let db_path = cache_dir.join("cache.db");
 
+        // WAL shares memory between the processes that open the database,
+        // which a network filesystem does not provide between hosts, so a
+        // cache on one takes the rollback journal instead. One function
+        // answers for both databases; `OX_SQLITE_JOURNAL` decides instead.
+        let (wanted, fs) = ox_core::filesystem::journal_for_path(&db_path)?;
+
         let mut conn = Connection::open(&db_path)
-            .map_err(|e| CacheError::Manifest(format!("sqlite open: {e}")))?;
+            .map_err(|e| sqlite_error("sqlite open", e, &db_path, fs.as_ref()))?;
 
         // Wait for a peer's lock instead of failing: two `ox run` starting
-        // together in a fresh directory otherwise race the WAL switch and
-        // the schema creation below, and the loser reports the manifest
+        // together in a fresh directory otherwise race the journal switch
+        // and the schema creation below, and the loser reports the manifest
         // as "corrupted: database is locked".
         conn.busy_timeout(std::time::Duration::from_secs(30))
-            .map_err(|e| CacheError::Manifest(format!("sqlite busy_timeout: {e}")))?;
+            .map_err(|e| sqlite_error("sqlite busy_timeout", e, &db_path, fs.as_ref()))?;
 
-        // WAL mode for concurrent reads + single-writer performance.
-        // Switching the journal mode needs an exclusive lock and SQLite does
-        // not run the busy handler for it, so retry while a peer that is
-        // opening the same fresh manifest holds the file.
-        set_wal_journal_mode(&conn)?;
+        set_journal_mode(&conn, wanted, &db_path, fs.as_ref())?;
+        if let Some(fs) = fs.as_ref() {
+            // Locks that stop at the node keep two processes of this host
+            // apart and nothing else, so only one host may use the project.
+            ox_core::filesystem::warn_if_node_local(
+                fs,
+                &db_path,
+                ox_core::filesystem::LockKind::Fcntl,
+            );
+        }
 
         // NOTE: The `mtime_secs` column now stores nanoseconds (not seconds)
         // for sub-second precision. The column name is kept for backward
@@ -1189,6 +1275,55 @@ impl CacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network filesystem that serves locks, for the classification tests.
+    fn lustre_with_flock() -> ox_core::filesystem::NetworkFilesystem {
+        ox_core::filesystem::NetworkFilesystem {
+            kind: "lustre".into(),
+            mount_point: std::path::PathBuf::from("/scratch"),
+            options: vec!["rw".into(), "flock".into()],
+        }
+    }
+
+    fn sqlite_failure(result_code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(result_code),
+            Some("disk I/O error".into()),
+        )
+    }
+
+    #[test]
+    fn a_refused_lock_names_the_filesystem_and_a_write_error_does_not() {
+        let fs = lustre_with_flock();
+        let path = std::path::Path::new("/scratch/p/.oxymake/state.db");
+
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_RDLOCK,
+            rusqlite::ffi::SQLITE_IOERR_LOCK,
+            rusqlite::ffi::SQLITE_IOERR_UNLOCK,
+            rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
+        ] {
+            let classified = sqlite_error("sqlite open", sqlite_failure(code), path, Some(&fs));
+            assert!(
+                matches!(classified, CacheError::NoFileLocks { .. }),
+                "{code:#x} must read as a refused lock, got {classified:?}"
+            );
+        }
+
+        // A full quota, a stale handle or a server that went away is an I/O
+        // error too, and a mount option would not cure it.
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_READ,
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+        ] {
+            let classified = sqlite_error("sqlite open", sqlite_failure(code), path, Some(&fs));
+            assert!(
+                matches!(classified, CacheError::Manifest(_)),
+                "{code:#x} must stay the plain error, got {classified:?}"
+            );
+        }
+    }
 
     /// Deterministic valid ContentHash from a test label (64 hex chars).
     fn ch(label: &str) -> ContentHash {

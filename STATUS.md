@@ -461,6 +461,9 @@ canonical list lives in `docs/format/env-vars.md`.
 
 - `OX_SESSION_LEASE_SECS` — lease (seconds) of an `ox run` session's job
   claims before a peer may reclaim them (ADR-012); default 90.
+- `OX_SQLITE_JOURNAL` — forces the SQLite journal of `state.db` and
+  `cache.db` (`wal` or `rollback`); unset, the journal follows the
+  filesystem (ADR-004).
 - Anything else prefixed with `OX_` not in this list. If you read or
   set it, expect it to change.
 

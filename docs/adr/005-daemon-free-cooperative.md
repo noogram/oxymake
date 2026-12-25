@@ -31,7 +31,9 @@ not "launch these jobs" (imperative).
 - No daemon to deploy, manage, or restart
 - Multiple `ox run` processes work on disjoint subgraphs without conflict
 - Idempotent by construction: same command twice = no extra work
-- Requires SQLite on local filesystem (not NFS)
+- Requires a filesystem whose file locks SQLite can take. A network
+  filesystem works as far as its locks reach, on a rollback journal
+  instead of WAL (ADR-004)
 - Heartbeat-based stale detection has a 2-minute window where a slow
   session could be incorrectly declared dead (mitigated by two-phase reclaim)
 

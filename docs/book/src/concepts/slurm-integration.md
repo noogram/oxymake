@@ -17,14 +17,19 @@ their ends, and takes it from there.
 
 Coming back on a different login node needs that node to see the same project
 directory, because everything a command reads is in `state.db` and in the job
-directories. **A project on a network filesystem is not officially supported
-yet** ([#71](https://github.com/noogram/oxymake/issues/71)): `state.db` is
-opened in SQLite WAL mode on every filesystem, and OxyMake neither detects the
-filesystem nor warns. One measurement exists — on a Lustre filesystem mounted
-with `flock`, between two login nodes of one site, four processes writing the
-same SQLite database produced no lost update, no stale read and no error
-(2026-12-24) — and that is one measurement on one mount, not a supported
-configuration.
+directories. **Several login nodes sharing one project on a shared filesystem
+are supported, as far as that filesystem's file locks reach**
+([#71](https://github.com/noogram/oxymake/issues/71)). `ox` reads the kind of
+filesystem `.oxymake` is on and opens `state.db` and `cache.db` with a
+rollback journal there instead of SQLite's write-ahead log, which needs memory
+shared between the processes that open the database and therefore does not
+work between hosts; `ox run` says so in one line. A database left in WAL mode
+by an earlier release is converted the first time an `ox` command opens it
+alone. Measured on a Lustre filesystem mounted with `flock`, between two login
+nodes of one site: four processes writing the same database recorded every
+transaction, with no stale read and no error, and the submission lock held two
+`ox run` started in the same second apart (2026-12-24). Nothing was measured on
+NFS or GPFS.
 
 ### The commands, in order
 
@@ -144,10 +149,10 @@ finish submitting to SLURM…`, then finds the jobs the first one submitted and
 submits none of them again. The lock is held by the operating system, so it is
 released whether the process exits, is killed, or dies. A filesystem that
 cannot lock — some network filesystems do not — is an error raised before
-anything is submitted. Some mounts accept the lock but keep it to one host:
-Lustre with `localflock`, NFS with `nolock` or `local_lock`. `ox` cannot tell,
-so two login nodes could each submit the graph; there, start `ox` from one of
-them. [Validate on a Real
+anything is submitted, and the message names the filesystem and the mount
+option to ask for. Some mounts accept the lock but keep it to one host: Lustre
+with `localflock`, NFS with `nolock` or `local_lock`. `ox` reads those options
+and warns once; there, start `ox` from one login node only. [Validate on a Real
 Cluster](../cookbook/slurm-validation.md#8-two-login-nodes-at-once) has the
 check.
 
@@ -219,9 +224,10 @@ Plainly, before you plan a campaign around this:
   ([#72](https://github.com/noogram/oxymake/issues/72)).
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
   whole run back on the scheduler, which needs the `ox` process to stay alive.
-- **The project must be where both sides can reach it**, and a project on a
-  network filesystem is not officially supported yet
-  ([#71](https://github.com/noogram/oxymake/issues/71)).
+- **The project must be where both sides can reach it.** On a shared
+  filesystem the databases take a rollback journal; a mount that serves no
+  file lock is refused, and one whose locks stop at the node is usable from
+  one login node only ([#71](https://github.com/noogram/oxymake/issues/71)).
 - **A local run and a SLURM run of the same jobs, started at the same time, do
   not see each other.** The submission lock holds two SLURM submissions apart,
   not a SLURM submission and a local run.
@@ -852,16 +858,17 @@ shell = "apptainer exec /shared/images/pytorch-24.01.sif python infer.py"
 ## Shared Filesystem Constraint
 
 Job scripts, inputs and outputs must live on a filesystem visible to both the
-submitting node and the compute nodes — while `state.db` must **not**:
+submitting node and the compute nodes. `state.db` lives in `.oxymake/` beside
+the project, wherever that is — a local disk or the shared filesystem itself:
 
 ```mermaid
 flowchart LR
     subgraph "Login / Submit Node"
         OX["ox run<br/>--executor slurm"]
-        WS["workspace/<br/><i>Local disk only</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
     end
 
     subgraph "Shared Filesystem<br/>(NFS / Lustre / GPFS)"
+        WS["workspace/<br/><i>rollback journal here</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
         STAGE["staging_dir/<br/><i>scripts, logs, records</i>"]
     end
 
@@ -881,21 +888,26 @@ flowchart LR
     style STAGE fill:#cfc,stroke:#333
 ```
 
-**Critical constraint**: `state.db` uses SQLite WAL mode, which does
-**not** work on network filesystems (NFS, Lustre, GPFS). The `ox run`
-process must execute on a node with local disk. Compute nodes never
-access `state.db` — they only read sbatch scripts and read/write data
-files.
+**Critical constraint**: `state.db` needs file locks that reach every host
+that opens it. It uses SQLite's write-ahead log on a local disk and a rollback
+journal on a network filesystem (NFS, Lustre, GPFS), where the log's shared
+memory does not exist between hosts. A mount that serves no lock at all makes
+the databases fail to open, with a message naming the filesystem and what to
+ask the site for: a SLURM run stops there, a local run warns and carries on
+without cache or history. Compute nodes never access `state.db` — they only
+read sbatch scripts and read/write data files.
 
-**This constrains the whole workspace, not just the database.** `.oxymake/` is
+**This concerns the whole workspace, not just the database.** `.oxymake/` is
 created in the working directory and cannot be relocated — there is no flag,
 config key, or environment variable for it — and a rule's inputs and outputs
 are resolved against that same directory. So the database cannot be kept on
-local disk while the project tree sits on shared storage: the entire workspace
-has to be on local disk, and the compute nodes must be able to reach it. On a
+local disk while the project tree sits on shared storage: the workspace is
+wherever the project is, and the compute nodes must be able to reach it. On a
 cluster where `$HOME` is the only path visible to compute nodes and is itself
-NFS, there is no supported configuration; that is a known limitation
-([#71](https://github.com/noogram/oxymake/issues/71)), not a tuning question.
+NFS, that is the supported arrangement as long as the mount serves file locks
+between the login nodes ([#71](https://github.com/noogram/oxymake/issues/71));
+`ox` does not promise more than it can read from the mount options, and
+nothing has been measured on NFS.
 
 `staging_dir` defaults to `.oxymake/runs` inside the project, so by default it
 inherits that constraint. Point it at a path the compute nodes can read if the
@@ -1080,7 +1092,7 @@ procedure.
 | **Two `ox run --executor slurm` at once** | The second waits for the first to finish submitting, then adopts its jobs. A SLURM run and a *local* run started together do not see each other. |
 | **SLURM unreachable with jobs in flight** | Every executor refuses, so nothing writes the outputs twice. Run again when SLURM answers; `ox clean --state-only --force` forgets the jobs for good. |
 | **Expecting `ox plan` to know the queue** | `ox plan` and `ox run --dry-run` never ask SLURM. Use `ox status`. |
-| **state.db on NFS** | Run `ox run` on a node with local disk. SQLite WAL mode fails on network filesystems ([#71](https://github.com/noogram/oxymake/issues/71)). |
+| **state.db on a shared filesystem** | Supported: the databases take a rollback journal there, and `ox run` says so. A mount with no file locks makes them fail to open, naming what to ask the site for — a SLURM run stops, a local run goes on without cache or history; one whose locks stop at the node warns, so use a single login node ([#71](https://github.com/noogram/oxymake/issues/71)). |
 | **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
 | **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
 | **Containers and interpreters on HPC** | Every environment but `conda` is **not applied** — `docker`, `apptainer`, `nix`, and `uv` whether it names a project or a requirements file — and such jobs are never cached. Put the `apptainer exec …` or `uv run …` invocation in the rule command. |

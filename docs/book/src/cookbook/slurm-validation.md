@@ -210,8 +210,10 @@ the command fails and nothing is recorded as cancelled.
 
 Skip this step if a project is only ever driven from one host. A lock file in
 `.oxymake/` keeps two `ox run` from submitting the same jobs, and whether it
-holds between two hosts depends on how the filesystem is mounted. Start both at
-the same second, from a directory with no history:
+holds between two hosts depends on how the filesystem is mounted. `ox` reads
+the mount options and warns when they keep locks on one node (`localflock`,
+`nolock`, `local_lock`); this step checks the mount itself, warning or not.
+Start both at the same second, from a directory with no history:
 
 ```bash
 mkdir two-hosts && cp Oxymakefile.toml two-hosts/ && cd two-hosts
