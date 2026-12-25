@@ -487,37 +487,15 @@ else
     ox_stat() { printf '%s\0' "$@" | LC_ALL=C xargs -0 stat -L -f '%z %Fm %N'; }
 fi
 rm -f "$ox_dir/ended"
+# A requeued job keeps the record of its first start: what it resumes was
+# computed from those files.
 if [ ! -e "$ox_dir/started" ]; then
     { date +%s; ox_stat 'data/s01.csv'; } > "$ox_dir/started.part" 2> /dev/null || true
     mv -f "$ox_dir/started.part" "$ox_dir/started" 2> /dev/null || true
 fi
 
 # --- Execute command ---
-# SLURM gives these signals to this shell alone (`--signal=B:USR1@300`). Pass them to the
-# programs of the command that catch, block (`srun` does) or ignore them; if there is
-# none, they stop the whole command.
-ox_told=
-ox_signal() {
-    local bit i masks pid settled=() pids=("$ox_command")
-    bit=$((1 << ($(kill -l "$1") - 1)))
-    for ((i = 0; i < ${#pids[@]}; i++)); do
-        pid=${pids[i]}
-        masks=($(sed -n 's/^Sig\(Blk\|Ign\|Cgt\):[[:space:]]*/16#/p' "/proc/$pid/status" 2> /dev/null || true))
-        [ ${#masks[@]} -eq 3 ] || continue
-        # Who catches SIGVTALRM (26) catches everything, without meaning this signal: a
-        # script with a trap on EXIT, a program in Go. Look below it.
-        # `uv` passes this signal to the shell it started, which would die of it: look below too.
-        { ((masks[2] & 1 << 25)) || [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = uv ]; } && masks[2]=0
-        if (((masks[0] | masks[1] | masks[2]) & bit)); then
-            settled+=("$pid")
-        else
-            pids+=($(cat "/proc/$pid/task/"*/children 2> /dev/null || true))
-        fi
-    done
-    [ ${#settled[@]} -eq 0 ] || pids=("${settled[@]}")
-    ox_told="$ox_told ${pids[*]}"
-    kill -s "$1" "${pids[@]}" 2> /dev/null || true
-}
+# The relay of signal_relay.sh goes here: it passes each signal to the programs of the command (see Signals).
 (
 trap - INT QUIT
 trap 'exit 143' TERM
@@ -527,25 +505,37 @@ ox_command=$!
 for ox_signal in HUP INT QUIT USR1 USR2; do
     trap "ox_signal $ox_signal" "$ox_signal"
 done
-trap : TERM
+# One command reads the count and adds to it: a second SIGTERM can interrupt the
+# handler of the first, and must find it taken.
+trap '((ox_terms++)) || ox_terminate' TERM
 while :; do
     ox_status=0
     wait "$ox_command" || ox_status=$?
+    # A trapped signal interrupts wait while the command still runs.
     [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
 done
-# The command may have ended while the relay was still telling its programs.
+# The command may have ended while the relay was still telling the programs of
+# a signal: the interrupted `wait` then carries the signal's number and not the
+# command's status, which would have a finished command resumed. 127 is the
+# answer of a `wait` whose child has already been reaped, so the status the
+# loop has is the right one.
 if [ "$ox_status" -gt 128 ]; then
     ox_reaped=0
     wait "$ox_command" || ox_reaped=$?
     [ "$ox_reaped" -eq 127 ] || ox_status=$ox_reaped
 fi
-# A program that was told may outlive the shell that ran it.
-while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5 || true; done
+# A program that was told may outlive the shell that ran it. A SIGTERM kills this
+# `sleep` too, and `set -e` would leave with nothing recorded and the program
+# still writing.
+while ox_working ${ox_told:-}; do sleep 0.5 || true; done
 
 # --- Record the outputs for ox ---
 trap '' TERM
+# Without a declared output the job has failed, as it has in a local run: SLURM,
+# which knows only the exit code, must not start the jobs that need the file.
 if [ "$ox_status" -eq 0 ]; then
     for ox_output in 'results/s01.parquet'; do
+        # Reading the directory makes an NFS client look for the file again.
         [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
         [ -e "$ox_output" ] || { echo "ox: output not produced: $ox_output" >&2; ox_status=1; }
     done
@@ -1107,13 +1097,30 @@ before the time limit. What the job script does with it:
 - **`SIGTERM`**, which SLURM sends at the time limit and on `scancel`, `KillWait`
   seconds before `SIGKILL`, **reaches the program whatever the site**. Where
   SLURM tracks the processes of a job by cgroup, its default, it tells only the
-  batch shell and the tasks of `srun`: the script passes the signal on, about a
-  second later, once to each program that handles it and to the shells above
-  it. What stands beside such a program (`| tee log`) is left to end with it. If
-  no program handles the signal, every process of the command gets it.
-  Elsewhere SLURM tells every process itself, and the script passes nothing on.
-  In both cases the script waits for the running program to end, and the next
-  commands of the rule do not start.
+  batch shell and the tasks of `srun`; the script then passes the signal on, in
+  this order, about a second later:
+  1. **the programs that handle it first** — `python train.py` under `bash
+     train.sh`, wherever it stands — and it waits for each of them, so the
+     program has the whole of `KillWait` to write its checkpoint;
+  2. **the shells above them are held** (`SIGSTOP`) while those programs save.
+     A held shell starts nothing, so **the next command of the script does not
+     run** and a `trap … EXIT` that copies results back or deletes a scratch
+     directory does not run either. Once the programs have ended, each held
+     shell is given `SIGTERM` and then `SIGCONT`: **its `trap … EXIT` runs
+     there**, on files the program has finished writing;
+  3. **what reads a program's output is left alone** — `| tee log`, `| zstd >
+     ckpt.zst`, a `while read` loop — and ends by itself when the program it
+     reads closes the pipe, so the last line is written;
+  4. **what is left is told last**: a monitor in the background, `nvidia-smi`
+     in a loop, anything that neither saves nor reads. It is stopped once the
+     rest has ended, rather than hold the node until `SIGKILL`.
+  `srun` is waited for and never told: SLURM signals its tasks itself, and
+  telling `srun` would kill them at once.
+- **Where SLURM tells every process itself**, the script passes nothing on —
+  everyone already has the signal — and waits for everything left in its
+  process group, so a program that was told directly also has `KillWait`
+  seconds to save. In both cases the next commands of the **rule** do not
+  start.
 - **Nothing is recorded while a program the script told is still alive**,
   whatever the guess was. A wrong guess may cost a status, never a checkpoint.
 
@@ -1150,6 +1157,19 @@ Two things to know before a campaign relies on this:
   commands follow it in the rule. It handled the signal and returned, so the
   rule's next command runs; exiting non-zero is how it says the work is
   unfinished.
+
+Three limits:
+
+- **A script with a trap on both `EXIT` and `USR1` is not recognised as
+  handling `USR1`**: bash then catches every signal, and nothing in `/proc`
+  tells one trap from another, so the search looks through that script. With no
+  program below it that handles the notice, the notice stops the whole command
+  instead of running the script's trap.
+- **A launcher that handles `SIGTERM` itself**, `mpirun` among them, **stops
+  its processes in its own way**, often within seconds: save at the notice.
+- **Where SLURM tells every process**, a script's `trap … EXIT` runs at once,
+  `tee` is stopped too, and a program started through `timeout` inside a script
+  is not waited for — `timeout` puts it in a process group of its own.
 
 The search reads `/proc`, which every Linux compute node has. On a host without
 one the signal reaches the command's own shell and goes no further.
@@ -1211,7 +1231,7 @@ again from its last checkpoint. That is the documented default, not an error.
 When one program of the command has decided what to do with the signal, only
 the programs that have decided are told, and the command keeps running.
 
-Three more things to know:
+Four more things to know:
 
 - **The notice may come up to a minute early.** SLURM checks every 30 s and
   sends it once `notice + 30 s` of the limit is left, so a notice of five
@@ -1219,12 +1239,21 @@ Three more things to know:
 - **A program still working at the limit is stopped and resumed all the same**,
   from its last checkpoint. It has `KillWait` seconds after `SIGTERM` to write
   one, 30 unless the site changed it, and what it computed since the last one is
-  lost: make `notice` longer than a checkpoint takes to write. This needs SLURM
-  23.02 or later, which tells a job when it ends; on an older one only a job
-  whose program stops at the notice is resumed.
-- **A cancelled job is not resumed.** `scancel` sends the same SIGTERM as the
-  time limit; the script tells the two apart by the job's end time, and a job
-  stopped before it records its end like any other.
+  lost: make `notice` longer than a checkpoint takes to write.
+- **A cancelled job is not resumed, and a job whose limit was lowered is.**
+  `scancel` sends the same SIGTERM as the time limit, so the script asks the
+  controller why the job is stopping — `scontrol show job`, whose
+  `Reason=TimeLimit` is the answer it acts on. A cancelled job records its end
+  like any other. A job whose limit was lowered with `scontrol update` while it
+  ran takes another execution, although `SLURM_JOB_END_TIME` in its environment
+  still names the end its first limit gave. Only when the controller does not
+  answer at all does the script fall back on comparing the job's end time with
+  the clock.
+- **A SIGUSR1 sent by hand is a request for a checkpoint, not the notice.**
+  `scancel --batch --signal=USR1` hours before the limit reaches the program as
+  the notice does, but the job is not resumed on it: the script asks the
+  controller, which still reports the job as running with its end time far
+  away. An ordinary failure after such a signal is a failure.
 
 Two things `resume` does not do: it is not retries of an ordinary failure (one
 before the notice fails at once, as always), and it chooses no checkpoint
