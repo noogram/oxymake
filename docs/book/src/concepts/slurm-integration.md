@@ -412,19 +412,48 @@ if [ ! -e "$ox_dir/started" ]; then
 fi
 
 # --- Execute command ---
+# SLURM gives these signals to this shell alone (`--signal=B:USR1@300`). Pass them to the
+# programs of the command that catch, block (`srun` does) or ignore them; if there is
+# none, they stop the whole command.
+ox_told=
+ox_signal() {
+    local bit i masks pid settled=() pids=("$ox_command")
+    bit=$((1 << ($(kill -l "$1") - 1)))
+    for ((i = 0; i < ${#pids[@]}; i++)); do
+        pid=${pids[i]}
+        masks=($(sed -n 's/^Sig\(Blk\|Ign\|Cgt\):[[:space:]]*/16#/p' "/proc/$pid/status" 2> /dev/null || true))
+        [ ${#masks[@]} -eq 3 ] || continue
+        # Who catches SIGVTALRM (26) catches everything, without meaning this signal: a
+        # script with a trap on EXIT, a program in Go. Look below it.
+        # `uv` passes this signal to the shell it started, which would die of it: look below too.
+        { ((masks[2] & 1 << 25)) || [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = uv ]; } && masks[2]=0
+        if (((masks[0] | masks[1] | masks[2]) & bit)); then
+            settled+=("$pid")
+        else
+            pids+=($(cat "/proc/$pid/task/"*/children 2> /dev/null || true))
+        fi
+    done
+    [ ${#settled[@]} -eq 0 ] || pids=("${settled[@]}")
+    ox_told="$ox_told ${pids[*]}"
+    kill -s "$1" "${pids[@]}" 2> /dev/null || true
+}
 (
 trap - INT QUIT
+trap 'exit 143' TERM
 python train.py --sample=s01 --output=results/s01.parquet
 ) <&0 &
 ox_command=$!
-for ox_signal in HUP INT QUIT USR1 USR2 TERM; do
-    trap "kill -s $ox_signal $ox_command 2> /dev/null || true" "$ox_signal"
+for ox_signal in HUP INT QUIT USR1 USR2; do
+    trap "ox_signal $ox_signal" "$ox_signal"
 done
+trap : TERM
 while :; do
     ox_status=0
     wait "$ox_command" || ox_status=$?
     [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
 done
+# A program that was told may outlive the shell that ran it.
+while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
 
 # --- Record the outputs for ox ---
 { echo "$ox_status $(date +%s)"; ox_stat 'results/s01.parquet'; } > "$ox_dir/ended.part" 2> /dev/null || true
@@ -443,9 +472,9 @@ Key points:
 - **The command runs in a subshell, in the background**, and the script waits
   for it. A `trap`, an `exec` or an `exit` inside the command therefore cannot
   end the script before it has recorded the outputs, and a signal sent to the
-  batch shell alone is forwarded to that subshell at once, which is not always
-  the program ([Signals](#signals)). The command's exit code is kept in
-  `$ox_status` and is the script's own.
+  batch shell alone reaches the programs of the command at once
+  ([Signals](#signals)). The command's exit code is kept in `$ox_status` and
+  is the script's own.
 - **The definition line is last**, after `exit`, so it is never executed. A
   later `ox run` reads it to tell whether a job in flight is still the job it
   would submit.
@@ -947,23 +976,56 @@ local`.
 
 ### Signals
 
-`scancel --batch --signal=USR1 <id>`, or `--signal=B:USR1@300` in
-`extra_flags`, sends a signal to the batch shell alone, for instance to ask a
-program for a checkpoint before the time limit. The script forwards it to the
-shell that runs the command. With `cd x && python train.py`, with two lines or
-with `bash train.sh`, that shell ends and the program is not told. So let the
-program take the shell's place, with `exec python train.py` as the last line of
-the command, or handle the signal in the command with `trap`.
+`--signal=B:USR1@300`, and `scancel --batch --signal=USR1 <id>`, send a signal
+to the batch shell alone — the usual way to ask a program for a checkpoint
+before the time limit. What the job script does with it:
 
-An environment does not change that, provided its wrapper passes the signal on:
+- **A signal the batch shell alone receives** — `HUP`, `INT`, `QUIT`, `USR1`,
+  `USR2` — goes **once to each program of the command that has decided what to
+  do with it**: it catches it, blocks it, or ignores it. Wherever that program
+  stands — `bash train.sh`, `srun`, a launcher of several processes, one side
+  of a pipeline — it is the one told, and the programs that have decided
+  nothing are left alone. If no program of the command has decided anything,
+  the signal stops the whole command and leaves nothing running.
+- **`SIGTERM` is not passed on.** SLURM already sends it to every process of
+  the job, at the time limit and on `scancel`, and waits `KillWait` before
+  `SIGKILL`; a second one would reach a program twice. The script waits for
+  the running program to end, and the next commands of the rule do not start.
+- **Nothing is recorded while a program the script told is still alive**,
+  whatever the guess was. A wrong guess may cost a status, never a checkpoint.
+
+So `python train.py` with a `signal.signal(signal.SIGUSR1, …)` handler is told,
+and so is the same program under `cd data && python train.py`, under `bash
+train.sh`, under `srun`, or as the first stage of a pipeline. Nothing has to be
+written as `exec python train.py` for the notice to arrive.
+
+An environment changes none of this. The wrapper a rule's environment puts
+between the script and the command is not a program of the command: the search
+goes through it, and the shell `ox` adds inside a wrapper is given `trap "exit
+143" TERM` beside the options it already sets, so that it waits for its program
+when SLURM stops the job.
 
 | Environment | Between the script and the command |
 |---|---|
-| none, `conda` | nothing |
+| none, `conda` | nothing: conda is activated in the script's own shell |
 | `nix` | nothing: `nix develop -c` replaces itself with the command (read in its source) |
-| `uv` | `uv run`, which passes `USR1` and `TERM` on (measured with 0.12.0) |
-| `apptainer` | `apptainer exec`, which passes signals on when it has no terminal, as in a batch job (read in its source, not measured) |
+| `uv` | `uv run`, which catches the signal and gives it to the shell it started; the search goes through it, by its name in `/proc` |
+| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well |
 
+Two things to know before a campaign relies on this:
+
+- **A program started by `srun` hears the notice, not the kill.** `srun` blocks
+  `USR1` and `USR2`, waits for them and passes them to its tasks, but on
+  `SIGTERM` or `SIGHUP` it kills its tasks at once (`srun.c`, `srun_job.c`,
+  SLURM 25.11). At the time limit a program under `srun` therefore has no time
+  to write a checkpoint unless it was given the notice.
+- **A program that stops early must exit with a non-zero code** when other
+  commands follow it in the rule. It handled the signal and returned, so the
+  rule's next command runs; exiting non-zero is how it says the work is
+  unfinished.
+
+The search reads `/proc`, which every Linux compute node has. On a host without
+one the signal reaches the command's own shell and goes no further.
 
 ## Shared Filesystem Constraint
 

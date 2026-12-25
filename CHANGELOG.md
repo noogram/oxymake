@@ -289,6 +289,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A signal to the batch shell now reaches the program, wherever it stands.**
+  A SLURM job asked for a checkpoint with `--signal=B:USR1@<notice>` or
+  `scancel --batch --signal=USR1` only told the subshell the job script runs
+  the command in. With `cd data && python train.py`, with two lines, with
+  `bash train.sh`, with a pipeline or with a launcher of several processes,
+  that subshell died and the program was never told — and the script recorded
+  an end while the program was still running. The script now gives `HUP`,
+  `INT`, `QUIT`, `USR1` and `USR2` once to each program of the command that
+  catches, blocks or ignores it, wherever it stands, and stops the whole
+  command when no program of it has decided anything. `SIGTERM`, which SLURM
+  sends to every process of the job itself, is no longer passed on: the script
+  waits for the running program and the rule's next command does not start.
+  Nothing is recorded while a program the script told is still alive. A rule
+  that declares an environment is covered too: the wrapper is not a program of
+  the command, and the shell `ox` puts inside one now carries `trap "exit 143"
+  TERM`. `exec python train.py`, which the guide used to recommend as the way
+  out, is no longer needed (#72).
 - **A `uv` project in a sub-directory is entered.** `environment = { uv =
   "env/pyproject.toml" }` left the command outside the project on both
   executors: uv looks for a project from the working directory upwards and

@@ -684,6 +684,133 @@ TOML
 fi
 
 # =================================================================================
+# 7b. The notice before the time limit has to reach the program itself, not the
+# shell that started it, and the job must record nothing until the program has
+# ended (#72).
+# =================================================================================
+say "signals: the notice reaches the program, under srun and inside a uv project"
+# It waits for USR1, then takes five seconds to finish: a record written before
+# the program ended carries an earlier time than the program's own.
+notice_program() {
+    cat > "$1/notice.py" <<'PY'
+import signal, sys, time
+seen = 0
+
+
+def got(*_):
+    global seen
+    seen += 1
+
+
+signal.signal(signal.SIGUSR1, got)
+end = time.time() + 150
+while time.time() < end and not seen:
+    time.sleep(0.2)
+time.sleep(5)
+open(sys.argv[1], 'w').write('%d %d\n' % (seen, int(time.time())))
+PY
+}
+# The time in the job's own record of its end, "<exit code> <epoch>".
+ended_at() {
+    local record
+    record=$(find "$1/.oxymake/runs" -name ended 2> /dev/null | head -1)
+    [ -n "$record" ] || return 1
+    head -1 "$record" | cut -d' ' -f2
+}
+# <project> <name prefix>: the program was told once, and the record came after
+# it. Both are FAIL when the program wrote nothing, never SKIP.
+told_once() {
+    local saved=$1/saved.txt seen when ended
+    if [ ! -s "$saved" ]; then
+        ko "$2-program-told-once" "the program wrote nothing (state $(state_of "$3" || echo unknown))"
+        ko "$2-recorded-after-the-program" "the program wrote nothing"
+        return
+    fi
+    seen=$(cut -d' ' -f1 "$saved")
+    when=$(cut -d' ' -f2 "$saved")
+    if [ "$seen" = 1 ]; then
+        ok "$2-program-told-once"
+    else
+        ko "$2-program-told-once" "the program was told $seen times"
+    fi
+    ended=$(ended_at "$1") || ended=''
+    case "${ended:-x}${when:-x}" in
+        *[!0-9]*) ko "$2-recorded-after-the-program" "no times to compare: record '${ended:-none}', program '${when:-none}'" ;;
+        *)
+            if [ "$ended" -ge "$when" ]; then
+                ok "$2-recorded-after-the-program"
+            else
+                ko "$2-recorded-after-the-program" "recorded at $ended, the program ended at $when"
+            fi
+            ;;
+    esac
+}
+
+SIGDIR=$WORK/signal
+project "$SIGDIR" no "[\"--constraint=$FEATURE\", \"--signal=B:USR1@60\"]"
+notice_program "$SIGDIR"
+cat >> "$SIGDIR/Oxymakefile.toml" <<'TOML'
+[rule.notice]
+output = ["saved.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
+shell = """
+cd . && srun python3 notice.py {output}
+"""
+TOML
+sig_before=$(next_id)
+(cd "$SIGDIR" && "$OX" run --executor slurm > run.log 2>&1)
+sig_job=$(job_named "$sig_before" notice || true)
+
+UVSIGDIR=$WORK/signal-uv
+uv_sig_job=''
+if command -v uv > /dev/null; then
+    project "$UVSIGDIR" no "[\"--constraint=$FEATURE\", \"--signal=B:USR1@60\"]"
+    notice_program "$UVSIGDIR"
+    cat > "$UVSIGDIR/pyproject.toml" <<'TOML'
+[project]
+name = "ox-slurm-ci-signal"
+version = "0.1.0"
+requires-python = ">=3.8"
+dependencies = []
+TOML
+    cat >> "$UVSIGDIR/Oxymakefile.toml" <<'TOML'
+[rule.notice]
+output = ["saved.txt"]
+environment = { uv = "pyproject.toml" }
+resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
+shell = """
+cd . && python notice.py {output}
+"""
+TOML
+    uv_sig_before=$(next_id)
+    (cd "$UVSIGDIR" && "$OX" run --executor slurm > run.log 2>&1)
+    uv_sig_job=$(job_named "$uv_sig_before" notice || true)
+fi
+
+if [ -z "$sig_job" ]; then
+    ko signal-srun-program-told-once "nothing was submitted: $(tail -3 "$SIGDIR/run.log" | tr '\n' ' ')"
+    ko signal-srun-recorded-after-the-program "nothing was submitted"
+else
+    until_true 300 is_over "$sig_job" || echo "   job $sig_job had not ended after 300 s"
+    told_once "$SIGDIR" signal-srun "$sig_job"
+fi
+if ! command -v uv > /dev/null; then
+    for name in signal-uv-program-told-once signal-uv-recorded-after-the-program; do
+        if [ "${OX_CI_REQUIRE_UV:-no}" = yes ]; then
+            ko "$name" "uv is not installed on this runner"
+        else
+            skip "$name" "uv is not installed on this runner"
+        fi
+    done
+elif [ -z "$uv_sig_job" ]; then
+    ko signal-uv-program-told-once "nothing was submitted: $(tail -3 "$UVSIGDIR/run.log" | tr '\n' ' ')"
+    ko signal-uv-recorded-after-the-program "nothing was submitted"
+else
+    until_true 300 is_over "$uv_sig_job" || echo "   job $uv_sig_job had not ended after 300 s"
+    told_once "$UVSIGDIR" signal-uv "$uv_sig_job"
+fi
+
+# =================================================================================
 # 8. The same work through slurmrestd.
 # =================================================================================
 say "slurmrestd: submission, completion, cache, and a dependent of a failing job"

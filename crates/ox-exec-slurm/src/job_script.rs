@@ -107,6 +107,11 @@ pub fn generate(
     Ok(script)
 }
 
+/// The relay: it walks the processes of the command and gives the signal to
+/// each program that has decided what to do with it. Kept as its own file so
+/// that it is the form the trial of #72 measured, byte for byte.
+const SIGNAL_RELAY: &str = include_str!("signal_relay.sh");
+
 /// Run `command` in a subshell and keep its exit code in `$ox_status`: a trap,
 /// an `exec` or an `exit` of the command must not end the script before it has
 /// recorded the outputs.
@@ -114,25 +119,47 @@ pub fn generate(
 /// The subshell runs in the background because bash delays its traps while a
 /// foreground command runs, and a signal sent to the batch shell alone
 /// (`--signal=B:USR1@60`) must reach the command at once.
+///
+/// What each signal does (#72):
+///
+/// - HUP, INT, QUIT, USR1 and USR2 reach the batch shell alone, so the relay
+///   passes each to every program of the command that catches, blocks or
+///   ignores it, wherever it stands: `bash train.sh`, `srun`, a launcher of
+///   several processes, a pipeline. If no program has decided anything, the
+///   signal stops the whole command.
+/// - TERM is not passed on: SLURM sends it to every process of the job
+///   already, and a second one would reach a program twice. The script waits
+///   for the running program to end; `trap 'exit 143' TERM` in the command's
+///   own shell keeps the next commands of the rule from starting.
+///
+/// Nothing is recorded while a program the relay signalled is still alive: a
+/// wrong guess may cost a status, never a checkpoint.
 fn run_command(command: &str) -> String {
-    format!(
-        r#"(
-trap - INT QUIT
-{command}
+    let mut script = String::with_capacity(SIGNAL_RELAY.len() + command.len() + 512);
+    script.push_str(SIGNAL_RELAY);
+    script.push_str("(\ntrap - INT QUIT\ntrap 'exit 143' TERM\n");
+    script.push_str(command);
+    script.push_str(TAIL);
+    script
+}
+
+/// The end of the command section, after the subshell holding the command.
+const TAIL: &str = r#"
 ) <&0 &
 ox_command=$!
-for ox_signal in HUP INT QUIT USR1 USR2 TERM; do
-    trap "kill -s $ox_signal $ox_command 2> /dev/null || true" "$ox_signal"
+for ox_signal in HUP INT QUIT USR1 USR2; do
+    trap "ox_signal $ox_signal" "$ox_signal"
 done
+trap : TERM
 while :; do
     ox_status=0
     wait "$ox_command" || ox_status=$?
     # A trapped signal interrupts wait while the command still runs.
     [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
 done
-"#
-    )
-}
+# A program that was told may outlive the shell that ran it.
+while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
+"#;
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8 character.
 /// Rule names are user input and may be non-ASCII; a raw byte slice panics
@@ -397,9 +424,10 @@ mod tests {
     use super::*;
     use crate::job_trace::{JobTrace, TraceMismatch};
     use ox_core::model::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     fn test_config() -> SlurmConfig {
         SlurmConfig {
@@ -755,26 +783,26 @@ mod tests {
                     project: Some("pyproject.toml".into()),
                     requirements: None,
                 },
-                "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\npython train.py'",
             ),
             (
                 EnvSpec::Uv {
                     project: None,
                     requirements: Some("requirements.txt".into()),
                 },
-                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\npython train.py'",
             ),
             (
                 EnvSpec::Apptainer {
                     image: "image.sif".into(),
                 },
-                "apptainer exec 'image.sif' '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "apptainer exec 'image.sif' '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\npython train.py'",
             ),
             (
                 EnvSpec::Nix {
                     expr: ".#default".into(),
                 },
-                "nix develop --offline '.#default' -c '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "nix develop --offline '.#default' -c '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\npython train.py'",
             ),
         ] {
             job.environment = Some(environment.clone());
@@ -1146,5 +1174,569 @@ mod tests {
 
         let result = generate_array(&spec, &config, &staging, &[], &test_project_dir(), None);
         assert!(result.is_err());
+    }
+
+    // ----------------------------------------------------------------------
+    // Signals (#72): the cases of the trial that settled the relay, run
+    // against the script this module generates.
+    // ----------------------------------------------------------------------
+
+    /// What a scheduler sends.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Sent {
+        /// To the batch shell alone, as `--signal=B:USR1@<notice>` does.
+        Usr1,
+        Usr2,
+        /// To every process of the job, as the time limit and `scancel` do.
+        TermToAll,
+        Nothing,
+    }
+
+    impl Sent {
+        /// SIGUSR1 and SIGUSR2 are 10 and 12 on Linux, 30 and 31 on BSD.
+        fn number(self) -> i32 {
+            match self {
+                Sent::Usr1 if cfg!(target_os = "linux") => 10,
+                Sent::Usr1 => 30,
+                Sent::Usr2 if cfg!(target_os = "linux") => 12,
+                Sent::Usr2 => 31,
+                _ => 15,
+            }
+        }
+
+        fn name(self) -> &'static str {
+            match self {
+                Sent::Usr1 => "USR1",
+                Sent::Usr2 => "USR2",
+                _ => "TERM",
+            }
+        }
+    }
+
+    /// One case of the trial: a command, what the scheduler sends it, and
+    /// what the command must have seen.
+    struct Case {
+        /// Its number in the trial, so a failure here names the case to run
+        /// again there.
+        number: u32,
+        command: &'static str,
+        sent: Sent,
+        /// Exit code of the script. `None` when nobody handled the signal
+        /// and it stopped the command: `128 +` its number, which is not the
+        /// same on Linux and on BSD.
+        status: Option<i32>,
+        /// What the command left in `OUT`; `None` for a file never written.
+        wrote: Option<&'static str>,
+        /// The command runs inside the `uv` environment of its rule.
+        wrapped: bool,
+        /// Also asserted where there is no `/proc`. There the signal reaches
+        /// the command's own shell and goes no further, which for these
+        /// cases is the same answer; every other case needs `/proc` to walk
+        /// the processes, so Linux runs it and this host does not.
+        everywhere: bool,
+    }
+
+    fn case(
+        number: u32,
+        sent: Sent,
+        status: Option<i32>,
+        wrote: Option<&'static str>,
+        command: &'static str,
+    ) -> Case {
+        Case {
+            number,
+            command,
+            sent,
+            status,
+            wrote,
+            wrapped: false,
+            everywhere: false,
+        }
+    }
+
+    fn wrapped(case: Case) -> Case {
+        Case {
+            wrapped: true,
+            ..case
+        }
+    }
+
+    fn everywhere(case: Case) -> Case {
+        Case {
+            everywhere: true,
+            ..case
+        }
+    }
+
+    /// `compte.py` counts the signals it is given, writes the count, and
+    /// fails if it was given none.
+    const COUNTS: &str = "python3 compte.py OUT";
+
+    fn cases() -> Vec<Case> {
+        use Sent::{Nothing, TermToAll, Usr1, Usr2};
+        vec![
+            case(1, Usr1, Some(0), Some("1 "), COUNTS),
+            case(
+                2,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "cd . && python3 compte.py OUT",
+            ),
+            case(
+                3,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "python3 compte.py OUT\necho after",
+            ),
+            case(
+                4,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "python3 compte.py OUT | tee piped\n[ \"$(cat piped)\" = fin ]",
+            ),
+            everywhere(case(
+                5,
+                Usr1,
+                Some(0),
+                Some("trap\n"),
+                "trap 'echo trap > OUT; exit 0' USR1\nwhile :; do sleep 0.1; done",
+            )),
+            everywhere(case(
+                6,
+                Usr1,
+                Some(0),
+                Some("trap\n"),
+                "trap 'echo trap > OUT' USR1\npython3 -c 'import os, time; time.sleep(float(os.environ[chr(83)]))' & p=$!\nwait $p || wait $p",
+            )),
+            case(7, Usr1, Some(0), Some("1 "), "exec python3 compte.py OUT"),
+            case(8, Usr1, Some(0), Some("1 "), "bash train.sh OUT"),
+            case(
+                9,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "sh -c 'python3 compte.py OUT; true'",
+            ),
+            case(
+                10,
+                Usr1,
+                Some(0),
+                Some("1, morts 0"),
+                "python3 ouvriers.py OUT",
+            ),
+            case(11, Usr1, Some(0), Some("1 1 "), "python3 lanceur.py OUT"),
+            case(
+                12,
+                Usr1,
+                None,
+                None,
+                "cd . && python3 -c 'import time; time.sleep(60) #TOKEN' | cat",
+            ),
+            everywhere(case(13, Nothing, Some(3), None, "(exit 3)")),
+            case(
+                14,
+                TermToAll,
+                Some(143),
+                Some("1 "),
+                "cd . && python3 compte.py OUT\necho after >> OUT",
+            ),
+            everywhere(case(15, TermToAll, Some(143), Some("1 "), COUNTS)),
+            case(16, Usr1, Some(0), Some("1 menage\n"), "bash menage.sh OUT"),
+            case(17, Usr2, None, None, COUNTS),
+            case(18, Usr1, None, Some("menage\n"), "bash seul.sh OUT"),
+            case(
+                19,
+                Usr1,
+                Some(0),
+                Some("1 menage\n"),
+                "bash transmet.sh OUT",
+            ),
+            case(
+                20,
+                Usr1,
+                Some(0),
+                Some("1 menage\n"),
+                "trap 'echo menage >> OUT' EXIT\npython3 compte.py OUT",
+            ),
+            case(21, Usr1, Some(0), Some("trap\n"), "bash fichier.sh OUT"),
+            case(
+                22,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "cd . && python3 attend.py OUT",
+            ),
+            case(23, Usr1, None, Some("copie_menage\n"), "bash copie.sh OUT"),
+            case(
+                24,
+                Usr1,
+                Some(0),
+                Some("vivant\n"),
+                "cd . && python3 -c 'import os, signal, time; signal.signal(signal.SIGUSR1, signal.SIG_IGN); time.sleep(float(os.environ[chr(83)]))' && echo vivant > OUT",
+            ),
+            // The same through the wrapper of an environment, which is not a
+            // program of the command: cases 26 to 29 of the trial.
+            wrapped(case(
+                26,
+                Usr1,
+                Some(0),
+                Some("1 "),
+                "cd . && python3 compte.py OUT",
+            )),
+            wrapped(case(
+                27,
+                TermToAll,
+                Some(143),
+                Some("1 "),
+                "cd . && python3 compte.py OUT\necho after >> OUT",
+            )),
+            wrapped(case(
+                28,
+                Usr1,
+                None,
+                None,
+                "cd . && python3 -c 'import time; time.sleep(60) #TOKEN' | cat",
+            )),
+            wrapped(case(
+                29,
+                Usr1,
+                Some(0),
+                Some("trap\n"),
+                "trap 'echo trap > OUT; exit 0' USR1\nwhile :; do sleep 0.1; done",
+            )),
+        ]
+    }
+
+    /// How long the command is given to start before the signal, how long
+    /// its program then waits for one, and how long a program that must
+    /// outlive the signal sleeps. The trial used 1.5, 5.5 and 3 seconds; a
+    /// host running the rest of a test suite at the same time took longer
+    /// than that to reach the program, so each is wider here.
+    const BEFORE_SIGNAL: Duration = Duration::from_secs(3);
+    const PROGRAM_LIFE: &str = "20";
+    const PROGRAM_SLEEP: &str = "6";
+
+    /// The programs of the trial, written where the command finds them.
+    fn write_trial_programs(dir: &Path) {
+        let write = |name: &str, body: &str| std::fs::write(dir.join(name), body).unwrap();
+        write(
+            "compte.py",
+            "import os, signal, sys, time\n\
+             n = 0\n\
+             def got(*_):\n\
+             \x20   global n; n += 1\n\
+             for s in (signal.SIGUSR1, signal.SIGTERM): signal.signal(s, got)\n\
+             end = time.time() + float(os.environ.get('VIE', 5))\n\
+             while time.time() < end and not n: time.sleep(0.05)\n\
+             if n: time.sleep(0.8)\n\
+             open(sys.argv[1], 'a').write(f'{n} '); print('fin', flush=True); sys.exit(0 if n else 9)\n",
+        );
+        write(
+            "attend.py",
+            "import os, signal, sys, threading, time\n\
+             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1}); recu = []\n\
+             threading.Thread(target=lambda: recu.append(signal.sigwait({signal.SIGUSR1})), daemon=True).start()\n\
+             end = time.time() + float(os.environ.get('VIE', 5))\n\
+             while time.time() < end and not recu: time.sleep(0.05)\n\
+             if recu: time.sleep(0.8)\n\
+             open(sys.argv[1], 'a').write(f'{len(recu)} '); sys.exit(0 if recu else 9)\n",
+        );
+        write(
+            "lanceur.py",
+            "import subprocess, sys\n\
+             kids = [subprocess.Popen([sys.executable, __file__.replace('lanceur', 'compte'), sys.argv[1]]) for _ in range(2)]\n\
+             sys.exit(max(k.wait() for k in kids))\n",
+        );
+        write(
+            "ouvriers.py",
+            "import os, signal, subprocess, sys, time\n\
+             kids = [subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']) for _ in range(2)]; n = 0\n\
+             def got(*_):\n\
+             \x20   global n; n += 1\n\
+             signal.signal(signal.SIGUSR1, got); end = time.time() + float(os.environ.get('VIE', 5))\n\
+             while time.time() < end and not n: time.sleep(0.05)\n\
+             time.sleep(0.5); open(sys.argv[1], 'a').write(f'{n}, morts {sum(k.poll() is not None for k in kids)}'); [k.kill() for k in kids]; sys.exit(0 if n else 9)\n",
+        );
+        write("train.sh", "python3 compte.py $1\necho after\n");
+        write(
+            "menage.sh",
+            "trap \"echo menage >> $1\" EXIT\npython3 compte.py $1\n",
+        );
+        write(
+            "transmet.sh",
+            "trap \"echo menage >> $1\" EXIT\ntrap \"kill -USR1 \\$p\" USR1\npython3 compte.py $1 & p=$!\nwait $p || wait $p\n",
+        );
+        write(
+            "copie.sh",
+            "trap \"echo menage >> $1\" EXIT\ntrap \"sleep 1; printf copie_ >> $1\" USR1\npython3 -c 'import time; time.sleep(60) #TOKEN'\n",
+        );
+        write(
+            "fichier.sh",
+            "trap \"echo trap >> $1\" USR1\npython3 -c 'import os, time; time.sleep(float(os.environ[chr(83)]))' & p=$!\nwait $p || wait $p\n",
+        );
+        write(
+            "seul.sh",
+            "trap \"echo menage >> $1\" EXIT\npython3 -c 'import time; time.sleep(60) #TOKEN'\n",
+        );
+    }
+
+    /// A `uv` that treats signals as the real one does: it catches them and
+    /// passes them to the shell it started, which would then die without the
+    /// program ever being told. Its name in `/proc/<pid>/comm` has to be
+    /// `uv`, which is why it is a copy of `bash` under that name rather than
+    /// a script — the kernel names a process after the file it executes —
+    /// reading `run`, written beside the command, as its script.
+    fn write_fake_uv(bin: &Path, project: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin).unwrap();
+        std::fs::copy("/bin/bash", bin.join("uv")).unwrap();
+        std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            project.join("run"),
+            "while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift || true\n\
+             \"$@\" &\nchild=$!\n\
+             for s in HUP INT QUIT USR1 USR2 TERM; do trap \"kill -s $s $child 2> /dev/null || true\" \"$s\"; done\n\
+             status=0\nwhile :; do\n    status=0\n    wait \"$child\" || status=$?\n\
+             \x20   [ \"$status\" -gt 128 ] && kill -0 \"$child\" 2> /dev/null || break\ndone\nexit \"$status\"\n",
+        )
+        .unwrap();
+    }
+
+    /// Every process of the tree rooted at `pid`, parents before children.
+    fn process_tree(pid: u32) -> Vec<u32> {
+        let listing = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .output()
+            .expect("ps lists the processes");
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for line in String::from_utf8_lossy(&listing.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(Ok(child)), Some(Ok(parent))) = (
+                fields.next().map(str::parse::<u32>),
+                fields.next().map(str::parse::<u32>),
+            ) {
+                children.entry(parent).or_default().push(child);
+            }
+        }
+        let mut tree = vec![pid];
+        let mut seen = 0;
+        while seen < tree.len() {
+            if let Some(kids) = children.get(&tree[seen]) {
+                let kids = kids.clone();
+                tree.extend(kids);
+            }
+            seen += 1;
+        }
+        tree
+    }
+
+    /// Whether a process still runs a command naming `token`. `-ww` so that
+    /// a long command line is not cut before the token at its end.
+    fn anything_left(token: &str) -> bool {
+        let listing = std::process::Command::new("ps")
+            .args(["-A", "-ww", "-o", "command="])
+            .output()
+            .expect("ps lists the processes");
+        String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .any(|line| line.contains(token))
+    }
+
+    fn kill_processes(signal: &str, pids: &[u32]) {
+        let mut command = std::process::Command::new("kill");
+        command.arg(format!("-{signal}"));
+        for pid in pids {
+            command.arg(pid.to_string());
+        }
+        let _ = command.stderr(Stdio::null()).status();
+    }
+
+    /// Run one case and say what went wrong, so that one failure does not
+    /// hide the others.
+    fn check(case: &Case) -> Result<(), String> {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().canonicalize().unwrap();
+        let token = format!("ox-signal-{}-{}", case.number, std::process::id());
+        let out = dir.join("out");
+        let bin = dir.join("bin");
+        write_trial_programs(&dir);
+        write_fake_uv(&bin, &dir);
+        for name in ["copie.sh", "seul.sh"] {
+            let body = std::fs::read_to_string(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name), body.replace("TOKEN", &token)).unwrap();
+        }
+
+        let command = case
+            .command
+            .replace("OUT", &out.display().to_string())
+            .replace("TOKEN", &token);
+        let mut job = test_job(&format!("case-{}", case.number), &command);
+        if case.wrapped {
+            job.environment = Some(EnvSpec::Uv {
+                project: None,
+                requirements: None,
+            });
+        }
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(staging.join(job.id.as_str())).unwrap();
+        let script = generate(&job, &test_config(), &staging, &[], &dir).unwrap();
+        let script_path = dir.join("job.sh");
+        std::fs::write(&script_path, &script).unwrap();
+
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut child = std::process::Command::new("bash")
+            .arg(&script_path)
+            .current_dir(&dir)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("VIE", PROGRAM_LIFE)
+            .env("S", PROGRAM_SLEEP)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("case {}: the script did not start: {e}", case.number))?;
+        std::thread::sleep(BEFORE_SIGNAL);
+        match case.sent {
+            Sent::Nothing => {}
+            Sent::TermToAll => kill_processes("TERM", &process_tree(child.id())),
+            sent => kill_processes(sent.name(), &[child.id()]),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    kill_processes("KILL", &process_tree(child.id()));
+                    let _ = child.wait();
+                    return Err(format!("case {}: the script never ended", case.number));
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+
+        let expected = case.status.unwrap_or_else(|| 128 + case.sent.number());
+        let mut wrong = Vec::new();
+        if status.code() != Some(expected) {
+            wrong.push(format!("ended {:?}, not {expected}", status.code()));
+        }
+        let wrote = std::fs::read_to_string(&out).ok();
+        if wrote.as_deref() != case.wrote {
+            wrong.push(format!("wrote {wrote:?}, not {:?}", case.wrote));
+        }
+        if anything_left(&token) {
+            wrong.push("left a program running".into());
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "case {} ({:?}, {:?}): {}",
+                case.number,
+                case.command,
+                case.sent,
+                wrong.join("; ")
+            ))
+        }
+    }
+
+    /// A signal the batch shell alone receives goes once to each program of
+    /// the command that has decided what to do with it — it catches, blocks
+    /// or ignores it — wherever it stands; if there is none, it stops the
+    /// whole command. SIGTERM, which SLURM sends to every process already,
+    /// is not passed on: the script waits for the running program and the
+    /// next commands of the rule do not start (#72).
+    ///
+    /// These are the cases of the trial that settled the form. Walking the
+    /// processes needs `/proc`, so a host without one runs only the cases
+    /// whose answer does not depend on it.
+    #[test]
+    fn a_signal_reaches_the_programs_of_the_command() {
+        let cases = cases();
+        let chosen: Vec<&Case> = cases
+            .iter()
+            .filter(|case| cfg!(target_os = "linux") || case.everywhere)
+            .collect();
+        let mut wrong = Vec::new();
+        // In groups, so that a loaded host still starts every program before
+        // its signal, and the whole set still takes seconds.
+        for group in chosen.chunks(6) {
+            let failures: Vec<Option<String>> = std::thread::scope(|scope| {
+                let running: Vec<_> = group
+                    .iter()
+                    .map(|case| scope.spawn(move || check(case).err()))
+                    .collect();
+                running.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            wrong.extend(failures.into_iter().flatten());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Nothing is recorded while a program the relay signalled is still
+    /// alive: a wrong guess may cost a status, never a checkpoint. Here the
+    /// command's script writes the output a second after it is told, and its
+    /// own program handles nothing — so the relay stops the whole command
+    /// and the script's exit code is lost, while the output is not.
+    #[cfg_attr(not(target_os = "linux"), ignore = "the relay walks /proc")]
+    #[tokio::test]
+    async fn an_output_written_after_the_signal_is_still_recorded() {
+        let run = ScriptRun::prepare("bash checkpoint.sh", &[], &["checkpoint"]).await;
+        std::fs::write(
+            run.path("checkpoint.sh"),
+            "trap 'sleep 1; echo saved > checkpoint' USR1\ntrap 'echo over >> done' EXIT\n\
+             touch ready\npython3 -c 'import time; time.sleep(60)'\n",
+        )
+        .unwrap();
+        let mut child = run.command().spawn().unwrap();
+        while !run.path("ready").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        kill_processes("USR1", &[child.id()]);
+        let status = child.wait().unwrap();
+
+        // Nobody handled it, so it stopped the command: 128 + SIGUSR1.
+        assert_eq!(status.code(), Some(138));
+        assert_eq!(
+            std::fs::read_to_string(run.path("checkpoint")).unwrap(),
+            "saved\n"
+        );
+        let end = run.trace.end().expect("the job recorded its end");
+        assert_eq!(end.exit_code, 138);
+        assert_eq!(
+            run.trace.outputs(),
+            [run.path("checkpoint").display().to_string()],
+            "the record was written before the checkpoint"
+        );
+        assert_eq!(run.trace.check_outputs(&run.job), Ok(()));
+    }
+
+    /// The relay is the form the trial measured, and the script passes it
+    /// exactly the signals SLURM gives the batch shell alone.
+    #[test]
+    fn the_script_carries_the_relay_and_sends_no_sigterm() {
+        let script = run_command("train");
+        assert!(SIGNAL_RELAY.contains("ox_signal() {"), "{SIGNAL_RELAY}");
+        // Through a wrapper, down to the programs it hides.
+        assert!(SIGNAL_RELAY.contains("/proc/$pid/comm"), "{SIGNAL_RELAY}");
+        assert!(script.starts_with(SIGNAL_RELAY), "{script}");
+        assert!(
+            script.contains("for ox_signal in HUP INT QUIT USR1 USR2; do"),
+            "{script}"
+        );
+        // SLURM sends SIGTERM to every process of the job; a second one would
+        // reach a program twice.
+        assert!(script.contains("\ntrap : TERM\n"), "{script}");
+        assert!(!script.contains("kill -s $ox_signal"), "{script}");
+        // The command's own shell keeps the rule's next command from starting.
+        assert!(script.contains("trap 'exit 143' TERM\ntrain\n"), "{script}");
+        // And nothing is recorded while a program it told is alive.
+        assert!(
+            script.contains("while [ -n \"${ox_told:-}\" ] && kill -0 $ox_told"),
+            "{script}"
+        );
     }
 }
