@@ -119,8 +119,7 @@ pub(super) fn apply(
     let mut synced = Vec::new();
     let mut wall_times = HashMap::new();
     let mut peak_memory = HashMap::new();
-    let mut cpu_times = HashMap::new();
-    let mut nodes = HashMap::new();
+    let mut usage: HashMap<String, ox_state::db::JobUsage> = HashMap::new();
     let mut locations = locations(Some(db), run_id);
     for record in records {
         let job = record.job_id.as_str();
@@ -155,11 +154,15 @@ pub(super) fn apply(
             if let Some(bytes) = peak_memory_bytes {
                 peak_memory.insert(job.to_string(), *bytes);
             }
-            if let Some(ms) = cpu_time_ms {
-                cpu_times.insert(job.to_string(), *ms);
-            }
-            if let Some(node) = node {
-                nodes.insert(job.to_string(), node.clone());
+            if cpu_time_ms.is_some() || node.is_some() {
+                usage.insert(
+                    job.to_string(),
+                    ox_state::db::JobUsage {
+                        cpu_time_ms: *cpu_time_ms,
+                        node: node.clone(),
+                        ..ox_state::db::JobUsage::default()
+                    },
+                );
             }
         }
         synced.push(job.to_string());
@@ -172,8 +175,7 @@ pub(super) fn apply(
         ox_state::host::hostname(),
         &wall_times,
         &peak_memory,
-        &cpu_times,
-        &nodes,
+        &usage,
     );
     events
 }

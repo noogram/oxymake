@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use crate::error::StateError;
 
 /// The latest schema version.  Bump this when adding a migration.
-const LATEST_VERSION: u32 = 13;
+const LATEST_VERSION: u32 = 14;
 
 /// Run all pending migrations, bringing the database up to
 /// `LATEST_VERSION`.
@@ -89,6 +89,7 @@ fn migrate_locked(conn: &Connection) -> Result<(), StateError> {
             10 => migrate_v10_to_v11(conn)?,
             11 => migrate_v11_to_v12(conn)?,
             12 => migrate_v12_to_v13(conn)?,
+            13 => migrate_v13_to_v14(conn)?,
             _ => {
                 return Err(StateError::Migration {
                     from: v,
@@ -607,10 +608,68 @@ fn migrate_v12_to_v13(conn: &Connection) -> Result<(), StateError> {
     Ok(())
 }
 
+/// Record what SLURM allocated to a job and for how long, so `ox history`
+/// can say how many GPU, CPU and billing hours a run used. Existing rows keep
+/// `NULL`: their allocation was never read.
+fn migrate_v13_to_v14(conn: &Connection) -> Result<(), StateError> {
+    conn.execute_batch(
+        "SAVEPOINT migration_step;
+         ALTER TABLE job_history ADD COLUMN alloc_cpus INTEGER;
+         ALTER TABLE job_history ADD COLUMN alloc_gpus INTEGER;
+         ALTER TABLE job_history ADD COLUMN alloc_billing INTEGER;
+         ALTER TABLE job_history ADD COLUMN alloc_ms INTEGER;
+         DELETE FROM schema_version;
+         INSERT INTO schema_version (version) VALUES (14);
+         RELEASE migration_step;",
+    )
+    .map_err(|e| StateError::Migration {
+        from: 13,
+        to: 14,
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    /// A database written before the allocation columns existed opens, gains
+    /// them empty, and keeps every row it had (#74).
+    #[test]
+    fn v14_adds_allocation_columns_to_v13_history_and_keeps_rows() {
+        let conn = v9_database();
+        migrate_v9_to_v10(&conn).unwrap();
+        migrate_v10_to_v11(&conn).unwrap();
+        migrate_v11_to_v12(&conn).unwrap();
+        migrate_v12_to_v13(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (id, started_at) VALUES ('legacy', 42);
+             INSERT INTO job_history (run_id, job_id, rule_name, wall_time_ms, node, status)
+             VALUES ('legacy', 'j1', 'r', 7000, 'c1', 'completed');",
+        )
+        .unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        conn.execute("VACUUM INTO ?1", [tmp.path().to_str().unwrap()])
+            .unwrap();
+        let db = crate::db::StateDb::open(tmp.path()).unwrap();
+        let version: u32 = db
+            .conn()
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+        let jobs = db.job_history_for_run("legacy").unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].wall_time_ms, Some(7000));
+        assert_eq!(jobs[0].node.as_deref(), Some("c1"));
+        assert_eq!(jobs[0].alloc_cpus, None);
+        assert_eq!(jobs[0].alloc_gpus, None);
+        assert_eq!(jobs[0].alloc_billing, None);
+        assert_eq!(jobs[0].alloc_ms, None);
+    }
 
     #[test]
     fn v13_reads_v12_history_with_nullable_observations() {

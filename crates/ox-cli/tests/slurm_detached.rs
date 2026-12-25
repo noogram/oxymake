@@ -320,6 +320,23 @@ impl Fake {
         self.write(&format!("slurm/jobs/{slurm_job_id}/maxrss"), max_rss);
     }
 
+    /// What accounting says a job was allocated (`AllocTRES`) and how much
+    /// CPU time its steps used (`TotalCPU`).
+    fn allocation(&self, slurm_job_id: u32, alloc_tres: &str, total_cpu: &str) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/tres"), alloc_tres);
+        self.write(&format!("slurm/jobs/{slurm_job_id}/totalcpu"), total_cpu);
+    }
+
+    /// Make accounting report that a job held its allocation for `seconds`.
+    /// The fake's jobs end in a moment, which would put every hour at zero.
+    fn held_for(&self, slurm_job_id: u32, seconds: i64) {
+        let (_, end) = self.job_times(slurm_job_id);
+        self.write(
+            &format!("slurm/jobs/{slurm_job_id}/start"),
+            &(end - seconds).to_string(),
+        );
+    }
+
     /// Submission ID state.db holds for each job, by OxyMake job ID.
     fn submissions(&self) -> HashMap<String, u32> {
         let db = self.db();
@@ -536,9 +553,12 @@ for id in "${IDS[@]}"; do
                                           $(((last - start_s) % 60))
         )
     fi
-    echo "$id|$state|$code:0||$elapsed|$node|$start|$end"
+    # A site without accounting for allocations leaves both columns empty.
+    tres=$(cat "$d/tres" 2> /dev/null || echo "")
+    cpu=$(cat "$d/totalcpu" 2> /dev/null || echo "")
+    echo "$id|$state|$code:0||$elapsed|$node|$start|$end|$cpu|$tres"
     if [ -e "$d/maxrss" ]; then
-        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end"
+        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres"
     fi
 done
 exit 0
@@ -633,6 +653,17 @@ shell = "cat in.txt > a.txt"
 input = ["a.txt"]
 output = ["b.txt"]
 shell = "cat a.txt > b.txt"
+"#;
+
+/// Two SLURM jobs with nothing between them, both in flight at once.
+const TWO: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+shell = "cat in.txt > b.txt"
 "#;
 
 /// A local rule and two SLURM rules that read what it writes: a mixed run,
@@ -2367,4 +2398,194 @@ fn a_forgotten_job_of_a_mixed_run_is_lost_after_two_rounds() {
             "job {id} was asked about in {asked} round(s), not two: {rounds:?}"
         );
     }
+}
+
+// --------------------------------------------------------------------------
+// Issue #74: the hours a run used
+// --------------------------------------------------------------------------
+
+/// `AllocTRES` of a GPU node, as Slurm 25.11.8 prints it: the typed and the
+/// untyped `gres/gpu` are the same single GPU.
+const GPU_TRES: &str = "billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1";
+
+/// The hours of a run are those of every job that ended, not only of the ones
+/// that completed: a job its time limit stopped held its allocation too.
+#[test]
+fn a_run_adds_up_the_hours_of_the_jobs_that_ended() {
+    let fake = Fake::new(&workflow(None, TWO));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["a.txt", "b.txt"]);
+    for job in ["a", "b"] {
+        fake.allocation(jobs[job], GPU_TRES, "00:17.101");
+    }
+    fake.run_job(jobs["a"]);
+    fake.run_job(jobs["b"]);
+    fake.held_for(jobs["a"], 3_600);
+    fake.held_for(jobs["b"], 1_800);
+    fake.set_state(jobs["b"], "TIMEOUT");
+
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "completed");
+    assert_eq!(fake.statuses()["b"], "failed");
+
+    let run = fake.run_of("a");
+    let detail = fake.output(&["history", "--run-id", &run, "--json"]);
+    let rows = events(&detail.stdout);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        let held = if row["job_id"] == "a" { 1.0 } else { 0.5 };
+        assert_eq!(row["gpu_hours"].as_f64(), Some(held), "{row}");
+        assert_eq!(row["cpu_hours"].as_f64(), Some(24.0 * held), "{row}");
+        assert_eq!(row["billing_hours"].as_f64(), Some(held), "{row}");
+        // TotalCPU of the allocation row already sums its steps.
+        assert_eq!(row["cpu_time_ms"].as_u64(), Some(17_101), "{row}");
+    }
+
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["gpu_hours"].as_f64(), Some(1.5), "{totals}");
+    assert_eq!(totals["cpu_hours"].as_f64(), Some(36.0), "{totals}");
+    assert_eq!(totals["billing_hours"].as_f64(), Some(1.5), "{totals}");
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(0), "{totals}");
+
+    let text = String::from_utf8_lossy(&fake.output(&["history"]).stdout).to_string();
+    assert!(
+        text.contains("used: 1.5 GPU h, 36.0 CPU h (site count: 1.5)"),
+        "{text}"
+    );
+}
+
+/// A job `ox cancel` stopped used its hours, and nothing else would ever ask
+/// SLURM for them: its row is terminal at once. The next reading of
+/// accounting completes it, and leaves its state alone.
+#[test]
+fn the_hours_of_a_cancelled_job_are_read_at_the_next_status() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+    fake.allocation(jobs["a"], GPU_TRES, "00:01:32");
+
+    let output = fake.output(&["cancel"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = fake.run_of("a");
+    // Accounting lags a cancellation by a few seconds, so `ox cancel` does
+    // not wait for it: the row it leaves has neither node nor hours.
+    let before = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(before["node"], Value::Null, "{before}");
+    assert_eq!(before["gpu_hours"], Value::Null, "{before}");
+    // A job the scheduler answered for whose figures are missing is counted,
+    // so the run says how much of its bill it cannot account for.
+    let unread = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(unread["hours_unknown"].as_u64(), Some(1), "{unread}");
+
+    fake.held_for(jobs["a"], 92);
+    let asked = fake.calls("sacct").len();
+    fake.output(&["status"]);
+    let after = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(after["node"], "c1", "{after}");
+    assert_eq!(after["gpu_hours"].as_f64(), Some(92.0 / 3600.0), "{after}");
+    assert_eq!(
+        after["cpu_hours"].as_f64(),
+        Some(24.0 * 92.0 / 3600.0),
+        "{after}"
+    );
+    assert_eq!(after["cpu_time_ms"].as_u64(), Some(92_000), "{after}");
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(0), "{totals}");
+    // The state the cancellation recorded is not re-decided.
+    assert_eq!(fake.statuses()["a"], "cancelled");
+    assert_eq!(after["exit_code"], Value::Null, "{after}");
+
+    // Read once: with its allocation known the row is no longer asked about.
+    let after_first = fake.calls("sacct").len();
+    assert!(after_first > asked, "status never asked accounting");
+    fake.output(&["status"]);
+    assert_eq!(
+        fake.calls("sacct").len(),
+        after_first,
+        "a completed row was asked about again"
+    );
+}
+
+/// A later run that submits a cancelled job again takes its `jobs` row over.
+/// The hours of the attempt that was cancelled stay with the run that
+/// recorded it, and the new attempt counts its own.
+#[test]
+fn a_cancelled_attempt_keeps_its_hours_when_the_job_runs_again() {
+    let fake = Fake::new(&workflow(None, TWO));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["a.txt", "b.txt"]);
+    let first = fake.run_of("a");
+    fake.set_state(jobs["a"], "RUNNING");
+    fake.allocation(jobs["a"], GPU_TRES, "00:01:32");
+    let output = fake.output(&["cancel", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fake.held_for(jobs["a"], 92);
+
+    let again = submit(&fake, &["a.txt"]);
+    assert_ne!(again["a"], jobs["a"], "the job was not submitted again");
+    let second = fake.run_of("a");
+    assert_ne!(second, first);
+    fake.allocation(again["a"], GPU_TRES, "00:00:10");
+    fake.run_job(again["a"]);
+    fake.held_for(again["a"], 3_600);
+    fake.output(&["status"]);
+
+    let cancelled = json(
+        &fake
+            .output(&["history", "--run-id", &first, "--json"])
+            .stdout,
+    );
+    assert_eq!(cancelled["job_id"], "a", "{cancelled}");
+    assert_eq!(cancelled["node"], "c1", "{cancelled}");
+    assert_eq!(
+        cancelled["gpu_hours"].as_f64(),
+        Some(92.0 / 3600.0),
+        "{cancelled}"
+    );
+    let rerun = json(
+        &fake
+            .output(&["history", "--run-id", &second, "--json"])
+            .stdout,
+    );
+    assert_eq!(rerun["job_id"], "a", "{rerun}");
+    assert_eq!(rerun["gpu_hours"].as_f64(), Some(1.0), "{rerun}");
+}
+
+/// The SLURM jobs of a mixed run end in the executor, not through `settle`,
+/// so their CPU time reaches history but their allocation does not: their
+/// hours are `null` and the run counts them in `hours_unknown`. The local
+/// jobs of the same run are not counted at all.
+#[test]
+fn the_slurm_jobs_of_a_mixed_run_report_cpu_time_without_hours() {
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 1\n", MIXED_TWO));
+    // The two SLURM rules take the first two IDs; the local rule takes none.
+    for id in [FIRST_ID, FIRST_ID + 1] {
+        fake.allocation(id, GPU_TRES, "00:00:05");
+    }
+    fake.flag("auto_run", true);
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "b.txt",
+        "--executor",
+        "slurm",
+        "--jobs",
+        "3",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let run = fake.run_of("a");
+    let rows = events(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        for key in ["cpu_hours", "gpu_hours", "billing_hours"] {
+            assert_eq!(row[key], Value::Null, "{row}");
+        }
+    }
+    for row in rows.iter().filter(|row| row["executor"] == "slurm") {
+        assert_eq!(row["cpu_time_ms"].as_u64(), Some(5_000), "{row}");
+    }
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["cpu_hours"], Value::Null, "{totals}");
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(2), "{totals}");
 }

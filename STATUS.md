@@ -99,6 +99,12 @@ selector.
   submission metadata, `run_started.metadata`, and `ox history --json` run
   records. Labels are excluded from cache identity; SLURM comments are not
   supported. Event and history schema versions stay at 1 (additive fields).
+- `ox history --json` reports `cpu_hours`, `gpu_hours`, `billing_hours` and
+  `hours_unknown` for a run, and the same three hours for each job of
+  `--run-id`. They come from what SLURM allocated times how long the
+  allocation was held; `null` means the source did not report them, never
+  zero. A site's own accounting stays the reference. History schema version
+  stays at 1 (additive fields).
 - `ox run --resource-budget KEY=VALUE` enables per-run local admission with
   repeatable, comma-separated capacities. It validates the selected DAG even
   when all jobs are cached; in mixed SLURM runs only selected local jobs
@@ -216,7 +222,7 @@ The state database is an **internal artifact** of the `ox` process. It
 holds run history, job status, and cache validation metadata. Users
 should not query it directly.
 
-- Schema version: `LATEST_VERSION = 13` (see
+- Schema version: `LATEST_VERSION = 14` (see
   `crates/ox-state/src/migration.rs`).
 - Migrations: forward-only, transactional, run on open.
 - **Public contract:** *opening a state DB written by an older `ox`

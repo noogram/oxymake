@@ -83,6 +83,7 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                     })
                 })
                 .collect();
+            let usage = db.run_usage(&run.id)?;
             let obj = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "run_id": run.id,
@@ -96,6 +97,13 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                 "failed": run.failed,
                 "skipped": run.skipped,
                 "slowest_rules": slowest_json,
+                // What the scheduler allocated × how long it was held (#74).
+                // `null` when no job of the run reports it; the site's own
+                // accounts stay the reference.
+                "cpu_hours": usage.cpu_hours,
+                "gpu_hours": usage.gpu_hours,
+                "billing_hours": usage.billing_hours,
+                "hours_unknown": usage.hours_unknown,
             });
             println!("{}", serde_json::to_string(&obj)?);
         }
@@ -132,6 +140,10 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                 theme.muted.apply_to(&skip),
                 note
             );
+
+            if let Some(line) = used_line(&db.run_usage(&run.id)?) {
+                println!("  {line}");
+            }
 
             // Show slowest rules for completed runs (ox-mnbb).
             let slowest = db.slowest_rules_for_run(&run.id, 3).unwrap_or_default();
@@ -207,6 +219,11 @@ fn show_run_detail(
                 "env_hash": job.env_hash,
                 "reproducibility_class": job.reproducibility_class,
                 "artifact_provenance": job.artifact_provenance_json,
+                // Allocated resources × the time the allocation was held
+                // (#74). `null` when accounting did not report them.
+                "cpu_hours": hours(job.alloc_cpus, job.alloc_ms),
+                "gpu_hours": hours(job.alloc_gpus, job.alloc_ms),
+                "billing_hours": hours(job.alloc_billing, job.alloc_ms),
             });
             println!("{}", serde_json::to_string(&obj)?);
         }
@@ -243,9 +260,68 @@ fn show_run_detail(
                 exit_styled
             );
         }
+        if let Some(line) = used_line(&db.run_usage(run_id)?) {
+            println!();
+            println!("  {line}");
+        }
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Allocated hours (#74)
+// ---------------------------------------------------------------------------
+
+/// Milliseconds in an hour: allocated resources are counted for as long as
+/// the allocation was held.
+const MS_PER_HOUR: f64 = 3_600_000.0;
+
+/// Allocated `resources` held for `alloc_ms`, in hours. Absent when either is
+/// unknown: a figure nobody measured is not a figure of zero.
+fn hours(resources: Option<u64>, alloc_ms: Option<u64>) -> Option<f64> {
+    Some(resources? as f64 * alloc_ms? as f64 / MS_PER_HOUR)
+}
+
+/// Two significant digits below one hour, one decimal below a hundred, whole
+/// hours above: a minute on two threads is 0.033 h, and printing it as 0 would
+/// say a small run used nothing.
+fn format_hours(hours: f64) -> String {
+    if hours >= 100.0 {
+        format!("{hours:.0}")
+    } else if hours >= 1.0 {
+        format!("{hours:.1}")
+    } else if hours > 0.0 {
+        // The first significant digit sits at the first non-zero decimal.
+        let decimals = ((-hours.log10().floor()) as usize + 1).min(9);
+        format!("{hours:.decimals$}")
+    } else {
+        "0".to_string()
+    }
+}
+
+/// What a run used, for a reader: `used: 12.4 GPU h, 298 CPU h (site count:
+/// 12.4)`. Absent for a run that reports none of the three, which is every
+/// run that did not go through a scheduler that accounts for allocations.
+fn used_line(usage: &ox_state::db::RunUsage) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(gpu) = usage.gpu_hours.filter(|hours| *hours > 0.0) {
+        parts.push(format!("{} GPU h", format_hours(gpu)));
+    }
+    if let Some(cpu) = usage.cpu_hours {
+        parts.push(format!("{} CPU h", format_hours(cpu)));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = format!("used: {}", parts.join(", "));
+    if let Some(billing) = usage.billing_hours {
+        line.push_str(&format!(" (site count: {})", format_hours(billing)));
+    }
+    if usage.hours_unknown > 0 {
+        line.push_str(&format!(", {} job(s) without figures", usage.hours_unknown));
+    }
+    Some(line)
 }
 
 // ---------------------------------------------------------------------------
@@ -310,5 +386,43 @@ fn format_duration_ms(ms: u64) -> String {
         format!("{ms}ms")
     } else {
         format_duration_secs(ms / 1000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run of a few minutes must not read as zero, and a run of hundreds of
+    /// hours must not read as a measurement to the tenth.
+    #[test]
+    fn hours_are_printed_to_a_useful_precision() {
+        for (hours, text) in [
+            (0.0, "0"),
+            (0.033_333, "0.033"),
+            (0.003_3, "0.0033"),
+            (0.5, "0.50"),
+            (1.5, "1.5"),
+            (12.44, "12.4"),
+            (36.0, "36.0"),
+            (298.4, "298"),
+        ] {
+            assert_eq!(format_hours(hours), text, "{hours}");
+        }
+    }
+
+    /// One minute of two allocated threads, the example of the issue.
+    #[test]
+    fn a_minute_on_two_threads_is_a_thirtieth_of_an_hour() {
+        let hours = hours(Some(2), Some(60_000)).unwrap();
+        assert_eq!(format_hours(hours), "0.033");
+    }
+
+    /// A figure the source did not report is absent, never zero.
+    #[test]
+    fn an_unknown_resource_or_duration_has_no_hours() {
+        assert_eq!(hours(None, Some(3_600_000)), None);
+        assert_eq!(hours(Some(4), None), None);
+        assert_eq!(hours(Some(0), Some(3_600_000)), Some(0.0));
     }
 }

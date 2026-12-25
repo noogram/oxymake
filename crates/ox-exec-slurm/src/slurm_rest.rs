@@ -481,12 +481,15 @@ impl SlurmRestClient {
             job_id: info.job_id,
             state,
             exit_code,
-            // The job endpoint reports neither usage nor, as parsed here, times.
+            // The job endpoint reports neither usage nor, as parsed here,
+            // times or the resources the allocation was given.
             peak_memory_bytes: None,
             elapsed: None,
             node: info.nodes.clone().unwrap_or_default(),
             started_at: None,
             ended_at: None,
+            cpu_time: None,
+            allocated: crate::slurm_cli::AllocatedResources::default(),
         }
     }
 
