@@ -159,6 +159,12 @@ bump and a `CHANGELOG.md` entry:
 
 ### Unstable
 
+- `[executor.slurm] omit_flags` — SLURM options never sent, on either
+  submission path.
+- `[executor.slurm] poll_interval` — seconds between two questions one `ox`
+  process asks SLURM, added with #70.
+- `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
+  keys, added with #70.
 - Schema-2 `[resource_classes.NAME]` and rule-level `resource_class` — named
   resource bundles resolved across the include graph.
 - Root-level `[env]` and rule-level `env` tables — declared job environment
@@ -457,6 +463,9 @@ canonical list lives in `docs/format/env-vars.md`.
 
 - `OX_SESSION_LEASE_SECS` — lease (seconds) of an `ox run` session's job
   claims before a peer may reclaim them (ADR-012); default 90.
+- `OX_SQLITE_JOURNAL` — forces the SQLite journal of `state.db` and
+  `cache.db` (`wal` or `rollback`); unset, the journal follows the
+  filesystem (ADR-004).
 - Anything else prefixed with `OX_` not in this list. If you read or
   set it, expect it to change.
 

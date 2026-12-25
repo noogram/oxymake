@@ -53,9 +53,11 @@ these keys:
 | `account` | none | `#SBATCH --account` |
 | `qos` | none | `#SBATCH --qos` |
 | `staging_dir` | `.oxymake/runs` | Where each job's directory goes |
-| `extra_flags` | `[]` | Extra `#SBATCH` lines, verbatim |
+| `extra_flags` | `[]` | Extra `#SBATCH` lines, read as `sbatch` reads them; a rule overrides the resource options they name, any other option reaches the script as written |
+| `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
-| `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT |
+| `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT, for the address this file names |
+| `poll_interval` | `30` | Seconds, 1 to 86 400: the shortest time between two questions one `ox` process asks SLURM. It grows to four times that while no job changes state |
 
 `--partition`, `--account`, `--qos` and `--slurm-api` on `ox run` override the
 file. In `staging_dir`, a leading `~` and each `$NAME` or `${NAME}` is replaced
@@ -115,11 +117,19 @@ The `.oxymake/` directory contains:
 `.oxymake/` is created in the directory `ox` is invoked from. Its location is
 not configurable: no flag, config key, or environment variable relocates it.
 
-The state database (`state.db`) uses SQLite WAL mode for concurrent access, and
-must reside on local disk (not NFS/Lustre/GPFS). Because a rule's inputs and
-outputs are also resolved relative to the working directory, satisfying that
-requirement means running the whole workspace from local disk — the database
-cannot be kept local while the project tree lives on shared storage.
+The state database (`state.db`) and the cache database (`cache.db`) choose
+their SQLite journal from the filesystem they are on: the write-ahead log on a
+local disk, a rollback journal on a network filesystem (NFS, Lustre, GPFS,
+CIFS/SMB, BeeGFS, CephFS, AFS, PanFS, 9p), where the log's shared memory does
+not exist between hosts. `OX_SQLITE_JOURNAL=wal|rollback` forces the choice;
+see [`docs/format/env-vars.md`](https://github.com/noogram/oxymake/blob/main/docs/format/env-vars.md).
+What a shared filesystem has to provide is file locks that reach every host
+opening the database. A mount that serves none makes both databases fail to
+open, with a message naming the filesystem and what to ask the site for; `ox
+run --executor slurm` stops there, while a local `ox run` warns and carries on
+without cache and without history, as it does for any database it cannot open.
+A mount whose locks stop at the node (`localflock`, `nolock`, `local_lock`) is
+usable from one node only.
 
 ## Next Steps
 

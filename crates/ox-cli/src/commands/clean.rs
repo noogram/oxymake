@@ -321,7 +321,12 @@ pub fn cmd_clean(args: CleanArgs) -> Result<()> {
     // State
     if clean_state && state_path.exists() {
         if args.all {
-            std::fs::remove_file(&state_path).context("failed to remove state.db")?;
+            // The same list as `--state`: a sidecar left behind would be
+            // applied to the next database created at this path.
+            for path in state_db_files(oxymake_dir) {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+            }
             if !args.json {
                 println!("  Removed state.db (all state and audit trail)");
             }
@@ -401,16 +406,28 @@ pub fn cmd_clean(args: CleanArgs) -> Result<()> {
 // --state: delete the state database without opening it
 // ---------------------------------------------------------------------------
 
-/// Remove `state.db` and its WAL/SHM sidecars by file deletion only.
+/// `state.db` and every sidecar of it that exists, in `oxymake_dir`.
 ///
-/// The sidecars must go with the main file: a stale `-wal` applied to a
-/// freshly regenerated database would reintroduce the corruption.
+/// The sidecars must go with the main file: a stale `-wal`, or a `-journal`
+/// left by a crash during a commit, applied to a freshly regenerated
+/// database would reintroduce the corruption. `-journal` is the rollback
+/// journal, which is what a database on a network filesystem uses.
+fn state_db_files(oxymake_dir: &Path) -> Vec<std::path::PathBuf> {
+    [
+        "state.db",
+        "state.db-wal",
+        "state.db-shm",
+        "state.db-journal",
+    ]
+    .iter()
+    .map(|name| oxymake_dir.join(name))
+    .filter(|p| p.exists())
+    .collect()
+}
+
+/// Remove `state.db` and its sidecars by file deletion only.
 fn clean_state_file(oxymake_dir: &Path, args: &CleanArgs) -> Result<()> {
-    let targets: Vec<std::path::PathBuf> = ["state.db", "state.db-wal", "state.db-shm"]
-        .iter()
-        .map(|name| oxymake_dir.join(name))
-        .filter(|p| p.exists())
-        .collect();
+    let targets: Vec<std::path::PathBuf> = state_db_files(oxymake_dir);
 
     if targets.is_empty() {
         if args.json {

@@ -13,7 +13,7 @@ async fn fixture(ray: bool) -> (MockServer, tempfile::TempDir, std::process::Com
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("Oxymakefile.toml"), format!(
-        "ox_version = \"0.1\"\n[executor.slurm]\nstaging_dir = {:?}\n[rule.a]\noutput = [\"a.out\"]\nshell = \"touch a.out\"\n",
+        "ox_version = \"0.1\"\n[executor.slurm]\nstaging_dir = {:?}\npoll_interval = 1\n[rule.a]\noutput = [\"a.out\"]\nshell = \"touch a.out\"\n",
         dir.path().join("staging").to_str().unwrap()
     )).unwrap();
     let (init, submit, poll) = if ray {

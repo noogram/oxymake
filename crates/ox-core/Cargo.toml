@@ -20,6 +20,11 @@ ordered-float.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 
+# statfs(2) for the MNT_LOCAL flag: macOS has no /proc/self/mountinfo, so it
+# is the only way to tell a network mount from a local one there.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "fs", "test-util"] }
 proptest.workspace = true

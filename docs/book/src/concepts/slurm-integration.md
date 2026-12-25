@@ -17,14 +17,19 @@ their ends, and takes it from there.
 
 Coming back on a different login node needs that node to see the same project
 directory, because everything a command reads is in `state.db` and in the job
-directories. **A project on a network filesystem is not officially supported
-yet** ([#71](https://github.com/noogram/oxymake/issues/71)): `state.db` is
-opened in SQLite WAL mode on every filesystem, and OxyMake neither detects the
-filesystem nor warns. One measurement exists — on a Lustre filesystem mounted
-with `flock`, between two login nodes of one site, four processes writing the
-same SQLite database produced no lost update, no stale read and no error
-(2026-12-24) — and that is one measurement on one mount, not a supported
-configuration.
+directories. **Several login nodes sharing one project on a shared filesystem
+are supported, as far as that filesystem's file locks reach**
+([#71](https://github.com/noogram/oxymake/issues/71)). `ox` reads the kind of
+filesystem `.oxymake` is on and opens `state.db` and `cache.db` with a
+rollback journal there instead of SQLite's write-ahead log, which needs memory
+shared between the processes that open the database and therefore does not
+work between hosts; `ox run` says so in one line. A database left in WAL mode
+by an earlier release is converted the first time an `ox` command opens it
+alone. Measured on a Lustre filesystem mounted with `flock`, between two login
+nodes of one site: four processes writing the same database recorded every
+transaction, with no stale read and no error, and the submission lock held two
+`ox run` started in the same second apart (2026-12-24). Nothing was measured on
+NFS or GPFS.
 
 ### The commands, in order
 
@@ -144,10 +149,10 @@ finish submitting to SLURM…`, then finds the jobs the first one submitted and
 submits none of them again. The lock is held by the operating system, so it is
 released whether the process exits, is killed, or dies. A filesystem that
 cannot lock — some network filesystems do not — is an error raised before
-anything is submitted. Some mounts accept the lock but keep it to one host:
-Lustre with `localflock`, NFS with `nolock` or `local_lock`. `ox` cannot tell,
-so two login nodes could each submit the graph; there, start `ox` from one of
-them. [Validate on a Real
+anything is submitted, and the message names the filesystem and the mount
+option to ask for. Some mounts accept the lock but keep it to one host: Lustre
+with `localflock`, NFS with `nolock` or `local_lock`. `ox` reads those options
+and warns once; there, start `ox` from one login node only. [Validate on a Real
 Cluster](../cookbook/slurm-validation.md#8-two-login-nodes-at-once) has the
 check.
 
@@ -219,9 +224,10 @@ Plainly, before you plan a campaign around this:
   ([#72](https://github.com/noogram/oxymake/issues/72)).
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
   whole run back on the scheduler, which needs the `ox` process to stay alive.
-- **The project must be where both sides can reach it**, and a project on a
-  network filesystem is not officially supported yet
-  ([#71](https://github.com/noogram/oxymake/issues/71)).
+- **The project must be where both sides can reach it.** On a shared
+  filesystem the databases take a rollback journal; a mount that serves no
+  file lock is refused, and one whose locks stop at the node is usable from
+  one login node only ([#71](https://github.com/noogram/oxymake/issues/71)).
 - **A local run and a SLURM run of the same jobs, started at the same time, do
   not see each other.** The submission lock holds two SLURM submissions apart,
   not a SLURM submission and a local run.
@@ -521,6 +527,12 @@ Details that matter on a cluster:
 - **One query per round on the CLI.** Job IDs are batched into a single `sacct`
   call, and a single `squeue` call for what it did not list, up to 1000 IDs per
   call. REST mode has no batch endpoint here: it asks for one job per request.
+- **One round for every job of a run.** A mixed run keeps `ox` alive and waits
+  for each of its SLURM jobs separately, but the jobs in flight share one round:
+  whichever of them finds the last answer too old asks about all of them, and
+  the others read that answer. A job submitted between two rounds waits for the
+  next one, and a job neither `sacct` nor `squeue` knows is asked about in two
+  rounds before it is declared lost.
 - **A job absent from both is gone.** SLURM forgets jobs after `MinJobAge`;
   the job's own `ended` record then supplies its exit code and times. A job
   absent from both with no `ended` record is reported as failed, saying SLURM
@@ -535,13 +547,22 @@ Details that matter on a cluster:
   on what it prints; only ends are written, and no cache entry is ever written
   from `ox status` (ADR-022).
 
-With `--follow`, the same reconciliation runs in a loop. The follow loop takes a
-round every 5 seconds, and each round asks SLURM at most once: that query starts
-at 5 seconds and grows by 1.5× up to 60 seconds while no job changes state,
-back to 5 seconds as soon as one does or a query fails. A cluster scheduler
-shared by hundreds of users should not be asked every few seconds about a job
-that runs for ten hours. As each job ends, `--follow` records what a completed
-job computed in the cache.
+With `--follow`, the same reconciliation runs in a loop. The loop takes a round
+every `poll_interval` seconds — 30 by default — and each round asks SLURM at
+most once: that query starts at `poll_interval` and grows by 1.5× up to four
+times it while no job changes state, back to `poll_interval` as soon as one
+does or a query fails. A cluster scheduler shared by hundreds of users should
+not be asked every few seconds about a job that runs for ten hours. As each job
+ends, `--follow` records what a completed job computed in the cache.
+
+The cost of the default is latency, not accuracy: the end of a job that takes
+two seconds is seen up to 30 seconds after it happens, and the run takes that
+long to finish. On a cluster of one's own, set the interval lower:
+
+```toml
+[executor.slurm]
+poll_interval = 5
+```
 
 The executor still writes `meta.json` in `<staging_dir>/<run-id>/`, with the run
 ID and the job counts. Nothing requires it: `ox status` reads the executor and
@@ -551,38 +572,80 @@ the submission IDs from `state.db`, and only falls back to
 
 ## Resource Mapping
 
-In CLI mode, OxyMake resources map to SLURM `#SBATCH` directives
-(`resource_mapper.rs`). [REST mode](#mode-2-rest-api-slurmrestd) does not send them.
+A job is submitted with one list of SLURM options, computed once from
+`[executor.slurm]` and then from the rule's `resources` (`job_options.rs`). The
+job script writes that list as `#SBATCH` directives and a REST request fills its
+own fields from the same values, so both paths submit the same options.
 
-| OxyMake | SLURM | Notes |
-|---------|-------|-------|
-| `cpu` | `--cpus-per-task` | Per-task CPU cores |
-| `mem` | `--mem` | Total memory per node (e.g., `"8G"`) |
-| `mem_mb` | `--mem` | Memory in MB (auto-appends `M` suffix) |
-| `mem_per_cpu` | `--mem-per-cpu` | Memory per CPU core |
-| `gpu` | `--gpus` | GPU count |
-| `gres` | `--gres` | Generic resources (e.g., `"gpu:2"`) |
-| `nodes` | `--nodes` | Node count (multi-node jobs) |
-| `tasks` | `--ntasks` | MPI task count |
-| `ntasks_per_node` | `--ntasks-per-node` | Tasks per node |
-| `partition` | `--partition` | SLURM partition |
-| `time` | `--time` | Wall time limit (HH:MM:SS) |
-| `qos` | `--qos` | Quality of Service |
+| OxyMake | SLURM | `slurmrestd` field | Notes |
+|---------|-------|--------------------|-------|
+| `cpu` | `--cpus-per-task` | `cpus_per_task` | Per-task CPU cores |
+| `mem` | `--mem` | `memory_per_node` | Total memory per node (e.g., `"8G"`) |
+| `mem_mb` | `--mem` | `memory_per_node` | Memory in MB |
+| `mem_gb` | `--mem` | `memory_per_node` | Memory in GiB, a fraction allowed |
+| `mem_per_cpu` | `--mem-per-cpu` | `memory_per_cpu` | Memory per CPU core |
+| `gpu` | `--gpus` | `tres_per_job` | GPU count for the whole job, sent as `gres/gpu:<count>` |
+| `gres` | `--gres` | `tres_per_node` | Generic resources per node (e.g., `"gpu:2"`), sent as `gres/gpu:2` |
+| `nodes` | `--nodes` | `nodes` | Node count or range (multi-node jobs) |
+| `tasks` | `--ntasks` | `tasks` | MPI task count |
+| `ntasks_per_node` | `--ntasks-per-node` | `tasks_per_node` | Tasks per node |
+| `partition` | `--partition` | `partition` | SLURM partition |
+| `account` | `--account` | `account` | Account charged for the job |
+| `constraint` | `--constraint` | `constraints` | Node features, e.g. a GPU model |
+| `qos` | `--qos` | `qos` | Quality of Service |
+| `hint` | `--hint` | `threads_per_core` | Any value `sbatch` takes; through `slurmrestd`, only `"nomultithread"` |
+| `time` | `--time` | `time_limit` | Wall time limit |
 
-A key that is not in this table is ignored without a message — `constraint`,
-`account` and `hint` among them
-([#70](https://github.com/noogram/oxymake/issues/70)). Until that is fixed, pass
-them to every job of the workflow with `extra_flags` under `[executor.slurm]`.
+`partition`, `account` and `qos` are also `[executor.slurm]` keys, and every
+option of the table can be set there through `extra_flags`. A rule overrides
+the configuration either way.
 
-**Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
-OxyMake validates this at submission time and returns a clear error.
+A rule can therefore describe a workflow whose steps run on different hardware
+and are charged to different accounts:
 
 ```toml
+[executor.slurm]
+account = "abc@cpu"
+
+[rule.prepare]
+output = ["data/features.parquet"]
+resources = { cpu = 16, mem = "32G", time = "1:00:00" }
+shell = "python prepare.py"
+
 [rule.train]
+input = ["data/features.parquet"]
 output = ["model/weights.pt"]
-resources = { cpu = 8, mem = "32G", gpu = 2, time = "4:00:00" }
-environment = { conda = "torch-env" }
+resources = { cpu = 24, gpu = 2, time = "4:00:00", constraint = "h100", account = "abc@h100", hint = "nomultithread" }
 shell = "python train.py --epochs=100"
+```
+
+Memory is read as megabytes (`512M`, `8G`, `1.5G`, or a bare number) and a time
+limit as minutes (`90`, `4:00`, `2:00:00`, `1-00:00:00`); a value neither can be
+read from stops the run before anything is submitted, rather than being dropped.
+Seconds round up, because a SLURM time limit counts whole minutes, and so does a
+size that is not a whole number of megabytes — `512K` asks for one megabyte, as
+it does of `sbatch`. `--time=0`, `UNLIMITED` and `INFINITE` all mean no limit,
+and `mem = 0` all the memory of the node, on both paths. A value with a space, a
+`#` or a quote is quoted so that `sbatch` reads it back unchanged; a value with a
+line break is refused.
+
+**A key SLURM does not use** draws one warning per rule and per key at
+`ox run --executor slurm`, with or without `--dry-run`. It is not an error: a
+named token such as `api_slots` is a legitimate resource that the local
+scheduler counts and `--resource-budget` honours.
+
+**Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
+Asking for both in one rule, or both in `[executor.slurm]`, stops the run before
+anything is submitted. Across the two levels there is no conflict: a rule's
+memory replaces whichever spelling the configuration used, as it replaces any
+other option of the table.
+
+`ox run --dry-run --executor slurm` prints the options of each job, and the
+`dry_run_job` event of `--json` carries them as `slurm_options`:
+
+```
+  [prep] rule=prepare outputs=[data/features.parquet]
+    slurm: --account=abc@cpu --cpus-per-task=16 --mem=32768M --time=01:00:00
 ```
 
 
@@ -715,6 +778,25 @@ The token comes from `token_cmd` if that key is set and its command prints
 something; otherwise from `SLURM_JWT`; otherwise requests go unauthenticated.
 `token_cmd` is run once, when the executor is built.
 
+**A `token_cmd` belongs to the address its own file names.** A project may hold
+several workflow files, each with its own `api_url`, and `ox status`,
+`ox cancel` and `ox run` read every run of the project whichever file is on the
+command line. A file's `token_cmd` is therefore used for a recorded address
+only when the file names no `api_url` or names that one; for another address
+`SLURM_JWT` is used if it is set, and otherwise that address is not asked at
+all and the command says which one it was. The runs at every other address are
+still read. `ox status --run` fails for a run whose own jobs are there, rather
+than report them as pending, and `ox cancel` cancels the jobs at the other
+addresses, leaves these rows as they are and ends in an error: a row that said
+`cancelled` while SLURM still ran the job would strand it, since its submission
+ID is the only way back. Addresses are compared as the client uses them, so the
+same server with and without a trailing `/` is the same server. `--slurm-api`
+is the operator naming an address for that one command: `ox run` submits to it
+with the file's `token_cmd` and reads the jobs it left there with it, so the
+same command run twice works. `ox status` and `ox cancel` have no such option,
+so a run sent elsewhere than to the address the file names can be read by them
+only with `SLURM_JWT`.
+
 ```bash
 # Obtain a token for the current user (valid 1 hour)
 scontrol token lifespan=3600
@@ -731,12 +813,11 @@ REST submissions carry the same contract as `sbatch`: one log file (no separate
 standard-error path) and `KILL_INVALID_DEPENDENCY` on a dependent job. Three
 differences are worth planning for:
 
-- **A rule's resources are not sent.** The request carries the partition, account
-  and QoS of `[executor.slurm]`. `cpu`, `mem`, `gpu`, `time` and `extra_flags` are
-  only written as `#SBATCH` lines, which `sbatch` reads and `slurmrestd` does not:
-  the job runs with the partition's defaults
-  ([#70](https://github.com/noogram/oxymake/issues/70)). Use the CLI mode for a
-  workflow that declares resources.
+- **`extra_flags` entries with no field of their own are not sent.** A REST
+  request carries every option of the [resource table](#resource-mapping), from
+  the configuration and from the rule alike. An `extra_flags` entry that names
+  none of them — `--exclusive`, say — is written as an `#SBATCH` line, which
+  `sbatch` reads and `slurmrestd` does not; a run that has one says so once.
 - **No usage from the job endpoint.** State, exit code and node come back; peak
   memory does not, so `ox history` shows `-` (`null` in JSON) for it. Times are
   not read from the endpoint either, but a job that wrote its own end record
@@ -811,16 +892,17 @@ shell = "apptainer exec /shared/images/pytorch-24.01.sif python infer.py"
 ## Shared Filesystem Constraint
 
 Job scripts, inputs and outputs must live on a filesystem visible to both the
-submitting node and the compute nodes — while `state.db` must **not**:
+submitting node and the compute nodes. `state.db` lives in `.oxymake/` beside
+the project, wherever that is — a local disk or the shared filesystem itself:
 
 ```mermaid
 flowchart LR
     subgraph "Login / Submit Node"
         OX["ox run<br/>--executor slurm"]
-        WS["workspace/<br/><i>Local disk only</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
     end
 
     subgraph "Shared Filesystem<br/>(NFS / Lustre / GPFS)"
+        WS["workspace/<br/><i>rollback journal here</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
         STAGE["staging_dir/<br/><i>scripts, logs, records</i>"]
     end
 
@@ -840,21 +922,26 @@ flowchart LR
     style STAGE fill:#cfc,stroke:#333
 ```
 
-**Critical constraint**: `state.db` uses SQLite WAL mode, which does
-**not** work on network filesystems (NFS, Lustre, GPFS). The `ox run`
-process must execute on a node with local disk. Compute nodes never
-access `state.db` — they only read sbatch scripts and read/write data
-files.
+**Critical constraint**: `state.db` needs file locks that reach every host
+that opens it. It uses SQLite's write-ahead log on a local disk and a rollback
+journal on a network filesystem (NFS, Lustre, GPFS), where the log's shared
+memory does not exist between hosts. A mount that serves no lock at all makes
+the databases fail to open, with a message naming the filesystem and what to
+ask the site for: a SLURM run stops there, a local run warns and carries on
+without cache or history. Compute nodes never access `state.db` — they only
+read sbatch scripts and read/write data files.
 
-**This constrains the whole workspace, not just the database.** `.oxymake/` is
+**This concerns the whole workspace, not just the database.** `.oxymake/` is
 created in the working directory and cannot be relocated — there is no flag,
 config key, or environment variable for it — and a rule's inputs and outputs
 are resolved against that same directory. So the database cannot be kept on
-local disk while the project tree sits on shared storage: the entire workspace
-has to be on local disk, and the compute nodes must be able to reach it. On a
+local disk while the project tree sits on shared storage: the workspace is
+wherever the project is, and the compute nodes must be able to reach it. On a
 cluster where `$HOME` is the only path visible to compute nodes and is itself
-NFS, there is no supported configuration; that is a known limitation
-([#71](https://github.com/noogram/oxymake/issues/71)), not a tuning question.
+NFS, that is the supported arrangement as long as the mount serves file locks
+between the login nodes ([#71](https://github.com/noogram/oxymake/issues/71));
+`ox` does not promise more than it can read from the mount options, and
+nothing has been measured on NFS.
 
 `staging_dir` defaults to `.oxymake/runs` inside the project, so by default it
 inherits that constraint. Point it at a path the compute nodes can read if the
@@ -880,11 +967,19 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `account` | none | Account for resource accounting (`--account`) |
 | `qos` | none | Quality of Service (`--qos`) |
 | `staging_dir` | `.oxymake/runs` | Where job directories go; must be readable by the compute nodes |
-| `extra_flags` | `[]` | Additional `#SBATCH` flags, passed through verbatim |
+| `extra_flags` | `[]` | Additional `#SBATCH` flags. An entry is read as `sbatch` reads the line — words, then options in any spelling (`-C x`, `--constraint=x`), several per entry if you like — and it is configuration, so a rule overrides whichever options of the [resource table](#resource-mapping) it names. Any other option still reaches the script as written |
+| `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
-| `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
+| `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd`, for the address this file names |
+| `poll_interval` | `30` | Seconds between two questions to SLURM, 1 to 86 400 |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
+
+`omit_flags` is for a site that refuses an option a workflow declares. Each
+entry is one long option name with no value; anything else is an error when the
+file is read. Dropping an option this way is silent, and `--dry-run` does not
+show it — the rule keeps the value for a local run and for
+`--resource-budget`.
 
 `staging_dir` is expanded before use: a leading `~`, and each `$NAME` or
 `${NAME}`, is replaced by its value in the environment. **A variable that is
@@ -897,13 +992,17 @@ staging_dir = "runs"                   # <project>/runs
 staging_dir = "$WORK/oxymake-staging"  # as $WORK says
 ```
 
-Those seven keys are the whole surface. `mode`, `max_submit`,
+Those nine keys are the whole surface. `mode`, `max_submit`,
 `poll_interval_min`, `poll_interval_max` and the `[executor.slurm.job_array]`
 table are **not read**: a workflow in format 1 ignores them in silence, format 2
-rejects the unknown ones. Polling intervals are the fixed 5 to 60 seconds
-described above; nothing caps how many jobs OxyMake submits at once beyond the
-site's own limit; and `api_url` alone selects REST mode, with or without
-`mode`.
+rejects the unknown ones. Nothing caps how many jobs OxyMake submits at once
+beyond the site's own limit, and `api_url` alone selects REST mode, with or
+without `mode`.
+
+`poll_interval` is a whole number of seconds, between 1 and 86 400; anything
+else is an error when the file is read. It is the shortest time between two questions one
+`ox` process asks SLURM — for `--follow` and for a mixed run alike — and the
+time grows to four times it while no job changes state.
 
 
 ## Switching to a Real Cluster
@@ -926,13 +1025,34 @@ ox run --executor slurm
 
 ### IDRIS (Jean Zay)
 
+Jean Zay charges GPU and CPU work to different accounts (`<project>@h100`,
+`<project>@cpu`) and selects the GPU generation with a feature, so the accounts
+and constraints belong on the rules; the configuration holds what every job
+shares. The site also refuses `--mem`, `--mem-per-cpu` and `--mem-per-gpu` —
+memory follows the cores there — so `omit_flags` drops them while the rules keep
+their memory for a local run and for `--resource-budget`. One H100 comes with
+24 cores, and the site documents `--gres`, so a rule asks for `gres = "gpu:1"`
+alongside `cpu = 24`. The `-dev` QoS take ten submitted jobs at most, which a
+graph of any size exceeds: the configuration holds `qos_cpu-t3`, and a rule
+names a `-dev` QoS when it wants one.
+
 ```toml
 [executor.slurm]
-partition = "gpu_p13"
-account = "abc@v100"
-qos = "qos_gpu-t3"
+account = "abc@cpu"
+qos = "qos_cpu-t3"
 staging_dir = "$WORK/oxymake-staging"
-extra_flags = ["--hint=nomultithread"]
+omit_flags = ["--mem", "--mem-per-cpu"]
+
+[rule.prepare]
+output = ["data/features.parquet"]
+resources = { cpu = 10, mem = "40G", time = "1:00:00", hint = "nomultithread" }
+shell = "python prepare.py"
+
+[rule.train]
+input = ["data/features.parquet"]
+output = ["model/weights.pt"]
+resources = { cpu = 24, gres = "gpu:1", time = "4:00:00", constraint = "h100", account = "abc@h100", qos = "qos_gpu_h100-t3", hint = "nomultithread" }
+shell = "python train.py"
 ```
 
 ```bash
@@ -1011,7 +1131,7 @@ procedure.
 | **Two `ox run --executor slurm` at once** | The second waits for the first to finish submitting, then adopts its jobs. A SLURM run and a *local* run started together do not see each other. |
 | **SLURM unreachable with jobs in flight** | Every executor refuses, so nothing writes the outputs twice. Run again when SLURM answers; `ox clean --state-only --force` forgets the jobs for good. |
 | **Expecting `ox plan` to know the queue** | `ox plan` and `ox run --dry-run` never ask SLURM. Use `ox status`. |
-| **state.db on NFS** | Run `ox run` on a node with local disk. SQLite WAL mode fails on network filesystems ([#71](https://github.com/noogram/oxymake/issues/71)). |
+| **state.db on a shared filesystem** | Supported: the databases take a rollback journal there, and `ox run` says so. A mount with no file locks makes them fail to open, naming what to ask the site for — a SLURM run stops, a local run goes on without cache or history; one whose locks stop at the node warns, so use a single login node ([#71](https://github.com/noogram/oxymake/issues/71)). |
 | **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
 | **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
 | **Containers and interpreters on HPC** | Every environment but `conda` is **not applied** — `docker`, `apptainer`, `nix`, and `uv` whether it names a project or a requirements file — and such jobs are never cached. Put the `apptainer exec …` or `uv run …` invocation in the rule command. |

@@ -251,8 +251,31 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
         }
     }
     // Whatever the target run: jobs of any run may still be with SLURM.
-    let slurm_jobs = match slurm_records::reconcile(&db, || slurm_records::token_cmd(&args.file)) {
-        Ok(jobs) => jobs,
+    let slurm_jobs = match slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
+        Ok(reconciled) => {
+            // A run whose own jobs are at an address no token may be sent to
+            // cannot be reported on: it is already an error here when SLURM
+            // cannot be read at all, and this is the same ignorance.
+            if let Some(rid) = args.run.as_deref()
+                && let Some(address) = reconciled.unread_run(rid)
+            {
+                let reason = format!(
+                    "no token this project holds may be sent to {address}, where this run's \
+                     jobs were submitted. Set SLURM_JWT, or use the workflow file that names \
+                     {address}"
+                );
+                return if args.json {
+                    Err(super::selector_error(
+                        "run_remote_unavailable",
+                        rid,
+                        Some(&reason),
+                    ))
+                } else {
+                    anyhow::bail!("remote status for run '{rid}' is unavailable: {reason}")
+                };
+            }
+            reconciled.live
+        }
         Err(error) => {
             let reason = format!("{error:#}");
             if let Some(rid) = args.run.as_deref()

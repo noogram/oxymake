@@ -75,13 +75,15 @@ fallback, plus a 2-second retry window for race conditions.
 - Adaptive backoff (5s → 60s, 1.5× multiplier) prevents overloading
   `slurmctld`
 
-### State.db locality: local filesystem only
+### State.db locality: wherever the project is
 
-**Decision:** `state.db` must remain on local disk, never on NFS/Lustre/GPFS.
+**Decision:** `state.db` lives in `.oxymake/` beside the project, on a local
+disk or on a shared filesystem whose file locks reach every host that opens
+it (superseded the local-disk-only rule; see ADR-004 and #71).
 
-**Rationale:** SQLite WAL mode is incompatible with network filesystems.
-The `ox run` process runs on the login node (local disk), while compute
-nodes only access job scripts and data on the shared filesystem.
+**Rationale:** SQLite's write-ahead log is incompatible with network
+filesystems, so the database takes a rollback journal on one. Compute nodes
+only access job scripts and data on the shared filesystem.
 
 ### Failed node exclusion
 
@@ -256,7 +258,7 @@ task fusion) before submission.
 ### Phase 1: Core executor (CLI mode) — Complete
 - `SlurmExecutor` implementing full `Executor` trait
 - CLI wrappers: `sbatch --parsable`, `sacct --parsable2`, `squeue`, `scancel`
-- Resource mapping (`resource_mapper.rs`)
+- Resource mapping (`job_options.rs`)
 - Adaptive polling with backoff (5s → 60s)
 - Failed node exclusion via `--exclude`
 - Job script generation (`job_script.rs`) with environment support

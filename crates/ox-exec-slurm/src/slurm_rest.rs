@@ -29,7 +29,12 @@ pub struct JobSubmitRequest {
 }
 
 /// Job description fields for the submit request.
-#[derive(Debug, Serialize)]
+///
+/// Field names and shapes follow `JOB_DESC_MSG` of the `v0.0.44` data parser
+/// (`src/plugins/data_parser/v0.0.44/parsers.c`): counts are plain integers,
+/// `time_limit` and the two memories take the `{"set": true, "number": N}`
+/// form, memory is in megabytes and the time limit in minutes.
+#[derive(Debug, Default, Serialize)]
 #[non_exhaustive]
 pub struct JobDescription {
     /// Job name.
@@ -80,6 +85,27 @@ pub struct JobDescription {
     /// Time limit in minutes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_limit: Option<TimeLimit>,
+    /// Features the job requires, `--constraint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<String>,
+    /// Node count or range, `1-4` for instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<String>,
+    /// Tasks per node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks_per_node: Option<u32>,
+    /// Memory per allocated CPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_per_cpu: Option<MemorySpec>,
+    /// Threads per core; what `--hint=nomultithread` asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_per_core: Option<u32>,
+    /// TRES for the whole job, what `--gpus` sends: `gres/gpu:2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tres_per_job: Option<String>,
+    /// TRES per node, what `--gres` sends: `gres/gpu:2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tres_per_node: Option<String>,
 }
 
 /// Memory specification for the REST API.
@@ -93,6 +119,17 @@ pub struct MemorySpec {
     pub infinite: bool,
 }
 
+impl MemorySpec {
+    /// A set amount of megabytes.
+    pub fn megabytes(number: u64) -> Self {
+        Self {
+            number,
+            set: true,
+            infinite: false,
+        }
+    }
+}
+
 /// Time limit for the REST API.
 #[derive(Debug, Serialize)]
 pub struct TimeLimit {
@@ -102,6 +139,17 @@ pub struct TimeLimit {
     pub infinite: bool,
     /// Time in minutes.
     pub number: u64,
+}
+
+impl TimeLimit {
+    /// A set number of minutes.
+    pub fn minutes(number: u64) -> Self {
+        Self {
+            set: true,
+            infinite: false,
+            number,
+        }
+    }
 }
 
 /// Response from the job submission endpoint.
@@ -512,6 +560,9 @@ pub struct SubmitParams<'a> {
     pub working_dir: &'a str,
     /// Environment variables to pass to the job.
     pub env_vars: &'a HashMap<String, String>,
+    /// The job's SLURM options, the same list the script's directives come
+    /// from. `slurmrestd` ignores those directives, so they must be here.
+    pub options: &'a crate::job_options::JobOptions,
 }
 
 /// Build the environment variable list for a SLURM job.
@@ -550,31 +601,23 @@ fn build_environment(working_dir: &str, env_vars: &HashMap<String, String>) -> V
 pub fn build_submit_request(params: &SubmitParams<'_>) -> JobSubmitRequest {
     let environment = build_environment(params.working_dir, params.env_vars);
 
+    let mut job = JobDescription {
+        name: params.job_name.to_string(),
+        current_working_directory: Some(params.working_dir.to_string()),
+        // Without its own path, standard error goes to the same file.
+        standard_output: Some(params.log_path.to_string()),
+        environment: Some(environment),
+        excluded_nodes: if params.excluded_nodes.is_empty() {
+            None
+        } else {
+            Some(params.excluded_nodes.to_vec())
+        },
+        ..JobDescription::default()
+    };
+    params.options.apply(&mut job);
     JobSubmitRequest {
         script: params.script.to_string(),
-        job: JobDescription {
-            name: params.job_name.to_string(),
-            partition: params.config.partition.clone(),
-            account: params.config.account.clone(),
-            qos: params.config.qos.clone(),
-            current_working_directory: Some(params.working_dir.to_string()),
-            // Without its own path, standard error goes to the same file.
-            standard_output: Some(params.log_path.to_string()),
-            standard_error: None,
-            environment: Some(environment),
-            excluded_nodes: if params.excluded_nodes.is_empty() {
-                None
-            } else {
-                Some(params.excluded_nodes.to_vec())
-            },
-            dependency: None,
-            flags: None,
-            array: None,
-            tasks: None,
-            cpus_per_task: None,
-            memory_per_node: None,
-            time_limit: None,
-        },
+        job,
     }
 }
 
@@ -598,6 +641,8 @@ pub struct ArraySubmitParams<'a> {
     pub array_spec: &'a str,
     /// Environment variables to pass to the job.
     pub env_vars: &'a HashMap<String, String>,
+    /// The array's SLURM options, from the template job.
+    pub options: &'a crate::job_options::JobOptions,
 }
 
 /// Build a `JobSubmitRequest` for a job array submission.
@@ -607,30 +652,24 @@ pub struct ArraySubmitParams<'a> {
 pub fn build_array_submit_request(params: &ArraySubmitParams<'_>) -> JobSubmitRequest {
     let environment = build_environment(params.working_dir, params.env_vars);
 
+    let mut job = JobDescription {
+        name: params.job_name.to_string(),
+        current_working_directory: Some(params.working_dir.to_string()),
+        standard_output: Some(params.stdout_path.to_string()),
+        standard_error: Some(params.stderr_path.to_string()),
+        environment: Some(environment),
+        excluded_nodes: if params.excluded_nodes.is_empty() {
+            None
+        } else {
+            Some(params.excluded_nodes.to_vec())
+        },
+        array: Some(params.array_spec.to_string()),
+        ..JobDescription::default()
+    };
+    params.options.apply(&mut job);
     JobSubmitRequest {
         script: params.script.to_string(),
-        job: JobDescription {
-            name: params.job_name.to_string(),
-            partition: params.config.partition.clone(),
-            account: params.config.account.clone(),
-            qos: params.config.qos.clone(),
-            current_working_directory: Some(params.working_dir.to_string()),
-            standard_output: Some(params.stdout_path.to_string()),
-            standard_error: Some(params.stderr_path.to_string()),
-            environment: Some(environment),
-            excluded_nodes: if params.excluded_nodes.is_empty() {
-                None
-            } else {
-                Some(params.excluded_nodes.to_vec())
-            },
-            dependency: None,
-            flags: None,
-            array: Some(params.array_spec.to_string()),
-            tasks: None,
-            cpus_per_task: None,
-            memory_per_node: None,
-            time_limit: None,
-        },
+        job,
     }
 }
 
@@ -639,6 +678,13 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The options of a job with no resources of its own: configuration only.
+    fn options_of(config: &crate::executor::SlurmConfig) -> crate::job_options::JobOptions {
+        crate::job_options::compute(&std::collections::BTreeMap::new(), None, config)
+            .unwrap()
+            .options
+    }
 
     #[test]
     fn api_error_display() {
@@ -723,6 +769,7 @@ mod tests {
             excluded_nodes: &[],
             working_dir: "/home/user/project",
             env_vars: &env,
+            options: &options_of(&config),
         });
 
         assert_eq!(req.job.name, "ox_test");
@@ -746,6 +793,7 @@ mod tests {
             excluded_nodes: &excluded,
             working_dir: "/home/user",
             env_vars: &HashMap::new(),
+            options: &options_of(&config),
         });
 
         assert_eq!(
@@ -836,10 +884,7 @@ mod tests {
                 dependency: None,
                 flags: None,
                 array: None,
-                tasks: None,
-                cpus_per_task: None,
-                memory_per_node: None,
-                time_limit: None,
+                ..JobDescription::default()
             },
         };
         let job_id = client.submit_job(&req).await.unwrap();
@@ -874,10 +919,7 @@ mod tests {
                 dependency: None,
                 flags: None,
                 array: None,
-                tasks: None,
-                cpus_per_task: None,
-                memory_per_node: None,
-                time_limit: None,
+                ..JobDescription::default()
             },
         };
         let err = client.submit_job(&req).await.unwrap_err();
@@ -922,10 +964,7 @@ mod tests {
                 dependency: None,
                 flags: None,
                 array: None,
-                tasks: None,
-                cpus_per_task: None,
-                memory_per_node: None,
-                time_limit: None,
+                ..JobDescription::default()
             },
         };
         let job_id = client.submit_job_with_deps(req, &[100, 200]).await.unwrap();
@@ -1124,10 +1163,7 @@ mod tests {
                 dependency: None,
                 flags: None,
                 array: None,
-                tasks: None,
-                cpus_per_task: None,
-                memory_per_node: None,
-                time_limit: None,
+                ..JobDescription::default()
             },
         };
         let err = client.submit_job(&req).await.unwrap_err();
@@ -1172,6 +1208,7 @@ mod tests {
             working_dir: "/home/user/project",
             array_spec: "0-4%2",
             env_vars: &HashMap::new(),
+            options: &options_of(&config),
         });
 
         assert_eq!(req.job.name, "ox_array_align");
@@ -1195,6 +1232,7 @@ mod tests {
             working_dir: "/home/user",
             array_spec: "0-9",
             env_vars: &HashMap::new(),
+            options: &options_of(&config),
         });
 
         assert_eq!(req.job.array, Some("0-9".into()));
@@ -1212,6 +1250,7 @@ mod tests {
             excluded_nodes: &[],
             working_dir: "/home/researcher/project",
             env_vars: &HashMap::new(),
+            options: &options_of(&config),
         });
         let env = req.job.environment.unwrap();
         let home = env.iter().find(|e| e.starts_with("HOME=")).unwrap();
@@ -1237,6 +1276,7 @@ mod tests {
             excluded_nodes: &[],
             working_dir: "/home/user/project",
             env_vars: &env_vars,
+            options: &options_of(&config),
         });
         let env = req.job.environment.unwrap();
         // User-provided HOME should override the default
@@ -1259,6 +1299,7 @@ mod tests {
             working_dir: "/home/researcher/project",
             array_spec: "0-3",
             env_vars: &HashMap::new(),
+            options: &options_of(&config),
         });
         let env = req.job.environment.unwrap();
         let home = env.iter().find(|e| e.starts_with("HOME=")).unwrap();
@@ -1282,6 +1323,7 @@ mod tests {
             working_dir: "/home/user",
             array_spec: "0-2",
             env_vars: &env_vars,
+            options: &options_of(&config),
         });
         let env = req.job.environment.unwrap();
         assert!(env.iter().any(|e| e == "CUDA_VISIBLE_DEVICES=0,1"));

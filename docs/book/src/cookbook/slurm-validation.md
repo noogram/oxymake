@@ -23,10 +23,11 @@ fixed, step 7 was run again after the fix, and the CI suite now checks them.
   itself is on the shared filesystem).
 - The name of a partition whose queue is short, your account, and one node
   feature you can constrain on. Replace `PART`, `ACCT` and `FEAT` below; if
-  your site has no feature worth naming, drop the `extra_flags` line and skip
-  step 6.
+  your site has no feature worth naming, drop the `constraint` key and skip
+  that part of step 6.
 - Some sites refuse `--mem` and give memory with the cores; Jean Zay is one. There,
-  leave `mem_mb` out of the rules, or every submission is rejected.
+  add `omit_flags = ["--mem"]` to `[executor.slurm]`, or every submission is
+  rejected.
 - `sacct` must answer. The controller forgets an ended job after a few minutes
   (`MinJobAge`), and accounting is where its state is read from then on.
 - `jq`, for the commands below that read `ox status --json`.
@@ -40,12 +41,11 @@ that directory.
 ```toml
 # Oxymakefile.toml
 format_version = "2"
-ox_version = ">=0.7.0"
+ox_version = ">=0.10.0"
 
 [executor.slurm]
 partition = "PART"
 account = "ACCT"
-extra_flags = ["--constraint=FEAT"]
 
 [config]
 samples = ["a", "b", "c", "d"]
@@ -54,7 +54,7 @@ samples = ["a", "b", "c", "d"]
 [rule.gen]
 output = ["data/{sample}.csv"]
 wildcard_constraints = { sample = "a|b|c|d" }
-resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00", constraint = "FEAT" }
 shell = """
 mkdir -p data
 sleep 60
@@ -189,8 +189,10 @@ sacct -X -S today -o JobIDRaw,JobName,Account,Partition,Constraints | grep ox_ge
 `Account`, `Partition` and `Constraints` are what the Oxymakefile asked for —
 not your defaults. Use an account and a partition that are **not** your
 defaults for this check; otherwise it passes whether or not `ox` passed the
-flags on. Constraints travel through `extra_flags`, so this is also the check
-that `extra_flags` reaches `sbatch`.
+flags on. The account and the partition come from `[executor.slurm]` and the
+constraint from the rule: `sum`, which asks for none, shows none. `ox run
+sum.txt --executor slurm --dry-run` prints the options of each job without
+submitting anything.
 
 ### 7. Cancellation
 
@@ -210,8 +212,10 @@ the command fails and nothing is recorded as cancelled.
 
 Skip this step if a project is only ever driven from one host. A lock file in
 `.oxymake/` keeps two `ox run` from submitting the same jobs, and whether it
-holds between two hosts depends on how the filesystem is mounted. Start both at
-the same second, from a directory with no history:
+holds between two hosts depends on how the filesystem is mounted. `ox` reads
+the mount options and warns when they keep locks on one node (`localflock`,
+`nolock`, `local_lock`); this step checks the mount itself, warning or not.
+Start both at the same second, from a directory with no history:
 
 ```bash
 mkdir two-hosts && cp Oxymakefile.toml two-hosts/ && cd two-hosts
@@ -251,8 +255,5 @@ rm -rf .oxymake data *.txt two-hosts
 ## What this does not cover
 
 - Job arrays whose tasks fail one by one ([#75](https://github.com/noogram/oxymake/issues/75)) and jobs that requeue themselves ([#72](https://github.com/noogram/oxymake/issues/72)).
-- `slurmrestd` submissions carry none of a rule's CPU, memory or time
-  ([#70](https://github.com/noogram/oxymake/issues/70)): with `--slurm-api`, a
-  job gets the partition's defaults. Steps 5 and 6 above assume `sbatch`.
 - Enforced cgroup limits. The CI cluster runs without cgroups, so a rule's
   `mem_mb` is recorded and scheduled on, never enforced there.

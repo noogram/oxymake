@@ -7,8 +7,124 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A rule's resources now override `[executor.slurm] extra_flags`.**
+  `extra_flags` is configuration, and it used to be written last in the job
+  script, so `sbatch` kept it and it beat the rule. An entry is now read the
+  way `sbatch` reads the line — split into words, then walked as options,
+  several per entry if you like — and whichever options of the resource table
+  it names, in whatever spelling (`-C x`, `-Cx`, `--constraint x`,
+  `--constraint=x`), apply at configuration precedence, so the rule wins. Any
+  other option still reaches the script as written (#70).
+- **A SLURM run asks the controller every 30 seconds, not every 5.** Both
+  `ox run --follow` and a mixed run now wait `poll_interval` between two
+  questions (30 seconds by default, growing to 120 while no job changes state),
+  where the interval used to be a fixed 5 to 60 seconds. The cost is latency,
+  not accuracy: the end of a job that takes two seconds is seen up to 30
+  seconds after it happens. On a cluster of one's own, set
+  `poll_interval = 5` — or lower — in `[executor.slurm]` (#70).
+- **A `token_cmd` is no longer sent to an address its own file does not name.**
+  `ox status`, `ox cancel` and `ox run` read every SLURM run of the project,
+  whichever workflow file is on the command line, and they used to mint a token
+  with that file's `token_cmd` for every recorded `api_url`. A file's
+  `token_cmd` now authenticates only an address the file names, or any address
+  when the file names none; for another address `SLURM_JWT` is used if it is
+  set, and otherwise that address is not asked at all and the command names it.
+  The runs at every other address are still read; a run whose own jobs sit at
+  an unreadable address stops instead of running under them; `ox status --run`
+  fails for such a run instead of reporting its jobs as pending; and
+  `ox cancel` cancels the jobs at the other addresses, leaves these rows
+  untouched and ends in an error, rather than mark a row `cancelled` while
+  SLURM still runs the job. `--slurm-api` is the operator naming an address for
+  that command, so `ox run` both submits to it and reads the jobs it left there
+  with the file's `token_cmd`; `ox status` and `ox cancel` have no such option,
+  and read a run sent elsewhere only with `SLURM_JWT` (#70).
+- **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
+  so a job ran with the memory of the partition. On a site that refuses this
+  option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
+
 ### Added
 
+- **A project on a shared filesystem is supported.** `state.db` and `cache.db`
+  read the kind of filesystem they are on and take SQLite's rollback journal
+  on a network one (NFS, Lustre, GPFS, CIFS/SMB, BeeGFS, CephFS, AFS, PanFS,
+  9p) instead of the write-ahead log, which needs memory shared between the
+  processes that open the database and so does not work between hosts. Several
+  login nodes can therefore share one project, as far as that filesystem's
+  file locks reach. A database left in WAL mode is converted the first time an
+  `ox` command opens it alone; a command that finds another process using it
+  says so once and carries on in WAL rather than refuse. `ox run` prints one
+  line when the rollback journal is in use; the reading commands print
+  nothing. Checked between two login nodes on Lustre mounted with `flock`: two
+  `ox run` started together ran each job once, at a cost of about 40 ms a job;
+  nothing was measured on NFS or GPFS (#71). **Upgrade every host of a shared
+  project together:** 0.9.2 and earlier switch the database back to WAL every
+  time they open it, so one old `ox` left on a login node undoes the
+  conversion for everyone.
+- **A mount that serves no file lock now says what to ask the site for.**
+  SQLite answers a refused lock call with one of four extended codes
+  (`SQLITE_IOERR_LOCK`, `_RDLOCK`, `_UNLOCK`, `_CHECKRESERVEDLOCK`), and only
+  those: `ox` turns them into a message naming the filesystem, the path and
+  what to ask for — the `flock` mount option on Lustre, the lock service
+  (`lockd`, `statd`) or NFS version 4 on NFS. A full quota or a server that
+  went away stays the error it is. The databases then fail to open, so a
+  SLURM run stops and a local run goes on without cache or history. A mount
+  whose locks stop at the node (`localflock`, `nolock`, `local_lock`) warns
+  once: use one login node. The SLURM submission lock, which takes `flock`
+  where SQLite takes `fcntl`, gives the same message and the same warning
+  (#71).
+- `OX_SQLITE_JOURNAL=wal|rollback` forces the journal of both databases, for a
+  filesystem OxyMake does not recognise or to keep the write-ahead log on one
+  it does. Any other value is an error. Unstable; see
+  `docs/format/env-vars.md` (#71).
+- `ox_core::filesystem`, a new module: the kind and mount options of the
+  network filesystem a path is on, the journal that follows from it, and how
+  far that mount's file locks reach. Unstable (#71).
+- A rule can choose its SLURM account, node feature and threading: `account`,
+  `constraint` and `hint` join the keys a rule's `resources` accepts, with the
+  same precedence as `partition` and `qos` — the rule overrides
+  `[executor.slurm]`. `hint` takes any value `sbatch` takes; a run submitting
+  through `slurmrestd` accepts only `"nomultithread"`, the one hint that API can
+  be given. A workflow can therefore prepare data on CPU nodes and train on GPU
+  nodes of a named generation, charged to different accounts (#70).
+- A rule's resources now reach SLURM through `slurmrestd` as well. A job is
+  submitted with one option list, computed once from the configuration and then
+  the rule; the job script writes it as `#SBATCH` directives and a REST request
+  fills `cpus_per_task`, `memory_per_node`, `memory_per_cpu`, `time_limit`,
+  `tasks`, `tasks_per_node`, `nodes`, `constraints`, `account`,
+  `threads_per_core`, `tres_per_job` and `tres_per_node` from the same values.
+  Until now a REST submission carried only the partition, account and QoS of
+  `[executor.slurm]`, and every job ran with the partition's defaults (#70).
+- `ox run --executor slurm` names, once per rule and per key, every key of a
+  rule's `resources` that the SLURM backend does not use, with or without
+  `--dry-run`. It is a warning, not an error: a named token such as `api_slots`
+  is a legitimate resource that a local run and `--resource-budget` still
+  count. A run that reaches `slurmrestd` also says, once, which `extra_flags`
+  entries it cannot send (#70).
+- `ox run --dry-run --executor slurm` shows the SLURM options of each job, as a
+  `slurm:` line in the text output and as `slurm_options` in the `dry_run_job`
+  event of `--json` (#70).
+- `poll_interval` in `[executor.slurm]`: seconds, a whole number of at least 1,
+  30 by default. It is the shortest time between two questions one `ox` process
+  asks SLURM, for `--follow` and for a mixed run alike, and the time grows to
+  four times it while no job changes state. Anything that is not a whole number
+  of at least one second is an error when the Oxymakefile is read (#70).
+- `omit_flags` in `[executor.slurm]`: SLURM options this site refuses, never
+  sent on either path. For instance Jean Zay rejects `--mem` and
+  `--mem-per-cpu`, where memory follows the cores, so
+  `omit_flags = ["--mem", "--mem-per-cpu"]` lets a graph that declares its
+  memory run there; the rule keeps the value for a local run and for
+  `--resource-budget`. Each entry is one long option name with no value, and
+  anything else is an error when the Oxymakefile is read. Dropping an option
+  this way is silent and `--dry-run` does not show it (#70).
+- A SLURM run (`ox run --executor slurm`) refuses a resource value it cannot
+  turn into an option before submitting anything, instead of dropping it: a
+  memory size or time limit it cannot read, a value holding a line break, or —
+  with `api_url` only — a `hint` other than `"nomultithread"` (#70).
+- A job with no time limit is submitted as one: `time = 0`, `"UNLIMITED"` and
+  `"INFINITE"` all mean no limit, written `--time=UNLIMITED` on the script and
+  as an infinite `time_limit` through `slurmrestd` (#70).
 - A SLURM run can be submitted, left, and resumed. `ox run --executor slurm`
   returns once the jobs are with the cluster, and nothing has to stay alive on
   the login node. `ox status`, `ox cancel` and the next `ox run` each ask SLURM
@@ -44,6 +160,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mixed SLURM run asks about all its jobs at once. A rule with
+  `executor = "local"` keeps `ox` alive and gives every SLURM job its own wait,
+  and each of those waits used to run `sacct` for its one job: seven jobs made
+  more than one query a second on a controller shared by a whole site. The jobs
+  in flight now share one round — whichever of them finds the last answer too
+  old asks about all of them, and the others read that answer. A job submitted
+  between two rounds waits for the next one, a failed query still says nothing
+  about any job, and a job neither `sacct` nor `squeue` knows is still asked
+  about in two rounds before it is declared lost, counted per job and per round
+  (#70).
+- A SLURM `--time` directive is written from the limit in whole minutes
+  (`01:30:00` for `time = "90"`), and seconds round up rather than down. SLURM's
+  own limit counts whole minutes, so a job keeps at least the time it asked for.
+  A memory size that is not a whole number of megabytes rounds up the same way,
+  as `sbatch` rounds up a size in kibibytes (#70).
+- `resource_mapper` is gone from `ox-exec-slurm` (unstable); `job_options`
+  replaces it, and computes one option list per job for both submission paths.
+  `SlurmDirective` moved with it. `SubmitParams` and `ArraySubmitParams` carry
+  an `options` field, and `JobDescription` gained the fields listed above (#70).
 - `StateBackend::register_edges` (unstable) takes the jobs of the graph being
   registered as well as its edges, and replaces the edges into those jobs. An
   implementation keeps the insert and adds the delete; a caller passes the job
