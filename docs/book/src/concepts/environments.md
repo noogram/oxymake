@@ -40,14 +40,29 @@ The value is either a project file (`pyproject.toml`) or a
 requirements-style file:
 
 ```toml
-environment = { uv = "pyproject.toml" }    # project: uv discovers it
-environment = { uv = "requirements.txt" }  # requirements file
+environment = { uv = "pyproject.toml" }      # project in the working directory
+environment = { uv = "env/pyproject.toml" }  # project elsewhere
+environment = { uv = "requirements.txt" }    # requirements file
 ```
 
 For a requirements file, OxyMake runs the command as
-`uv run --with-requirements <file> -- …`. For a project file it runs
-`uv run -- …` and lets uv discover the project itself; the file is not
-passed on the command line.
+`uv run --with-requirements <file> -- …`. For a project file in the working
+directory it runs `uv run -- …` and lets uv find the project itself. uv looks
+for a project from the working directory **upwards**, so a project file in a
+sub-directory would not be found: when the declared path has a parent
+directory, OxyMake passes `--project <parent>`. The working directory of the
+command is the project directory either way.
+
+Where the home directory is small — a common limit on HPC sites — give uv a
+cache the compute nodes can read:
+
+```toml
+[env]
+UV_CACHE_DIR = "/work/<project>/uv-cache"
+```
+
+A variable like this reaches the preparation as well as the job, so what the
+preparation resolves is where the job looks for it.
 
 Either way the declared file's **bytes** enter the cache key — and, for a
 project file, the bytes of an adjacent `uv.lock` when one exists. Editing a
@@ -58,10 +73,21 @@ dependency therefore invalidates the affected outputs.
 For workflows that need non-Python packages (C libraries, R, etc.):
 
 ```toml
-environment = { conda = "environment.yaml" }
+environment = { conda = "my-pipeline.yaml" }
 ```
 
-OxyMake creates or updates a conda environment from the YAML specification.
+OxyMake creates or updates a conda environment from the YAML specification,
+once per run, before the first job — several jobs updating one environment at
+the same time destroy it.
+
+**The file gives the environment its name**, from its stem:
+`configs/my-pipeline.yaml` becomes the environment `my-pipeline`. Two projects
+whose files are both called `environment.yaml` therefore share one
+environment, and each run rewrites it with the other's dependencies. Name the
+file after the project.
+
+A value that does not end in `.yaml` or `.yml` is the name of an environment
+that must already exist; `ox run` checks that it does.
 
 ### Docker / OCI Containers
 
@@ -136,13 +162,26 @@ that all rules share the same environment.
 
 | Executor | Environment handling |
 |----------|---------------------|
-| Local | Environment resolved on the local machine |
-| SLURM | Environment must be available on compute nodes |
+| Local | Resolved on this machine, by the wrapper around the command |
+| SLURM | Prepared on the submitting host before the first `sbatch`; the job script enters the environment and resolves nothing |
 | K8s | Docker image used as the pod container |
 | Ray | Environment resolved on Ray worker nodes |
 
-For SLURM, ensure that conda environments or uv projects are accessible
-from the compute nodes (e.g., on a shared filesystem).
+On SLURM the environment and the project must be on a filesystem the compute
+nodes can read, and the tool itself (`uv`, `conda`, `apptainer`, `nix`) must be
+on the `PATH` of the shell that runs `ox run`: `sbatch` propagates that
+environment to the job. `docker`, and an image named by a URI, are refused
+before submission. The whole of it is in the
+[SLURM chapter](slurm-integration.md#environment-support-on-hpc).
+
+A GPU container needs `--nv`, which the wrapper does not add; ask for it, and
+for any other directory the container must see, through the rule's variables:
+
+```toml
+[rule.infer]
+environment = { apptainer = "images/torch.sif" }
+env = { APPTAINER_NV = "1", APPTAINER_BIND = "/work/data" }
+```
 
 ## Environment Caching
 
@@ -151,9 +190,11 @@ OxyMake caches the prepared environment and only re-creates it when the
 specification changes:
 
 - **uv**: Rebuilds when `uv.lock` changes
-- **conda**: Rebuilds when `environment.yaml` changes
+- **conda**: Rebuilds when the environment file changes
 - **Docker**: Re-pulls when the image tag resolves to a new digest
 - **Nix**: Rebuilds when the flake lock changes
 
 This means the first run may be slow (environment setup), but subsequent
-runs reuse the prepared environment instantly.
+runs reuse the prepared environment instantly. What OxyMake itself keeps is
+the cache key, not the environment: the tool (`uv`, `conda`, `nix`) is the one
+that reuses its own work.

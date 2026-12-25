@@ -827,7 +827,8 @@ differences are worth planning for:
   none; OxyMake injects a default `PATH` (`/usr/local/bin:/usr/bin:/bin`) and
   `HOME` so scripts find basic utilities. A site that provides `uv` or `conda`
   through `module load` therefore reaches a `sbatch` job — load the module in
-  the shell that runs `ox run` — but not a `slurmrestd` one: there, name the
+  the shell that runs `ox run`, unless the site changed `--export`'s default —
+  but not a `slurmrestd` one: there, name the
   directories and variables the module sets in the rule's own `env` table, or
   give the tool by absolute path.
 
@@ -844,11 +845,11 @@ and the job script itself resolves and downloads nothing.
 
 | Declared | Prepared before submission | In the job |
 |---|---|---|
-| `uv` project | `uv sync` | `uv run --no-sync --offline -- …` |
-| `uv` requirements `F` | `uv run --with-requirements F -- true` | `uv run --offline --with-requirements F -- …` |
-| `conda` file | the environment is created or updated from it | `conda activate <name>`, then the command |
-| `conda` name | the environment is there | `conda activate <name>`, then the command |
-| `apptainer` image file | the file is there | `apptainer exec`, or `singularity exec` on a site that has only that name |
+| `uv` project | `uv run -- true` | `uv run --no-sync --offline -- …` |
+| `uv` requirements `F` | `uv run --with-requirements F -- true` | `uv run --no-sync --offline --with-requirements F -- …` |
+| `conda` file | `conda env update -f F -n <name> --prune` | `conda activate <name>`, then the command |
+| `conda` name | `conda run -n <name> -- true`: it must be there | `conda activate <name>`, then the command |
+| `apptainer` image | the file or sandbox directory is there | `apptainer exec`, or `singularity exec` on a site that has only that name |
 | `apptainer` with a URI | refused: pull the image to a file first | |
 | `docker` | refused: use `apptainer` | |
 | `nix` | `nix develop EXPR -c true` | `nix develop --offline EXPR -c …` |
@@ -859,7 +860,19 @@ and the job script itself resolves and downloads nothing.
 Preparing the uv project for rule 'train'
 ```
 
-Two rules that declare the same environment prepare it once. A run whose jobs
+Not `uv sync`, which uninstalls what an extra put in the environment, and not
+`conda env create --yes`, which removes an environment that is there and builds
+it again under the jobs still using it. A `conda` file is prepared this way
+whatever the executor, local runs included: several jobs updating one
+environment at the same time destroy it.
+
+Two rules prepare one environment once when they declare the same environment
+*and* the same variables a tool of it may read: `PATH`, `HOME`, and names
+beginning with `UV_`, `CONDA_`, `NIX_`, `APPTAINER_`, `SINGULARITY_` or
+`XDG_`. Those variables are given to the preparation, so an `[env]
+UV_CACHE_DIR = "/work/…"` — the normal setting where the home directory is
+small — is the cache the job then reads from. A variable of the rule's own
+(`SEED = "{sample}"`) does not multiply preparations. A run whose jobs
 are all cache hits prepares nothing. A preparation that fails names the rule,
 the environment and the command, and nothing is submitted:
 
@@ -931,10 +944,18 @@ local`.
 
 `ox` sends a job's grace signal to the command (see
 [Submit, disconnect, resume](#submit-disconnect-resume)). A wrapper sits
-between the two, so it has to pass the signal on. `uv run` 0.12.0 does, for `USR1` and `TERM`; `conda` is
-entered rather than wrapped, so nothing is in the way there. For `apptainer
-exec` and `nix develop -c`, check your own versions before relying on a
-checkpoint-on-signal rule.
+between the two, so it has to pass the signal on.
+
+| Wrapper | Passes a signal to the command |
+|---|---|
+| none, and `conda` | yes — the command runs in the script's own shell |
+| `uv run` 0.12.0 | yes, measured for `USR1` and `TERM` |
+| `apptainer exec` | undocumented: its manual page says nothing about signals |
+| `nix develop -c` | no guarantee; killing the wrapper is reported to leave the command running |
+
+So a rule that checkpoints on `USR1` should declare `conda` or `uv`, or enter
+the container in the command itself (`shell = "apptainer exec img.sif …"`),
+where `ox` signals the command directly.
 
 
 ## Shared Filesystem Constraint

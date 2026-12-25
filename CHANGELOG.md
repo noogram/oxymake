@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anyway, to prepare the environment before submitting. With `slurmrestd`,
   which carries an explicit environment rather than the submitter's, name what
   the module sets in the rule's `env` table (#73).
+- **A `conda` environment described by a YAML file is created once by
+  `ox run`, not by every job.** The local wrapper used to run `conda env
+  create … --yes || conda env update … --prune` in front of each command, and
+  `--yes` *removes* an environment that is already there and builds it again —
+  under the jobs still running in it. `ox run` now prepares a `conda` file
+  once, before the first job, with `conda env update -f <file> -n <name>
+  --prune` alone, whatever the executor; the command itself is the same
+  `conda run --no-capture-output -n <name> …` as for a named environment. A
+  library caller that dispatches jobs without `ox run` must create the
+  environment itself (#73).
+- **A job with a `uv`, `nix` or `apptainer` environment that SLURM completed
+  under an earlier version runs again.** Such a job ran outside its
+  environment and was deliberately not cached; its script enters the
+  environment now, so its recorded definition no longer matches and `ox run`
+  submits it again rather than cache what it produced under a key that names an
+  environment it never entered. Every other job's definition is unchanged (#73).
 - **`docker` and an image named by a URI are refused on SLURM.** A job that
   declared `docker = "…"` used to be submitted with a warning and run outside
   the image; `ox run --executor slurm` now stops before the first `sbatch` and
@@ -67,13 +83,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have no internet access, while the submitting host has one and shares the
   project and the home directory with them. So the resolving and downloading
   happens there, once per distinct environment of the jobs about to be
-  submitted — `uv sync` for a project, `uv run --with-requirements F -- true`
-  for a requirements file, a create-or-update for a `conda` file, `nix develop
-  EXPR -c true`, the existence of the file an `apptainer` image names — and the
-  job script then runs the command inside the environment with nothing left to
-  resolve (`uv run --no-sync --offline`, `uv run --offline
+  submitted — `uv run -- true` for a project, `uv run --with-requirements F --
+  true` for a requirements file, `conda env update --prune` for a `conda`
+  file, `conda run -n NAME -- true` for a `conda` name, `nix develop EXPR -c
+  true`, the existence of what an `apptainer` image names — and the job script
+  then runs the command inside the environment with nothing left to resolve
+  (`uv run --no-sync --offline`, `uv run --no-sync --offline
   --with-requirements`, `nix develop --offline`, `apptainer exec`, or
-  `singularity exec` on a site that has only that name). A failure stops the
+  `singularity exec` on a site that has only that name). The variables the rule
+  declares that a tool of the environment may read — `PATH`, `HOME`, and names
+  beginning with `UV_`, `CONDA_`, `NIX_`, `APPTAINER_`, `SINGULARITY_` or
+  `XDG_` — are given to the preparation too, so that a `UV_CACHE_DIR` naming a
+  directory the nodes can read is the cache the job then reads from; two jobs
+  share one preparation when their environment and those variables agree. A failure stops the
   run before the first `sbatch` and names the rule, the environment and the
   command; `ox run` prints one line per environment it prepares. A run whose
   jobs are all cache hits prepares nothing (#73).
@@ -250,12 +272,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `ox_exec_slurm::job_script::unapplied_environment` is gone: there is no
+  longer an environment a job script does not apply. What command enters an
+  environment is answered by the new unstable `ox_core::environment` module,
+  which both backends ask (#73).
 - `SlurmExecutor::poll_status_with_record` is folded into `poll_status`, its
   only caller. `meta.json` no longer carries `job_mapping`: submission IDs live
   in `state.db`, which is what every command reads (#67).
 
 ### Fixed
 
+- **A `uv` project in a sub-directory is entered.** `environment = { uv =
+  "env/pyproject.toml" }` left the command outside the project on both
+  executors: uv looks for a project from the working directory upwards and
+  found none, so the interpreter was the one on `PATH`. When the declared path
+  has a parent directory, `--project <parent>` is passed — to the command, to
+  the preparation and to a warm worker alike — and the working directory is
+  unchanged. A declared project file must now exist, as a requirements file
+  must (#73).
+- **A job no longer resolves the project it finds beside its requirements
+  file.** `uv run --offline --with-requirements F` syncs a project in the
+  working directory, which offline it cannot once that project has changed
+  since the preparation: the job's command carries `--no-sync` now (#73).
 - **`conda run` is given an option it has.** The local executor ran
   `conda run --no-banner …`, which conda refuses (`unrecognized arguments`,
   exit code 2), so a rule with a `conda` environment never ran locally at all.

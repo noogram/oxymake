@@ -445,7 +445,8 @@ and two concurrent sessions execute a job once. See the
 - Environment management is delegation-only: the `EnvironmentProvider`
   crates (`ox-env-system`, `ox-env-uv`) are stubs, and there is no managed
   environment creation, caching, or isolation — `environment = "uv"` without
-  `uv` on `PATH` fails at job execution time
+  `uv` on `PATH` fails at job execution time, and on SLURM when the
+  environment is prepared, before submission
 - S3 and GCS remote-cache backends are configuration stubs (`ox-cache-remote`
   ships a working shared-directory backend; object-store transport is planned)
 
