@@ -107,16 +107,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asks SLURM to tell the command five minutes before each limit. The directives
   carry `--requeue`, `--open-mode=append` and `--signal=B:USR1@300`, and a
   `slurmrestd` submission carries their REST fields. Each execution is given
-  `OX_ATTEMPT`; once the notice has been received and the command has ended,
-  the work is unfinished when the exit code is not zero or a declared output
-  is missing, and then the script calls `scontrol requeue` and records
-  nothing, so the job keeps its first inputs record, its outputs, its
-  checkpoints and one log. A command still at work when the limit comes is
-  stopped and resumed too. With no attempt left the job fails, whatever the
-  command's exit code, and says `ox: time limit reached, 10 attempts of 10
-  used`. `ox plan` and `ox run --dry-run` give the worst case per rule, and
-  `ox status` the last execution that started. `resume` is not part of the
-  cache key, and only SLURM acts on it (#72).
+  `OX_ATTEMPT`; once the notice has been received and the command has ended, the
+  work is unfinished when the exit code is not zero or a declared output is
+  missing, and then the script calls `scontrol requeue` and records nothing, so
+  the job keeps its first inputs record, its outputs, its checkpoints and one
+  log. A command still at work when the limit comes is stopped and resumed too.
+  The script asks the controller whether the limit is what stops the job
+  (`scontrol show job`, `Reason=TimeLimit`): a cancelled job is not resumed, a
+  job whose limit was changed while it ran is, and a SIGUSR1 sent by hand long
+  before the end asks for a checkpoint and nothing more. With no attempt left
+  the job fails, whatever the command's exit code, and says
+  `ox: time limit reached, 10 attempts of 10 used`. `ox plan` and
+  `ox run --dry-run` give the worst case per rule, and `ox status` the last
+  execution that started. `resume` is not part of the cache key, and only SLURM
+  acts on it (#72).
 - **The hours of a job SLURM ran more than once are those of every
   execution**, whether it was requeued after its time limit, a node failure or
   a preemption, or cancelled while it waited to run again. `ox history
@@ -386,15 +390,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a declared environment, whose wrapper is not a program of the command — and
   stops the whole command when none of them has decided anything. Nothing is
   recorded while a program the script told is still alive (#72).
-- **A program is told that its SLURM job is being stopped, and has time to
-  save.** Where SLURM tracks processes by cgroup, its default, it sends
-  `SIGTERM` to the batch script and to the tasks of `srun`, and to nothing else:
-  at the time limit and on `scancel`, the script used to end at once and the
-  program was killed without a word. The script now passes the signal to the
-  programs that handle it, once, waits for them until SLURM's `SIGKILL`, and
-  starts no other command of the rule. Where SLURM tells every process itself,
-  it passes nothing on. The shell `ox` puts inside a wrapper carries `trap "exit
-  143" TERM` for the same reason (#72).
+- **A program is told that its SLURM job is being stopped, and has time to save
+  — a rule whose command runs a script included.** Where SLURM tracks processes
+  by cgroup, its default, it sends `SIGTERM` to the batch script and to the
+  tasks of `srun`, and to nothing else: at the time limit and on `scancel`, the
+  script used to end at once and the program was killed without a word. The
+  script now passes the signal on in order. The programs that handle it are told
+  first and waited for, until SLURM's `SIGKILL`. The shells above them —
+  `bash train.sh`, a sub-shell, the shell of a wrapper — are held with `SIGSTOP`
+  while those programs save, so that no `trap … EXIT` copies results back or
+  deletes a scratch directory under a program that is still writing, and no next
+  command of the script runs; each is given `SIGTERM` and then `SIGCONT` once
+  the programs have ended, and its `trap … EXIT` runs there. What reads a
+  program's output — `| tee log`, `python train.py | zstd > ckpt.zst` — is left
+  to end by itself, so its last line is written. A monitor in the background is
+  stopped last, rather than hold the node. `srun` is waited for and never told.
+  Where SLURM tells every process itself the script passes nothing on, and waits
+  for everything left in its process group instead of ending while a program
+  still writes. The shell `ox` puts inside a wrapper carries
+  `trap "exit 143" TERM` for the same reason (#72).
 - **A `uv` project in a sub-directory is entered.** `environment = { uv =
   "env/pyproject.toml" }` left the command outside the project on both
   executors: uv looks for a project from the working directory upwards and

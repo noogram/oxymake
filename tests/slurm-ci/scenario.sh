@@ -131,6 +131,14 @@ job_named() {
 # The controller has dropped the job. squeue names the id it does not find: any
 # other failure of squeue proves nothing.
 forgotten() { squeue -h -t all -j "$1" 2>&1 | grep -q 'Invalid job id'; }
+# Whether SLURM tracks the processes of a job by cgroup: it then sends SIGTERM to the
+# batch shell and to the tasks of `srun` alone, and to every process otherwise.
+cgroup_tracked() {
+    [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" = proctrack/cgroup ]
+}
+# Whether the processes of a stopped job have ended. Accounting says CANCELLED before
+# they have; until then the queue says COMPLETING.
+has_left() { [ "$(squeue -h -t all -j "$1" -o '%T' 2> /dev/null)" != COMPLETING ]; }
 queue_empty() { [ "$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l)" -eq 0 ]; }
 
 # Poll, never sleep for a fixed time.
@@ -1069,14 +1077,10 @@ fi
 # stops `tee` with the rest and `srun` kills its tasks: nothing to assert there.
 # =================================================================================
 say "scancel: a program behind a pipe and one started by srun save before the job ends"
-stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
-if [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" != proctrack/cgroup ]; then
-    for name in $stop_names; do skip "$name" "SLURM tells every process on this cluster"; done
-else
-    STOPDIR=$WORK/stop
-    project "$STOPDIR"
-    # It prints before it saves: with its reader gone, it fails.
-    cat > "$STOPDIR/save.py" <<'PY'
+# It writes how many SIGTERM it was given, then prints: a reader stopped with it
+# loses that line.
+saving_program() {
+    cat > "$1/save.py" <<'PY'
 import signal, sys, time
 
 output, told = sys.argv[1], []
@@ -1084,10 +1088,18 @@ signal.signal(signal.SIGTERM, lambda *_: told.append(time.time()))
 open(output + '.ready', 'w').close()
 while not told or time.time() < told[0] + 2:
     time.sleep(0.1)
-print('saving', flush=True)
 with open(output + '.saved', 'w') as saved:
     saved.write('%d\n' % len(told))
+print('saved', flush=True)
 PY
+}
+stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
+if ! cgroup_tracked; then
+    for name in $stop_names; do skip "$name" "SLURM tells every process on this cluster"; done
+else
+    STOPDIR=$WORK/stop
+    project "$STOPDIR"
+    saving_program "$STOPDIR"
     cat >> "$STOPDIR/Oxymakefile.toml" <<'TOML'
 [rule.piped]
 output = ["piped.txt"]
@@ -1113,10 +1125,9 @@ TOML
     saved_before_the_end() {
         local job seen
         job=$(job_named "$stop_before" "$2" || true)
-        # Accounting says CANCELLED before the processes of the job have ended.
-        until_true 30 test -s "$STOPDIR/$2.txt.saved" || true
+        until_true 60 has_left "$job" || echo "   job $job was still completing after 60 s"
         seen=$(cat "$STOPDIR/$2.txt.saved" 2> /dev/null || echo none)
-        if [ "$seen" = 1 ] && grep -q saving "$STOPDIR/$2.txt.log"; then
+        if [ "$seen" = 1 ] && grep -q saved "$STOPDIR/$2.txt.log"; then
             ok "$1"
         else
             ko "$1" "job ${job:-none} ($(state_of "${job:-}" || echo unknown)): it saved with '$seen' SIGTERM seen, tee read '$(tr '\n' ' ' < "$STOPDIR/$2.txt.log" 2> /dev/null)'"
@@ -1285,6 +1296,31 @@ else
 fi
 (cd "$CANARRDIR" && "$OX" cancel --all > cancel-all.log 2>&1) || true
 until_true 180 queue_empty || echo "   the queue was not empty after 180 s"
+
+# --- submitted now, read in 7f: a time limit lowered while the job runs ----------
+# Its second execution comes two minutes after the first, as that of the array
+# below does: the two wait together. `SLURM_JOB_END_TIME` in the job's environment
+# still names the end the first limit gave, so only the controller knows that the
+# limit is what stops the job (#72).
+LOWDIR=$WORK/lowered
+project "$LOWDIR"
+resuming_programs "$LOWDIR"
+cat >> "$LOWDIR/Oxymakefile.toml" <<'TOML'
+[rule.lowered]
+output = ["lowered.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 work.py {output}
+"""
+TOML
+low_before=$(next_id)
+(cd "$LOWDIR" && "$OX" run lowered.txt --executor slurm > run.log 2>&1)
+low_job=$(job_named "$low_before" lowered || true)
+if [ -n "$low_job" ] && until_true 300 test -s "$LOWDIR/lowered.txt.attempts"; then
+    scontrol update "JobId=$low_job" TimeLimit=1 > "$LOWDIR/update.log" 2>&1 ||
+        echo "   scontrol update failed: $(tr '\n' ' ' < "$LOWDIR/update.log")"
+fi
 
 # --- resume inside an array ------------------------------------------------------
 # One task of every array has SLURM_JOB_ID equal to the array's own number — the
@@ -1478,6 +1514,154 @@ else
         ok array-pair-the-others-ran
     else
         ko array-pair-the-others-ran "$pair_ran of the 11 tasks whose upstream succeeded completed"
+    fi
+fi
+
+# =================================================================================
+# 7f. A rule whose command runs a script, and what SLURM is asked when a job
+# stops: the program saves before the job script ends, a limit lowered while the
+# job runs still resumes it, and a SIGUSR1 sent by hand is not the notice (#72).
+# =================================================================================
+say "nested scripts: a program saves, a lowered limit resumes, a hand-sent notice does not"
+# --- a cancelled job whose command is `bash train.sh` ----------------------------
+NESTDIR=$WORK/nested
+project "$NESTDIR"
+saving_program "$NESTDIR"
+# The three things a script does around its program: it copies the finished
+# checkpoint back when it ends, it reads what the program prints, and it has a
+# next command that must not run once the job is being stopped.
+cat > "$NESTDIR/train.sh" <<'SCRIPT'
+trap 'cp -f "$1.saved" "$1.back" 2> /dev/null || true' EXIT
+python3 save.py "$1" | (sleep 1; cat) > "$1.copy"
+echo next > "$1.next"
+SCRIPT
+cat >> "$NESTDIR/Oxymakefile.toml" <<'TOML'
+[rule.nested]
+output = ["nested.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:03:00" }
+shell = """
+cd . && bash train.sh {output}
+"""
+TOML
+nest_before=$(next_id)
+(cd "$NESTDIR" && "$OX" run nested.txt --executor slurm > run.log 2>&1)
+if ! until_true 180 test -e "$NESTDIR/nested.txt.ready"; then
+    echo "   the program did not start: $(tail -3 "$NESTDIR/run.log" | tr '\n' ' ')"
+fi
+(cd "$NESTDIR" && "$OX" cancel > cancel.log 2>&1) || true
+nest_job=$(job_named "$nest_before" nested || true)
+until_true 60 has_left "$nest_job" || echo "   job $nest_job was still completing after 60 s"
+nest_saved=$(cat "$NESTDIR/nested.txt.saved" 2> /dev/null || echo none)
+nest_state=$(state_of "${nest_job:-}" || echo unknown)
+if [ "$nest_saved" = 1 ]; then
+    ok nested-program-saves
+else
+    ko nested-program-saves "job ${nest_job:-none} ($nest_state): it saved with '$nest_saved' SIGTERM seen"
+fi
+if [ ! -e "$NESTDIR/nested.txt.next" ]; then
+    ok nested-next-command-does-not-run
+else
+    ko nested-next-command-does-not-run "job ${nest_job:-none} ($nest_state): the script ran its next command"
+fi
+if ! cgroup_tracked; then
+    for name in nested-exit-trap-copies-the-checkpoint nested-reader-reads-everything; do
+        skip "$name" "SLURM tells every process on this cluster"
+    done
+else
+    nest_back=$(cat "$NESTDIR/nested.txt.back" 2> /dev/null || echo none)
+    if [ "$nest_back" = 1 ]; then
+        ok nested-exit-trap-copies-the-checkpoint
+    else
+        ko nested-exit-trap-copies-the-checkpoint \
+            "job ${nest_job:-none} ($nest_state): the EXIT trap copied '$nest_back', not the finished checkpoint"
+    fi
+    if grep -q saved "$NESTDIR/nested.txt.copy" 2> /dev/null; then
+        ok nested-reader-reads-everything
+    else
+        ko nested-reader-reads-everything \
+            "job ${nest_job:-none} ($nest_state): the reader wrote '$(tr '\n' ' ' < "$NESTDIR/nested.txt.copy" 2> /dev/null)'"
+    fi
+fi
+
+# --- the job whose limit was lowered, submitted in 7e ----------------------------
+if [ -z "$low_job" ]; then
+    ko lowered-limit-still-resumes "nothing was submitted: $(tail -3 "$LOWDIR/run.log" | tr '\n' ' ')"
+else
+    until_true 420 resumed_to_its_end "$low_job" ||
+        echo "   job $low_job had not ended after 420 s"
+    low_attempts=$(attempts_of "$LOWDIR/lowered.txt")
+    case "$low_attempts" in
+        "1 2"*) ok lowered-limit-still-resumes ;;
+        *) ko lowered-limit-still-resumes \
+            "the program ran as attempts '$low_attempts' (state $(state_of "$low_job" || echo unknown))" ;;
+    esac
+fi
+
+# --- a SIGUSR1 sent by hand, long before the limit -------------------------------
+HANDDIR=$WORK/hand-notice
+project "$HANDDIR"
+# It records its execution, waits for a signal, then fails: an ordinary failure
+# after a checkpoint someone asked for by hand is a failure, not a time limit.
+cat > "$HANDDIR/asked.py" <<'PY'
+import os, signal, sys, time
+
+output = sys.argv[1]
+with open(output + '.attempts', 'a') as record:
+    record.write(os.environ.get('OX_ATTEMPT', 'none') + '\n')
+told = []
+
+
+def notice(*_):
+    told.append(time.time())
+    open(output + '.told', 'w').close()
+
+
+signal.signal(signal.SIGUSR1, notice)
+open(output + '.ready', 'w').close()
+end = time.time() + 120
+while not told and time.time() < end:
+    time.sleep(0.2)
+time.sleep(1)
+sys.exit(3)
+PY
+cat >> "$HANDDIR/Oxymakefile.toml" <<'TOML'
+[rule.asked]
+output = ["asked.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 asked.py {output}
+"""
+TOML
+hand_before=$(next_id)
+(cd "$HANDDIR" && "$OX" run asked.txt --executor slurm > run.log 2>&1)
+hand_job=$(job_named "$hand_before" asked || true)
+if [ -z "$hand_job" ]; then
+    for name in hand-notice-fails-the-job hand-notice-runs-once; do
+        ko "$name" "nothing was submitted: $(tail -3 "$HANDDIR/run.log" | tr '\n' ' ')"
+    done
+elif ! until_true 300 test -e "$HANDDIR/asked.txt.ready"; then
+    for name in hand-notice-fails-the-job hand-notice-runs-once; do
+        ko "$name" "job $hand_job never ran (state $(state_of "$hand_job" || echo unknown))"
+    done
+else
+    scancel --batch --signal=USR1 "$hand_job" > "$HANDDIR/signal.log" 2>&1 ||
+        echo "   scancel --signal=USR1 failed: $(tr '\n' ' ' < "$HANDDIR/signal.log")"
+    until_true 180 is_over "$hand_job" ||
+        echo "   job $hand_job had not ended after 180 s (state $(state_of "$hand_job" || echo unknown))"
+    hand_state=$(state_of "$hand_job" || echo unknown)
+    hand_told=no
+    [ ! -e "$HANDDIR/asked.txt.told" ] || hand_told=yes
+    case "$hand_told:$hand_state" in
+        yes:FAILED*) ok hand-notice-fails-the-job ;;
+        *) ko hand-notice-fails-the-job \
+            "job $hand_job was told: $hand_told, and ended $hand_state, not FAILED" ;;
+    esac
+    hand_attempts=$(attempts_of "$HANDDIR/asked.txt")
+    if [ "$hand_attempts" = 1 ]; then
+        ok hand-notice-runs-once
+    else
+        ko hand-notice-runs-once "the program ran as attempts '$hand_attempts' (state $hand_state)"
     fi
 fi
 

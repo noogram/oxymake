@@ -3,20 +3,24 @@
 # none, they stop the whole command.
 ox_told=
 ox_signal() {
-    local files pids settled shells
+    local files i kinds parents pids told=() want
     ox_look "$1"
-    [ ${#settled[@]} -eq 0 ] || pids=("${settled[@]}")
-    ox_told="$ox_told ${pids[*]}"
-    kill -s "$1" "${pids[@]}" 2> /dev/null || true
+    for i in "${!pids[@]}"; do
+        [ "${kinds[i]}" != "$want" ] || told+=("${pids[i]}")
+    done
+    ox_told="$ox_told ${told[*]}"
+    kill -s "$1" "${told[@]}" 2> /dev/null || true
 }
-# Set `pids` to the processes of the command down to those programs and `files` to what
-# each runs, `settled` to the programs and `shells` to the shells above them.
+# Set `pids` to the processes of the command down to those programs. For each, `files` has
+# what it runs, `parents` the index of its parent, and `kinds` what it is: settled (one of
+# those programs), program or, for TERM, shell. `want` is the kind to tell.
 ox_look() {
-    local above=("") bit child i masks
+    local bit child i masks
     bit=$((1 << ($(kill -l "$1") - 1)))
-    pids=("$ox_command") files=() settled=() shells=
+    pids=("$ox_command") files=() kinds=() parents=(-1) want=program
     for ((i = 0; i < ${#pids[@]}; i++)); do
         masks=($(sed -n 's/^Sig\(Blk\|Ign\|Cgt\):[[:space:]]*/16#/p' "/proc/${pids[i]}/status" 2> /dev/null || true))
+        kinds[i]=program
         # The file and not the name of the process: `slurm_script` for this shell.
         files[i]=$(readlink "/proc/${pids[i]}/exe" 2> /dev/null) || true
         files[i]=${files[i]%" (deleted)"}
@@ -31,45 +35,90 @@ ox_look() {
                 ! ((masks[2] & bit)) || files[i]=relay
                 masks[2]=0
                 ;;
-            # A shell runs its trap on TERM only once its program has ended: look below too.
+            # A shell comes after what it runs, whatever its traps: look below too.
             *sh | */busybox)
-                above[i]="${above[i]} ${pids[i]}"
-                [ "$1" != TERM ] || masks[2]=0
+                [ "$1" != TERM ] || kinds[i]=shell masks[2]=0
                 ;;
         esac
         if (((masks[0] | masks[1] | masks[2]) & bit)); then
-            settled+=("${pids[i]}") shells="$shells ${above[i]}"
+            kinds[i]=settled want=settled
             continue
         fi
+        child=
         for child in $(cat "/proc/${pids[i]}/task/"*/children 2> /dev/null || true); do
-            pids+=("$child") above+=("${above[i]}")
+            pids+=("$child") parents+=("$i")
         done
+        [ -n "$child" ] || files[i]=${files[i]/#relay/uv}
     done
+}
+# Is one of these processes at work? `kill -0` also finds those that have ended and that
+# their parent has not waited for.
+ox_working() {
+    local pid stat
+    for pid; do
+        kill -0 "$pid" 2> /dev/null || continue
+        { read -r stat < "/proc/$pid/stat"; } 2> /dev/null || return 0
+        case "${stat##*) }" in Z* | X*) ;; *) return 0 ;; esac
+    done
+    return 1
 }
 # At the time limit and on `scancel`, SLURM sends SIGTERM to every process of the job or,
 # where it tracks them by cgroup, to this shell and to the tasks of `srun` alone
 # (`SignalChildrenProcesses=no`, the default). This process shows which: only the first
 # kills it. It ends by itself, 30 seconds after this shell at the latest.
-(while kill -0 $$; do sleep 30; done) < /dev/null > /dev/null 2>&1 &
+(trap '' HUP USR1 USR2; while kill -0 $$; do sleep 30; done) < /dev/null > /dev/null 2>&1 &
 ox_witness=$!
 disown "$ox_witness" || true
-# In the second case pass it to the same programs, and to the shells above them, so that no
-# other command starts. What stands beside them (`| tee log`) ends with them. With no such
-# program, every process has it. Never `srun`, which would kill its tasks at once.
 ox_term=
 ox_terms=0
+# What a rule that resumes does at its time limit.
+ox_limit() { :; }
 ox_terminate() {
-    local files i pids settled shells told=()
+    local files held= i j kinds over=" " parents pids rest= told=() want working=
     ox_term=$(trap '' TERM; exec date +%s) || ox_term=$(date +%s) || ox_term=0
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$ox_witness" 2> /dev/null || return 0
+        kill -0 "$ox_witness" 2> /dev/null || break
         sleep 0.1 || true
     done
+    if ! kill -0 "$ox_witness" 2> /dev/null; then
+        # Every process has it. A shell may have died of it before the program it ran: wait
+        # for all that is left in the process group SLURM gave this script.
+        ox_told="$ox_told $(trap '' TERM; pgrep -g "$$" 2> /dev/null | grep -vx "$$" || true)"
+        ox_limit
+        return 0
+    fi
+    # Pass it to the same programs. Never to `srun`, which would kill its tasks at once.
     ox_look TERM
-    for ((i = 0; i < ${#pids[@]}; i++)); do
-        case " $shells ${settled[*]:-${pids[i]}} " in *" ${pids[i]} "*) ;; *) continue ;; esac
-        ox_told="$ox_told ${pids[i]}"
-        case "${files[i]}" in */srun | relay) ;; *) told+=("${pids[i]}") ;; esac
+    for i in "${!pids[@]}"; do
+        [ "${kinds[i]}" = "$want" ] && [ "${files[i]}" != relay ] || continue
+        working="$working ${pids[i]}"
+        [ "${files[i]##*/}" = srun ] || told+=("${pids[i]}")
+        for ((j = parents[i]; j >= 0; j = parents[j])); do over="$over$j "; done
     done
+    # The shells above them are held until they have ended: they start nothing else, and no
+    # trap on EXIT runs while a program still writes. What stands beside them ends by itself
+    # if it reads their output (`| tee log`), and is stopped last if not.
+    for i in "${!pids[@]}"; do
+        if [ "${kinds[i]}" = "$want" ]; then
+            continue
+        elif [ "$want" = settled ] && [[ $over != *" $i "* ]]; then
+            if [ -p "/proc/${pids[i]}/fd/0" ]; then
+                ox_told="$ox_told ${pids[i]}"
+            else
+                rest="$rest ${pids[i]}"
+            fi
+        elif [ "${kinds[i]}" = shell ]; then
+            held="$held ${pids[i]}"
+        fi
+    done
+    ox_told="$ox_told $held $working"
+    [ -z "$held" ] || kill -s STOP $held 2> /dev/null || true
     [ ${#told[@]} -eq 0 ] || kill -s TERM "${told[@]}" 2> /dev/null || true
+    ox_limit
+    while ox_working $working; do sleep 0.2 || true; done
+    # In this order: a shell that wakes up has its SIGTERM before anything else.
+    [ -z "$held" ] || kill -s TERM $held 2> /dev/null || true
+    [ -z "$held" ] || kill -s CONT $held 2> /dev/null || true
+    while ox_working $held; do sleep 0.2 || true; done
+    [ -z "$rest" ] || kill -s TERM $rest 2> /dev/null || true
 }

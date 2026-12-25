@@ -661,6 +661,8 @@ echo "$pid" > "$d/pid"
 # clock of its own.
 if [ -e "$d/warn" ] && grep -q -- '--signal=B:USR1@' "$d/script" "$d/args"; then
     rm -f "$d/warn"
+    # `scontrol show job` puts the end of the job 30 s away from here on.
+    : > "$d/near_end"
     (sleep 1; kill -USR1 "$pid" 2> /dev/null || true) &
 fi
 wait "$pid"
@@ -668,7 +670,7 @@ code=$?
 # The job asked for another execution: it has not ended.
 if [ -e "$d/requeued" ]; then
     echo "$(cat "$d/start") $(date +%s)" >> "$d/executions"
-    rm -f "$d/requeued" "$d/start"
+    rm -f "$d/requeued" "$d/start" "$d/near_end"
     echo PENDING > "$d/state"
     exit 0
 fi
@@ -915,7 +917,8 @@ exit 0
 /// `scontrol requeue <id>`: what a job calls when it has reached its time
 /// limit and its rule allows another execution. SLURM puts the job back in
 /// the queue, counts the restart, and kills the batch script; `run` then
-/// plays the next execution.
+/// plays the next execution. `scontrol show job <id>` is what the job asks
+/// first, to know whether the limit is what is stopping it.
 const SCONTROL: &str = r#"
 echo "scontrol $*" >> "$F/calls"
 case "$1 $2" in
@@ -924,8 +927,19 @@ case "$1 $2" in
         echo "NEXT_JOB_ID             = $(cat "$F/next_id")"
         exit 0
         ;;
+    "show job")
+        d="$F/jobs/$3"
+        [ -d "$d" ] || { echo "scontrol: error: Invalid job id specified" >&2; exit 1; }
+        end=$(( $(date +%s) + $([ -e "$d/near_end" ] && echo 30 || echo 3600) ))
+        # GNU `date` reads an epoch after `-d @`, BSD `date` after `-r`.
+        end=$(date -d "@$end" +%FT%T 2> /dev/null || date -r "$end" +%FT%T)
+        echo "JobId=$3 JobName=ox UserId=ox(1000)"
+        echo "   JobState=$(cat "$d/state") Reason=None Dependency=(null)"
+        echo "   StartTime=Unknown EndTime=$end Deadline=N/A"
+        exit 0
+        ;;
 esac
-[ "$1" = requeue ] || { echo "the fake knows only requeue and show config" >&2; exit 1; }
+[ "$1" = requeue ] || { echo "the fake knows only requeue, show config and show job" >&2; exit 1; }
 # Named by the array alone, a requeue puts every task of it back in the queue.
 if [ -f "$F/arrays/$2" ]; then
     targets=$(cat "$F/arrays/$2")
@@ -1274,7 +1288,9 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
     assert_eq!(
         fake.calls("scontrol"),
         vec![
+            format!("scontrol show job {}", jobs["a"]),
             format!("scontrol requeue {}", jobs["a"]),
+            format!("scontrol show job {}", jobs["a"]),
             format!("scontrol requeue {}", jobs["a"]),
         ]
     );
@@ -1335,7 +1351,13 @@ fn a_job_that_uses_every_attempt_fails_and_cancels_its_dependent() {
     assert_eq!(fake.state(jobs["a"]), "FAILED");
     assert_eq!(
         fake.calls("scontrol"),
-        vec![format!("scontrol requeue {}", jobs["a"])],
+        vec![
+            format!("scontrol show job {}", jobs["a"]),
+            format!("scontrol requeue {}", jobs["a"]),
+            // The last execution asks why it is stopping, and does not ask
+            // for another: the two attempts of the rule are used.
+            format!("scontrol show job {}", jobs["a"]),
+        ],
         "it asked for a third execution"
     );
     let (_, log, _) = fake.submission_row("a");
