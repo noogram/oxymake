@@ -88,6 +88,16 @@ impl EndedJob {
                 }
                 status => status,
             },
+            // A task of an array SLURM has no answer for, whose directory
+            // holds neither its start nor its end, was never created: the
+            // task it corresponded to failed, or its array was cancelled
+            // before it started. A task that ran left both behind, and is
+            // judged on them like any other job (#75).
+            None if slurm_job_id.task().is_some()
+                && !trace.as_ref().is_some_and(JobTrace::has_started) =>
+            {
+                JobStatus::Cancelled
+            }
             None => JobStatus::Failed(format!(
                 "SLURM no longer knows job {slurm_job_id}, which left no record of its end"
             )),

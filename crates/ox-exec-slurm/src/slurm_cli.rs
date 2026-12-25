@@ -79,9 +79,28 @@ fn join_ids(job_ids: &[SubmissionId]) -> String {
 /// `--duplicates`, without which `sacct` answers with the last execution
 /// alone of a job the scheduler ran more than once (#72).
 pub async fn sacct(job_ids: &[SubmissionId]) -> Result<Vec<SacctRecord>, SlurmError> {
+    ask_accounting(job_ids, false).await
+}
+
+/// The same, with `--array`: accounting holds one row for a whole range of
+/// tasks that never started (`36_[0-4]`), and that option prints it as one
+/// row per task (`sacct.1`, `_print_expanded_array_job`). Asked of the array,
+/// it is how the tasks of an array cancelled before it started are read.
+async fn sacct_expanded(job_ids: &[SubmissionId]) -> Result<Vec<SacctRecord>, SlurmError> {
+    ask_accounting(job_ids, true).await
+}
+
+async fn ask_accounting(
+    job_ids: &[SubmissionId],
+    expand_arrays: bool,
+) -> Result<Vec<SacctRecord>, SlurmError> {
     let mut records = Vec::new();
     for ids in job_ids.chunks(IDS_PER_QUERY) {
-        let output = tokio::process::Command::new("sacct")
+        let mut command = tokio::process::Command::new("sacct");
+        if expand_arrays {
+            command.arg("--array");
+        }
+        let output = command
             .args([
                 "-j",
                 &join_ids(ids),
@@ -141,9 +160,13 @@ pub async fn observe(
         .cloned()
         .collect();
     let answered = squeue(&ask).await?;
-    // A task of an array that neither accounting nor the queue has: with
-    // `aftercorr` and `--kill-on-invalid-dep=yes`, the task corresponding to
-    // a failed upstream task is never created at all.
+    // A task of an array that neither answered for: an array cancelled before
+    // its tasks started holds one accounting row for the whole range,
+    // `36_[0-4]|CANCELLED`, and a question about `36_1` never finds it — that
+    // query pairs an array identifier with a task identifier, and the range
+    // row has no task identifier of its own
+    // (`as_mysql_jobacct_process.c`). A question about the array does find
+    // it, and `--array` prints it as one row per task.
     let missing: Vec<SubmissionId> = ask
         .iter()
         .filter(|id| id.task().is_some() && !answered.contains_key(id) && !jobs.contains_key(id))
@@ -167,72 +190,28 @@ pub async fn observe(
             }
         }
     }
-    jobs.extend(cancelled_tasks(&missing).await?);
+    if !missing.is_empty() {
+        let arrays: std::collections::BTreeSet<SubmissionId> = missing
+            .iter()
+            .filter_map(|id| SubmissionId::parse(id.task()?.0))
+            .collect();
+        let arrays: Vec<SubmissionId> = arrays.into_iter().collect();
+        for record in sacct_expanded(&arrays).await.unwrap_or_default() {
+            if missing.contains(&record.job_id) {
+                jobs.entry(record.job_id.clone()).or_insert(record);
+            }
+        }
+    }
     Ok(jobs)
-}
-
-/// The tasks of an array that SLURM never created, as cancelled.
-///
-/// With `aftercorr` and `--kill-on-invalid-dep=yes`, the task that
-/// corresponds to a failed upstream task never exists: `sacct` lists the
-/// other tasks of the array and nothing at all for that one (observed on
-/// SLURM 25.11.2). A task SLURM does hold answers for itself at every moment
-/// of its life — `squeue -r` has a line per task, a pending one included, and
-/// accounting has each task that ran — so a task absent from both queries,
-/// of an array either query knows, is a task that will never exist. It did
-/// not run and nothing downstream of it will: it is cancelled, whether the
-/// other tasks of its array have ended or are still running.
-async fn cancelled_tasks(
-    missing: &[SubmissionId],
-) -> Result<std::collections::HashMap<SubmissionId, SacctRecord>, SlurmError> {
-    let mut cancelled = std::collections::HashMap::new();
-    if missing.is_empty() {
-        return Ok(cancelled);
-    }
-    let arrays: std::collections::BTreeSet<SubmissionId> = missing
-        .iter()
-        .filter_map(|id| SubmissionId::parse(id.task()?.0))
-        .collect();
-    let arrays: Vec<SubmissionId> = arrays.into_iter().collect();
-    // `-r` gives one line per task, so a task still queued answers for
-    // itself; accounting answers for every task that ran.
-    let queued = squeue(&arrays).await?;
-    let rows = sacct(&arrays).await.unwrap_or_default();
-    let of_array = |id: &SubmissionId, array: &SubmissionId| {
-        id == array
-            || id
-                .task()
-                .is_some_and(|(parent, _)| parent == array.as_str())
-    };
-    for array in &arrays {
-        // A task SLURM holds answers for itself, queued or ended: `squeue -r`
-        // has one line per task, including a pending one, and accounting has
-        // every task that ran. So a task of an array SLURM knows, that
-        // answers neither, is a task SLURM never created. That is what
-        // `aftercorr` with `--kill-on-invalid-dep=yes` does to the task
-        // whose upstream task failed. If neither query knows the array
-        // either, nothing is concluded: the job stays absent, and the caller
-        // declares it lost after the rounds it allows.
-        let seen = queued.iter().any(|(id, _)| of_array(id, array))
-            || rows.iter().any(|record| of_array(&record.job_id, array));
-        if !seen {
-            continue;
-        }
-        for id in missing.iter().filter(|id| of_array(id, array)) {
-            cancelled.insert(
-                id.clone(),
-                SacctRecord::from_state(id.clone(), "CANCELLED".into()),
-            );
-        }
-    }
-    Ok(cancelled)
 }
 
 /// Preserve allocation state/timing and attach the largest step observation.
 ///
-/// Rows of another shape are skipped: array tasks (`12_3`) and heterogeneous
-/// components (`12+0`) are not jobs OxyMake tracks, and must not hide the
-/// others.
+/// A row of another shape is skipped: a whole range of tasks (`12_[3-5]`,
+/// which accounting holds for the tasks of an array that never started) and a
+/// heterogeneous component (`12+0`) are no submission OxyMake tracks, and
+/// must not hide the others. [`sacct_expanded`] is how the tasks of a range
+/// are read.
 ///
 /// A job requeued after its time limit, a node failure or a preemption has
 /// one allocation row per execution, oldest first
@@ -559,7 +538,7 @@ pub struct SacctRecord {
 
 impl SacctRecord {
     /// A record for a job whose state alone is known.
-    fn from_state(job_id: SubmissionId, state: String) -> Self {
+    pub(crate) fn from_state(job_id: SubmissionId, state: String) -> Self {
         let exit_code = i32::from(crate::status_parser::state_name(&state) != "COMPLETED");
         Self {
             job_id,
