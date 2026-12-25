@@ -78,7 +78,9 @@ environment = { conda = "my-pipeline.yaml" }
 
 OxyMake creates or updates a conda environment from the YAML specification,
 once per run, before the first job — several jobs updating one environment at
-the same time destroy it.
+the same time destroy it. conda takes about half a minute for this even when
+nothing changed; to avoid it, create the environment once and give its name or
+its path instead of the file.
 
 **The file gives the environment its name**, from its stem:
 `configs/my-pipeline.yaml` becomes the environment `my-pipeline`. Two projects

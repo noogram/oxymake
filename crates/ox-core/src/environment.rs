@@ -231,9 +231,11 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                 // A file is created or updated once, before the first job, by
                 // the step of `ox run` that prepares environments: several
                 // jobs updating one environment at the same time destroy it.
+                // No `--` before the shell: conda 24.5 takes it for the command
+                // (`--: command not found`); conda 26.11 accepts both forms.
                 let (flag, target) = conda_target(name);
                 plain(format!(
-                    "conda run --no-capture-output {flag} {} -- {} -c {}",
+                    "conda run --no-capture-output {flag} {} {} -c {}",
                     quote(target),
                     quote(how.shell),
                     quote(command),
@@ -461,9 +463,7 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
                     // Not a creation: an environment the submitting host
                     // cannot enter is a mistake in the rule, not something to
                     // build here.
-                    steps: vec![PrepareStep::new(&[
-                        "conda", "run", flag, target, "--", "true",
-                    ])],
+                    steps: vec![PrepareStep::new(&["conda", "run", flag, target, "true"])],
                 }
             }
         }
@@ -630,7 +630,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             file.command,
-            "conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'work'"
+            "conda run --no-capture-output -n 'ml-env' '/bin/bash' -c 'work'"
         );
         assert!(!file.command.contains("env create"), "{file:?}");
         assert!(!file.command.contains("env update"), "{file:?}");
@@ -647,11 +647,11 @@ mod tests {
             wrap("work", Some(&env), &Wrap::here(SHELL))
                 .unwrap()
                 .command,
-            "conda run --no-capture-output -p '/work/envs/ml' -- '/bin/bash' -c 'work'"
+            "conda run --no-capture-output -p '/work/envs/ml' '/bin/bash' -c 'work'"
         );
         assert_eq!(
             preparation(&env).unwrap().steps[0].display(),
-            "conda run -p /work/envs/ml -- true"
+            "conda run -p /work/envs/ml true"
         );
         // `conda activate` takes a path as it takes a name.
         assert_eq!(
@@ -745,7 +745,7 @@ mod tests {
         );
         assert_eq!(
             prepared(EnvSpec::Conda { env: "ml".into() }),
-            (vec![], vec!["conda run -n ml -- true".to_string()])
+            (vec![], vec!["conda run -n ml true".to_string()])
         );
         // Not `conda env create --yes`, which removes the environment the
         // jobs still running are in and builds it again.

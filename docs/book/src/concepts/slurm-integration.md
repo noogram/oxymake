@@ -849,7 +849,7 @@ and the job script itself resolves and downloads nothing.
 | `uv` project | `uv run -- true` | `uv run --no-sync --offline -- …` |
 | `uv` requirements `F` | `uv run --with-requirements F -- true` | `uv run --no-sync --offline --with-requirements F -- …` |
 | `conda` file | `conda env update -f F -n <name> --prune` | `conda activate <name>`, then the command |
-| `conda` name | `conda run -n <name> -- true`: it must be there | `conda activate <name>`, then the command |
+| `conda` name or path | `conda run -n <name> true`, or `-p <path>`: it must be there | `conda activate <name>`, then the command |
 | `apptainer` image | the file or sandbox directory is there | `apptainer exec`, or `singularity exec` on a site that has only that name |
 | `apptainer` with a URI | refused: pull the image to a file first | |
 | `docker` | refused: use `apptainer` | |

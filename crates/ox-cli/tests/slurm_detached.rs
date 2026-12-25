@@ -134,16 +134,22 @@ impl Fake {
     }
 
     /// A `conda` that records its call, answers `shell.bash hook` and
-    /// `env update`, and for `conda run` executes what follows `--`.
+    /// `env update`, and for `conda run` executes what follows its options.
+    /// Like conda 24.5, it takes a `--` there for the command itself.
     fn conda_stub(&self) {
         self.recording_stub(
             "conda",
             "case \"$1\" in\n\
              shell.bash) printf 'conda() { :; }\\n'; exit 0 ;;\n\
              env) exit 0 ;;\n\
+             run) shift ;;\n\
              esac\n\
-             while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
-             shift || true\nexec \"$@\"\n",
+             while :; do case \"$1\" in\n\
+             -n | -p) shift 2 ;;\n\
+             --no-capture-output) shift ;;\n\
+             --) echo '--: command not found' >&2; exit 127 ;;\n\
+             *) exec \"$@\" ;;\n\
+             esac; done\n",
         );
     }
 

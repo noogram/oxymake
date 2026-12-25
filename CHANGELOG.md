@@ -81,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   happens there, once per distinct environment of the jobs about to be
   submitted — `uv run -- true` for a project, `uv run --with-requirements F --
   true` for a requirements file, `conda env update --prune` for a `conda`
-  file, `conda run … -- true` for a `conda` environment that must already
+  file, `conda run … true` for a `conda` environment that must already
   exist, given by name or by path, `nix develop EXPR -c true`, the existence of
   what an `apptainer` image names — and the job script
   then runs the command inside the environment with nothing left to resolve
