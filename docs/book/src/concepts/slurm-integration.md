@@ -521,6 +521,12 @@ Details that matter on a cluster:
 - **One query per round on the CLI.** Job IDs are batched into a single `sacct`
   call, and a single `squeue` call for what it did not list, up to 1000 IDs per
   call. REST mode has no batch endpoint here: it asks for one job per request.
+- **One round for every job of a run.** A mixed run keeps `ox` alive and waits
+  for each of its SLURM jobs separately, but the jobs in flight share one round:
+  whichever of them finds the last answer too old asks about all of them, and
+  the others read that answer. A job submitted between two rounds waits for the
+  next one, and a job neither `sacct` nor `squeue` knows is asked about in two
+  rounds before it is declared lost.
 - **A job absent from both is gone.** SLURM forgets jobs after `MinJobAge`;
   the job's own `ended` record then supplies its exit code and times. A job
   absent from both with no `ended` record is reported as failed, saying SLURM

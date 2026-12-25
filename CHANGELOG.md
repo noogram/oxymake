@@ -109,6 +109,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mixed SLURM run asks about all its jobs at once. A rule with
+  `executor = "local"` keeps `ox` alive and gives every SLURM job its own wait,
+  and each of those waits used to run `sacct` for its one job: seven jobs made
+  more than one query a second on a controller shared by a whole site. The jobs
+  in flight now share one round — whichever of them finds the last answer too
+  old asks about all of them, and the others read that answer. A job submitted
+  between two rounds waits for the next one, a failed query still says nothing
+  about any job, and a job neither `sacct` nor `squeue` knows is still asked
+  about in two rounds before it is declared lost, counted per job and per round
+  (#70).
 - A SLURM `--time` directive is written from the limit in whole minutes
   (`01:30:00` for `time = "90"`), and seconds round up rather than down. SLURM's
   own limit counts whole minutes, so a job keeps at least the time it asked for.

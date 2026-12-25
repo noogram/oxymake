@@ -436,10 +436,14 @@ if [ -e "$F/hold" ]; then
     done
 fi
 for argument do script="$argument"; done
+# A mixed run submits several jobs at once: one allocation at a time, or two
+# jobs would take the same ID.
+while ! mkdir "$F/next_id.lock" 2> /dev/null; do sleep 0.01; done
 id=$(cat "$F/next_id")
 echo $((id + 1)) > "$F/next_id"
 d="$F/jobs/$id"
 mkdir -p "$d"
+rmdir "$F/next_id.lock"
 cp "$script" "$d/script"
 printf '%s\n' "$@" > "$d/args"
 echo PENDING > "$d/state"
@@ -627,6 +631,41 @@ shell = "cat in.txt > a.txt"
 input = ["a.txt"]
 output = ["b.txt"]
 shell = "cat a.txt > b.txt"
+"#;
+
+/// A local rule and two SLURM rules that read what it writes: a mixed run,
+/// where both SLURM jobs are in flight at the same time.
+const MIXED_TWO: &str = r#"[rule.seed]
+output = ["seed.txt"]
+executor = "local"
+shell = "echo seed > seed.txt"
+[rule.a]
+input = ["seed.txt"]
+output = ["a.txt"]
+shell = "cat seed.txt > a.txt"
+[rule.b]
+input = ["seed.txt"]
+output = ["b.txt"]
+shell = "cat seed.txt > b.txt"
+"#;
+
+/// The same with a third SLURM rule.
+const MIXED_THREE: &str = r#"[rule.seed]
+output = ["seed.txt"]
+executor = "local"
+shell = "echo seed > seed.txt"
+[rule.a]
+input = ["seed.txt"]
+output = ["a.txt"]
+shell = "cat seed.txt > a.txt"
+[rule.b]
+input = ["seed.txt"]
+output = ["b.txt"]
+shell = "cat seed.txt > b.txt"
+[rule.c]
+input = ["seed.txt"]
+output = ["c.txt"]
+shell = "cat seed.txt > c.txt"
 "#;
 
 /// A rule whose command waits for a `go` file in the project directory.
@@ -2202,4 +2241,100 @@ fn follow_asks_no_sooner_than_the_interval_the_file_gives() {
         "the first query came {}s after the run started, not after the 15s the file asks for",
         first - started
     );
+}
+
+// --------------------------------------------------------------------------
+// Issue #70: one question for all the jobs
+// --------------------------------------------------------------------------
+
+/// The job IDs one `sacct` or `squeue` call asked about, sorted.
+fn asked_ids(call: &str) -> Vec<u32> {
+    let mut words = call.split(' ').skip_while(|word| *word != "-j");
+    let mut ids: Vec<u32> = words
+        .nth(1)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A mixed run keeps `ox` alive and gives every SLURM job its own call to
+/// `execute`. Those in flight at the same time share one query per round:
+/// seven jobs must not make seven queries a round on a shared controller.
+#[test]
+fn one_query_a_round_answers_for_every_slurm_job_of_a_mixed_run() {
+    let fake = Fake::new(&workflow(None, MIXED_THREE));
+    let mut run = fake.spawn(
+        &[
+            "run",
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "--executor",
+            "slurm",
+            "--jobs",
+            "4",
+        ],
+        "mixed",
+    );
+    let mut ids = vec![FIRST_ID, FIRST_ID + 1, FIRST_ID + 2];
+    ids.sort_unstable();
+    let submitted = |id: &u32| fake.at(&format!("slurm/jobs/{id}")).exists();
+    assert!(
+        fake.wait_for(|| ids.iter().all(submitted)),
+        "the run did not submit three jobs: {}",
+        fake.log("mixed")
+    );
+    // Two rounds while all three jobs wait: enough to tell a query per round
+    // from a query per job.
+    assert!(
+        fake.wait_for(|| fake.calls("sacct").len() >= 2),
+        "the run did not ask SLURM twice: {}",
+        fake.log("mixed")
+    );
+    let rounds = fake.calls("sacct");
+    for id in &ids {
+        fake.run_job(*id);
+    }
+    let status = ended(&mut run, "the mixed run");
+    assert!(status.success(), "{}", fake.log("mixed"));
+    for round in &rounds {
+        assert_eq!(
+            asked_ids(round),
+            ids,
+            "a round asked about one job, not all of them: {rounds:?}"
+        );
+    }
+}
+
+/// A job neither `sacct` nor `squeue` knows is asked about twice before it is
+/// declared lost. The rule holds per job and per round: two forgotten jobs of
+/// one mixed run are lost after two queries in all, not two each.
+#[test]
+fn a_forgotten_job_of_a_mixed_run_is_lost_after_two_rounds() {
+    let fake = Fake::new(&workflow(None, MIXED_TWO));
+    let mut ids = vec![FIRST_ID, FIRST_ID + 1];
+    ids.sort_unstable();
+    // SLURM has forgotten both jobs by the time it is first asked: `sbatch`
+    // accepts them and neither command answers for them afterwards.
+    for id in &ids {
+        fake.forget(*id);
+    }
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "b.txt",
+        "--executor",
+        "slurm",
+        "--jobs",
+        "3",
+    ]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let rounds = fake.calls("sacct");
+    assert_eq!(rounds.len(), 2, "two rounds, not two per job: {rounds:?}");
+    for round in &rounds {
+        assert_eq!(asked_ids(round), ids, "{rounds:?}");
+    }
 }

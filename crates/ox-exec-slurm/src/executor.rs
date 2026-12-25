@@ -118,6 +118,57 @@ impl std::fmt::Debug for SubmissionContext {
     }
 }
 
+/// What one question to SLURM answered about one job.
+enum Seen {
+    /// SLURM answered for the job.
+    Known(slurm_cli::SacctRecord),
+    /// The question succeeded and named neither the job nor its end. The
+    /// count is how many rounds in a row have been like that.
+    Absent(u32),
+    /// The question failed, so nothing may be concluded about any job it
+    /// asked about.
+    Unavailable,
+}
+
+/// One question about every job in flight, shared by the jobs of a mixed run.
+///
+/// Each job has its own call to [`SlurmExecutor::execute`], and a site's
+/// controller is shared by everyone on it: whoever finds the last answer too
+/// old asks for all the jobs at once, and the others read that answer. A job
+/// submitted between two rounds waits for the next one.
+#[derive(Debug, Default)]
+struct Round {
+    /// When the next question is due. Absent until a job first waits, so the
+    /// first question comes one interval after that, as a job's own loop did.
+    due_at: Option<Instant>,
+    /// Time between this question and the next.
+    interval: Duration,
+    /// How many questions have been asked. A caller reads each answer once.
+    number: u64,
+    /// The jobs the last question asked about.
+    asked: HashSet<u32>,
+    /// What it answered, or `None` when it failed.
+    answer: Option<HashMap<u32, slurm_cli::SacctRecord>>,
+    /// The state each job was last answered to be in, to see a change.
+    state: HashMap<u32, String>,
+    /// Rounds in a row in which a job was asked about and not answered for.
+    /// Counted per job and per round, so a caller that reads an answer late
+    /// neither skips nor repeats a round.
+    absent: HashMap<u32, u32>,
+}
+
+impl Round {
+    fn seen(&self, slurm_job_id: u32) -> Seen {
+        let Some(answer) = &self.answer else {
+            return Seen::Unavailable;
+        };
+        match answer.get(&slurm_job_id) {
+            Some(record) => Seen::Known(record.clone()),
+            None => Seen::Absent(self.absent.get(&slurm_job_id).copied().unwrap_or_default()),
+        }
+    }
+}
+
 /// Internal tracking info for a submitted SLURM job.
 #[derive(Debug, Clone)]
 struct SlurmJobInfo {
@@ -170,6 +221,8 @@ pub struct SlurmExecutor {
     submission: Mutex<SubmissionContext>,
     /// REST API client (present when `config.api_url` is set).
     rest_client: Option<SlurmRestClient>,
+    /// One question per round for every job in flight.
+    round: Mutex<Round>,
 }
 
 /// Resolve a JWT token for slurmrestd authentication.
@@ -228,6 +281,77 @@ impl SlurmExecutor {
         Ok(jobs)
     }
 
+    /// What the next round of questions says about `slurm_job_id`.
+    ///
+    /// `read` is the round this caller last read: it never reads an answer
+    /// twice, and a job submitted after the last question waits for the next
+    /// one. Whoever finds a question due asks it, for every job in flight;
+    /// the others wait on it and read its answer.
+    async fn next_round(&self, slurm_job_id: u32, read: u64) -> (u64, Seen) {
+        loop {
+            let mut round = self.round.lock().await;
+            if round.number > read && round.asked.contains(&slurm_job_id) {
+                return (round.number, round.seen(slurm_job_id));
+            }
+            if round.interval.is_zero() {
+                round.interval = self.config.poll_interval_min;
+            }
+            let now = Instant::now();
+            let next = now + round.interval;
+            let due = *round.due_at.get_or_insert(next);
+            if let Some(wait) = due.checked_duration_since(now) {
+                drop(round);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            // The lock is held across the question, so one of them is asked
+            // and every other job of the round reads its answer.
+            let ids: Vec<u32> = self
+                .running_jobs
+                .lock()
+                .await
+                .values()
+                .map(|info| info.slurm_job_id)
+                .collect();
+            let answer = self.observe(&ids).await.ok();
+            let asked: HashSet<u32> = ids.iter().copied().collect();
+            round.state.retain(|id, _| asked.contains(id));
+            round.absent.retain(|id, _| asked.contains(id));
+            // A failed question says nothing, so it does not slow the next
+            // one down either.
+            let mut changed = answer.is_none();
+            if let Some(answer) = &answer {
+                for id in &ids {
+                    let state = answer.get(id).map(|record| record.state.clone());
+                    changed |= round.state.get(id).cloned() != state;
+                    match state {
+                        Some(state) => {
+                            round.state.insert(*id, state);
+                            round.absent.remove(id);
+                        }
+                        None => {
+                            *round.absent.entry(*id).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let interval = if changed {
+                self.config.poll_interval_min
+            } else {
+                round
+                    .interval
+                    .mul_f64(1.5)
+                    .min(self.config.poll_interval_max)
+            };
+            round.interval = interval;
+            round.asked = asked;
+            round.answer = answer;
+            round.number += 1;
+            round.due_at = Some(Instant::now() + interval);
+            return (round.number, round.seen(slurm_job_id));
+        }
+    }
+
     /// Create a new SLURM executor with the given configuration and event bus.
     ///
     /// If `config.api_url` is set, the executor creates a REST client for
@@ -252,6 +376,7 @@ impl SlurmExecutor {
             skip_jobs: Mutex::new(HashSet::new()),
             submission: Mutex::new(SubmissionContext::default()),
             rest_client,
+            round: Mutex::new(Round::default()),
         }
     }
 
@@ -637,18 +762,14 @@ impl Executor for SlurmExecutor {
             );
         }
 
-        // Poll until terminal state with adaptive backoff.
-        let mut interval = self.config.poll_interval_min;
-        let mut unknown_rounds = 0;
+        // Wait for the job's end, one question a round for every job this
+        // process has in flight.
+        let mut read = 0;
         loop {
-            tokio::time::sleep(interval).await;
-
-            match self
-                .observe(&[slurm_job_id])
-                .await
-                .map(|mut jobs| jobs.remove(&slurm_job_id))
-            {
-                Ok(Some(record)) if status_parser::is_terminal(&record.state) => {
+            let (round, seen) = self.next_round(slurm_job_id, read).await;
+            read = round;
+            match seen {
+                Seen::Known(record) if status_parser::is_terminal(&record.state) => {
                     // Handle node failure — add to exclusion set.
                     if status_parser::is_node_failure(&record.state) && !record.node.is_empty() {
                         let mut excluded = self.excluded_nodes.lock().await;
@@ -662,33 +783,25 @@ impl Executor for SlurmExecutor {
                     let log_path = ctx.log_dir.join(format!("{}.log", job.id));
                     return Ok(record_to_job_result(&job.id, &record, log_path));
                 }
-                Ok(Some(_)) => {
-                    unknown_rounds = 0;
-                    interval = self.config.poll_interval_min;
-                    continue;
-                }
                 // Accounting may lag behind the end of a job that has left
-                // the queue: ask once more before declaring it lost.
-                Ok(None) if self.rest_client.is_none() => {
-                    unknown_rounds += 1;
-                    if unknown_rounds > 1 {
-                        self.running_jobs.lock().await.remove(job.id.as_str());
-                        let end = JobTrace::new(&workspace.work_dir)
-                            .end()
-                            .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
-                        let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                        return Ok(record_to_job_result(
-                            &job.id,
-                            &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
-                            log_path,
-                        ));
-                    }
+                // the queue: it is asked about twice before it is declared
+                // lost. slurmrestd may not show a job right after its
+                // submission, so there a job is never declared lost.
+                Seen::Absent(rounds) if rounds > 1 && self.rest_client.is_none() => {
+                    self.running_jobs.lock().await.remove(job.id.as_str());
+                    let end = JobTrace::new(&workspace.work_dir)
+                        .end()
+                        .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
+                    let log_path = ctx.log_dir.join(format!("{}.log", job.id));
+                    return Ok(record_to_job_result(
+                        &job.id,
+                        &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
+                        log_path,
+                    ));
                 }
-                // slurmrestd may not show a job right after its submission,
-                // and a failed query says nothing about the job.
-                Ok(None) | Err(_) => {}
+                // A failed question says nothing about any job of the round.
+                Seen::Known(_) | Seen::Absent(_) | Seen::Unavailable => {}
             }
-            interval = (interval.mul_f64(1.5)).min(self.config.poll_interval_max);
         }
     }
 
