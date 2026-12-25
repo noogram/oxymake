@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A rule's resources now override `[executor.slurm] extra_flags`.**
+  `extra_flags` is configuration, and it used to be written last in the job
+  script, so `sbatch` kept it and it beat the rule. An entry is now read the
+  way `sbatch` reads the line — split into words, then walked as options,
+  several per entry if you like — and whichever options of the resource table
+  it names, in whatever spelling (`-C x`, `-Cx`, `--constraint x`,
+  `--constraint=x`), apply at configuration precedence, so the rule wins. Any
+  other option still reaches the script as written (#70).
+- **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
+  so a job ran with the memory of the partition. On a site that refuses this
+  option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
+
 ### Added
 
 - A rule can choose its SLURM account, node feature and threading: `account`,
@@ -45,9 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn into an option before submitting anything, instead of dropping it: a
   memory size or time limit it cannot read, a value holding a line break, or —
   with `api_url` only — a `hint` other than `"nomultithread"` (#70).
-- `mem_gb`, the memory key the format reference recommends, now reaches SLURM as
-  `--mem` in gibibytes, a fraction allowed, where a SLURM run used to ignore it.
-  It counts among the mutually exclusive memory keys (#70).
 - A job with no time limit is submitted as one: `time = 0`, `"UNLIMITED"` and
   `"INFINITE"` all mean no limit, written `--time=UNLIMITED` on the script and
   as an infinite `time_limit` through `slurmrestd` (#70).
@@ -83,17 +94,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clears them anyway — the way out for a copy of a project that no longer
   belongs to that cluster. `ox clean --state`, the escape hatch for a corrupt
   database, is unchanged (#67).
-
-### Breaking changes
-
-- **A rule's resources now override `[executor.slurm] extra_flags`.**
-  `extra_flags` is configuration, and it used to be written last in the job
-  script, so `sbatch` kept it and it beat the rule. An entry is now read the
-  way `sbatch` reads the line — split into words, then walked as options,
-  several per entry if you like — and whichever options of the resource table
-  it names, in whatever spelling (`-C x`, `-Cx`, `--constraint x`,
-  `--constraint=x`), apply at configuration precedence, so the rule wins. Any
-  other option still reaches the script as written (#70).
 
 ### Changed
 

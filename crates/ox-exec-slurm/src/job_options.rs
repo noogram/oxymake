@@ -159,7 +159,8 @@ pub fn compute(
     let config_mem_per_cpu = options.memory_per_cpu_mb.is_some();
     if config_mem && config_mem_per_cpu {
         return Err(SlurmError::ResourceConflict(
-            "[executor.slurm] extra_flags ask for both --mem and --mem-per-cpu, which SLURM              cannot take together"
+            "[executor.slurm] extra_flags ask for both --mem and --mem-per-cpu, which SLURM \
+             cannot take together"
                 .into(),
         ));
     }
@@ -203,7 +204,8 @@ pub fn compute(
         if flag == "--mem" {
             if rule_mem {
                 return Err(SlurmError::ResourceConflict(
-                    "multiple memory resources (mem, memory, mem_mb, mem_gb) are mutually                      exclusive"
+                    "multiple memory resources (mem, memory, mem_mb, mem_gb) are mutually \
+                     exclusive"
                         .into(),
                 ));
             }
@@ -250,7 +252,8 @@ pub fn compute(
         && hint != "nomultithread"
     {
         return Err(SlurmError::InvalidOption(format!(
-            "hint = {hint:?} cannot be submitted through slurmrestd, which has no hint field;              only \"nomultithread\" can, as threads_per_core = 1"
+            "hint = {hint:?} cannot be submitted through slurmrestd, which has no hint field; \
+             only \"nomultithread\" can, as threads_per_core = 1"
         )));
     }
 
