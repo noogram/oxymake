@@ -384,118 +384,29 @@ threads = {threads}"#,
     )
 }
 
-/// Returns `true` if the conda `env` value looks like a YAML file spec
-/// (ends with `.yaml` or `.yml`) rather than a named environment.
-fn is_conda_file_spec(env: &str) -> bool {
-    env.ends_with(".yaml") || env.ends_with(".yml")
-}
-
 /// Resolve a job's environment specification into a command wrapper.
 ///
 /// Returns the (possibly wrapped) command string and any extra environment
 /// variables that should be injected into the child process.
 ///
-/// - `None` / `System` — pass through unchanged.
-/// - `Conda { env }` — wrap with `conda run -n <env>` for named envs, or
-///   `conda env create -f <file>` + `conda run` for YAML file specs.
-/// - `Docker { image }` — wrap with `docker run --rm <image>`.
-/// - `Uv { project, requirements }` — wrap with
-///   `uv run [--with-requirements <req>]`; a project file is discovered by uv
-///   itself and never passed on the command line.
-/// - `Nix { expr }` — wrap with `nix develop <expr> -c`.
-/// - `Apptainer { image }` — wrap with `apptainer exec <image>`.
+/// The wrapper itself lives in [`ox_core::environment`], shared with the SLURM
+/// backend, which asks it for the same commands with network access off (#73).
+/// Here the command runs on this host, which has one: a wrapper may resolve
+/// and download what the environment needs.
 fn resolve_environment(
     command: &str,
     env: &Option<EnvSpec>,
     shell: &str,
 ) -> Result<(String, Vec<(String, String)>), ExecLocalError> {
-    match env {
-        None | Some(EnvSpec::System) => Ok((command.to_string(), vec![])),
-        Some(EnvSpec::Conda { env: env_val }) => {
-            if is_conda_file_spec(env_val) {
-                // File-based: create the environment from the YAML spec if it
-                // doesn't already exist, then run the command inside it.
-                // We derive a stable env name from the file stem so repeated
-                // runs reuse the same environment.
-                let env_name = std::path::Path::new(env_val)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("oxymake_env");
-                let wrapped = format!(
-                    "conda env create -f {} -n {} --yes 2>/dev/null || \
-                     conda env update -f {} -n {} --prune; \
-                     conda run --no-banner -n {} -- {} -c {}",
-                    shell_escape(env_val),
-                    shell_escape(env_name),
-                    shell_escape(env_val),
-                    shell_escape(env_name),
-                    shell_escape(env_name),
-                    shell_escape(shell),
-                    shell_escape(command),
-                );
-                Ok((wrapped, vec![]))
-            } else {
-                // Named environment: activate directly via `conda run`.
-                let wrapped = format!(
-                    "conda run --no-banner -n {} -- {} -c {}",
-                    shell_escape(env_val),
-                    shell_escape(shell),
-                    shell_escape(command),
-                );
-                Ok((wrapped, vec![]))
-            }
-        }
-        Some(EnvSpec::Docker { image }) => {
-            // Wrap the command inside a Docker container.  `--rm` ensures
-            // the container is cleaned up after exit.
-            let wrapped = format!(
-                "docker run --rm {} {} -c {}",
-                shell_escape(image),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Uv { requirements, .. }) => {
-            // Wrap the command with `uv run` so it executes inside a
-            // uv-managed Python environment.  If a requirements file is
-            // specified, pass it via `--with-requirements` so uv installs
-            // dependencies before running.  `uv run` has no `-r` flag.
-            let req_flag = match requirements {
-                Some(req) => format!(" --with-requirements {}", shell_escape(req)),
-                None => String::new(),
-            };
-            let wrapped = format!(
-                "uv run{req_flag} -- {} -c {}",
-                shell_escape(shell),
-                shell_escape(command)
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Nix { expr }) => {
-            // Wrap the command with `nix develop` so it executes inside a
-            // Nix-defined development environment.  The `-c` flag passes
-            // the command to run inside the devshell.
-            let wrapped = format!(
-                "nix develop {} -c {} -c {}",
-                shell_escape(expr),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Apptainer { image }) => {
-            // Wrap the command inside an Apptainer (formerly Singularity)
-            // container.  `exec` runs the command and exits.
-            let wrapped = format!(
-                "apptainer exec {} {} -c {}",
-                shell_escape(image),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-    }
+    let wrapped = ox_core::environment::wrap(
+        command,
+        env.as_ref(),
+        &ox_core::environment::Wrap::here(shell),
+    )
+    .map_err(|refused| ExecLocalError::UnsupportedExecution(refused.to_string()))?;
+    // Nothing this host runs needs a line before the command.
+    debug_assert!(wrapped.prelude.is_empty());
+    Ok((wrapped.command, vec![]))
 }
 
 fn resolve_job_environment(
@@ -520,12 +431,41 @@ fn resolve_job_environment(
     resolve_environment(command, environment, shell)
 }
 
-/// Resolve `InMemory` inputs to temporary files for call-mode execution.
+/// The key a warm worker is pooled under: one per environment, and two
+/// environments that differ in any way get two keys.
 ///
-/// When a call-mode job has `OutputRef::InMemory` inputs, the data must be
-/// materialized to temp files so the generated Python wrapper can read it.
-/// Returns `Some(cloned_job)` with InMemory inputs replaced by File refs,
-/// or `None` if no InMemory inputs exist (no modification needed).
+/// A worker is started *inside* the environment — since #73 that includes the
+/// project directory `--project` names — so a key that several environments
+/// share would send one rule's calls into another rule's project. The value is
+/// hashed because it names a file: `a/b.txt` and `a_b.txt` are two files.
+fn warm_env_key(environment: Option<&EnvSpec>) -> String {
+    let Some(environment) = environment else {
+        return "system".to_string();
+    };
+    let short = |kind: &str, value: &str| {
+        let digest = blake3::hash(value.as_bytes()).to_hex();
+        format!("{kind}_{}", &digest[..16])
+    };
+    match environment {
+        EnvSpec::System => "system".to_string(),
+        EnvSpec::Uv {
+            project,
+            requirements,
+        } => short(
+            "uv",
+            &format!(
+                "{}\u{0}{}",
+                project.as_deref().unwrap_or(""),
+                requirements.as_deref().unwrap_or("")
+            ),
+        ),
+        EnvSpec::Conda { env } => short("conda", env),
+        EnvSpec::Docker { image } => short("docker", image),
+        EnvSpec::Nix { expr } => short("nix", expr),
+        EnvSpec::Apptainer { image } => short("apptainer", image),
+    }
+}
+
 /// Build the command argv for spawning a warm worker process.
 ///
 /// For `uv` environments, produces `["uv", "run", ..., "python3", "script.py"]`.
@@ -533,28 +473,47 @@ fn resolve_job_environment(
 fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<String> {
     use ox_core::model::EnvSpec;
     let script = script_path.display().to_string();
+    // uv looks for a project from the working directory upwards, so one in a
+    // sub-directory has to be named, here as in the wrapper (#73).
+    let project = |project: &Option<String>| -> Vec<String> {
+        project
+            .as_deref()
+            .map(std::path::Path::new)
+            .and_then(std::path::Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| {
+                vec![
+                    "--project".to_string(),
+                    parent.to_string_lossy().into_owned(),
+                ]
+            })
+            .unwrap_or_default()
+    };
     match &job.environment {
         Some(EnvSpec::Uv {
+            project: declared,
             requirements: Some(req),
-            ..
-        }) => vec![
-            "uv".into(),
-            "run".into(),
-            "--with-requirements".into(),
-            req.clone(),
-            "--".into(),
-            "python3".into(),
-            script,
-        ],
+        }) => {
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            argv.extend(project(declared));
+            argv.extend([
+                "--with-requirements".to_string(),
+                req.clone(),
+                "--".to_string(),
+                "python3".to_string(),
+                script,
+            ]);
+            argv
+        }
         Some(EnvSpec::Uv {
-            requirements: None, ..
-        }) => vec![
-            "uv".into(),
-            "run".into(),
-            "--".into(),
-            "python3".into(),
-            script,
-        ],
+            project: declared,
+            requirements: None,
+        }) => {
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            argv.extend(project(declared));
+            argv.extend(["--".to_string(), "python3".to_string(), script]);
+            argv
+        }
         _ => vec!["python3".into(), script],
     }
 }
@@ -569,6 +528,9 @@ fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<Str
 /// - `OutputRef::InMemory` — data keyed by type_hint in the memory map
 /// - `OutputRef::File` where the file doesn't exist on disk but data is
 ///   available in the memory map (Stage 2: upstream kept data in memory)
+///
+/// Returns the job with these inputs replaced by files, or `None` when it has
+/// none.
 async fn resolve_memory_inputs(
     job: &ConcreteJob,
     work_dir: &std::path::Path,
@@ -1034,23 +996,7 @@ impl Executor for LocalExecutor {
                 if let Some(ref pool) = self.worker_pool
                     && wrapper_job.env.is_empty()
                 {
-                    // Derive a stable environment key for worker pooling.
-                    let env_key = match &wrapper_job.environment {
-                        Some(ox_core::model::EnvSpec::Uv {
-                            requirements: Some(r),
-                            ..
-                        }) => {
-                            format!("uv_{}", r.replace(['/', '.'], "_"))
-                        }
-                        Some(ox_core::model::EnvSpec::Uv {
-                            requirements: None, ..
-                        }) => "uv_default".to_string(),
-                        Some(other) => format!("{other:?}")
-                            .chars()
-                            .filter(|c| c.is_alphanumeric() || *c == '_')
-                            .collect(),
-                        None => "system".to_string(),
-                    };
+                    let env_key = warm_env_key(wrapper_job.environment.as_ref());
                     let warmup_script = crate::call_mode::generate_warmup_script_with_mode(
                         wrapper_job,
                         pool.mode(),
@@ -1520,14 +1466,77 @@ mod tests {
     }
 
     #[test]
-    fn is_conda_file_spec_detects_yaml() {
-        assert!(is_conda_file_spec("env.yaml"));
-        assert!(is_conda_file_spec("env.yml"));
-        assert!(is_conda_file_spec("path/to/environment.yaml"));
-        assert!(is_conda_file_spec("path/to/environment.yml"));
-        assert!(!is_conda_file_spec("myenv"));
-        assert!(!is_conda_file_spec("bioinfo"));
-        assert!(!is_conda_file_spec("yaml_env"));
+    fn a_conda_value_that_is_a_file_is_told_from_a_name() {
+        assert!(ox_core::environment::is_conda_file("env.yaml"));
+        assert!(ox_core::environment::is_conda_file("env.yml"));
+        assert!(ox_core::environment::is_conda_file(
+            "path/to/environment.yaml"
+        ));
+        assert!(ox_core::environment::is_conda_file(
+            "path/to/environment.yml"
+        ));
+        assert!(!ox_core::environment::is_conda_file("myenv"));
+        assert!(!ox_core::environment::is_conda_file("bioinfo"));
+        assert!(!ox_core::environment::is_conda_file("yaml_env"));
+    }
+
+    /// Every command the local executor builds, as a whole string. The
+    /// wrapper moved to `ox_core::environment` must keep producing these
+    /// (#73): only the conda ones changed, `--no-banner` (an option conda
+    /// does not have) for `--no-capture-output`.
+    #[test]
+    fn wrapped_commands_are_what_the_shell_receives() {
+        let shell = ox_core::model::DEFAULT_SHELL;
+        for (environment, expected) in [
+            (None, "python train.py"),
+            (Some(EnvSpec::System), "python train.py"),
+            (
+                Some(EnvSpec::Conda { env: "ml".into() }),
+                "conda run --no-capture-output -n 'ml' '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Conda {
+                    env: "configs/ml-env.yaml".into(),
+                }),
+                "conda run --no-capture-output -n 'ml-env' '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Docker {
+                    image: "python:3.12".into(),
+                }),
+                "docker run --rm 'python:3.12' '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Uv {
+                    project: Some("pyproject.toml".into()),
+                    requirements: None,
+                }),
+                "uv run -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Uv {
+                    project: None,
+                    requirements: Some("requirements.txt".into()),
+                }),
+                "uv run --with-requirements 'requirements.txt' -- '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Nix {
+                    expr: ".#default".into(),
+                }),
+                "nix develop '.#default' -c '/bin/bash' -c 'python train.py'",
+            ),
+            (
+                Some(EnvSpec::Apptainer {
+                    image: "image.sif".into(),
+                }),
+                "apptainer exec --bind \"$PWD\" 'image.sif' '/bin/bash' -c 'python train.py'",
+            ),
+        ] {
+            let (cmd, vars) = resolve_environment("python train.py", &environment, shell).unwrap();
+            assert_eq!(cmd, expected, "{environment:?}");
+            assert!(vars.is_empty(), "{environment:?}");
+        }
     }
 
     #[test]
@@ -1575,10 +1584,12 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'env.yaml'"));
-        assert!(cmd.contains("-n 'env'"));
-        assert!(cmd.contains("conda env update -f 'env.yaml'"));
-        assert!(cmd.contains("conda run --no-banner -n 'env'"));
+        // The environment the file describes is made ready once, before the
+        // first job, by the step of `ox run` that prepares environments.
+        assert_eq!(
+            cmd,
+            "conda run --no-capture-output -n 'env' '/bin/bash' -c 'python train.py'"
+        );
     }
 
     #[test]
@@ -1591,8 +1602,10 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'environment.yml'"));
-        assert!(cmd.contains("-n 'environment'"));
+        assert!(
+            cmd.starts_with("conda run --no-capture-output -n 'environment' '/bin/bash' -c "),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -1605,8 +1618,10 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'configs/ml-env.yaml'"));
-        assert!(cmd.contains("-n 'ml-env'"));
+        assert!(
+            cmd.starts_with("conda run --no-capture-output -n 'ml-env' '/bin/bash' -c "),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -1675,6 +1690,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd, "uv run -- '/bin/bash' -c 'echo hi'");
+    }
+
+    /// A warm worker runs inside the environment, project directory included,
+    /// so two environments must never share one key (#73).
+    #[test]
+    fn two_environments_never_share_a_warm_worker() {
+        let key = |env: Option<EnvSpec>| warm_env_key(env.as_ref());
+        let uv = |project: Option<&str>, requirements: Option<&str>| {
+            Some(EnvSpec::Uv {
+                project: project.map(str::to_string),
+                requirements: requirements.map(str::to_string),
+            })
+        };
+        let keys = [
+            key(None),
+            key(Some(EnvSpec::System)),
+            key(uv(Some("pyproject.toml"), None)),
+            key(uv(Some("env/pyproject.toml"), None)),
+            key(uv(Some("env_pyproject.toml"), None)),
+            key(uv(None, Some("req.txt"))),
+            key(uv(Some("env/pyproject.toml"), Some("req.txt"))),
+            key(Some(EnvSpec::Conda { env: "a".into() })),
+            key(Some(EnvSpec::Conda { env: "b".into() })),
+        ];
+        // No environment and the system environment are the same thing.
+        assert_eq!(keys[0], "system");
+        assert_eq!(keys[1], "system");
+        let distinct: std::collections::BTreeSet<&String> = keys[1..].iter().collect();
+        assert_eq!(distinct.len(), keys.len() - 1, "{keys:?}");
+    }
+
+    /// uv looks for a project from the working directory upwards, so a warm
+    /// worker is given the directory of a project file that is elsewhere,
+    /// like the command itself (#73).
+    #[test]
+    fn warm_worker_argv_names_a_project_in_a_sub_directory() {
+        let mut job = run_job("pass", vec![], vec![]);
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("env/pyproject.toml".into()),
+            requirements: None,
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec![
+                "uv",
+                "run",
+                "--project",
+                "env",
+                "--",
+                "python3",
+                "/tmp/w.py"
+            ]
+        );
+        // A project file in the working directory is not named, as before.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("pyproject.toml".into()),
+            requirements: None,
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec!["uv", "run", "--", "python3", "/tmp/w.py"]
+        );
+        // And a requirements file beside a project elsewhere gets both.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("env/pyproject.toml".into()),
+            requirements: Some("env/req.txt".into()),
+        });
+        assert_eq!(
+            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            vec![
+                "uv",
+                "run",
+                "--project",
+                "env",
+                "--with-requirements",
+                "env/req.txt",
+                "--",
+                "python3",
+                "/tmp/w.py"
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@
 #   OX_CI_ACCOUNT   an account that is not the user's default  (default: oxacct)
 #   OX_CI_FEATURE   a node feature to constrain on             (default: oxfeature)
 #   OX_CI_REQUIRE_REST  yes = a missing slurmrestd fails the suite
+#   OX_CI_REQUIRE_UV    yes = a missing uv fails the suite
 #
 # Every step runs whatever the earlier ones did, and the report at the end
 # lists each one PASS, FAIL or SKIP: running this against an old release is how
@@ -128,6 +129,20 @@ history_sums() {
     (cd "$1" && "$OX" history --json 2> /dev/null) | jq -rs '
         "\([.[].succeeded // 0] | add) \([.[].failed // 0] | add) " +
         "\([.[] | select(.completed_at == null)] | length)"' 2> /dev/null
+}
+
+# The CPU hours ox recorded for one job, over every run of the project. A job
+# the second run took over has its row in the run that saw its end.
+cpu_hours_of() {
+    local runs run rows=''
+    runs=$( (cd "$1" && "$OX" history --json 2> /dev/null) | jq -r '.run_id' 2> /dev/null)
+    for run in $runs; do
+        rows="$rows$( (cd "$1" && "$OX" history --run-id "$run" --json 2> /dev/null) )
+"
+    done
+    jq -rs --arg job "$2" \
+        '[.[] | select(.job_id == $job and .cpu_hours != null) | .cpu_hours] | first // empty' \
+        2> /dev/null <<< "$rows"
 }
 
 # How far along a state is. ox is read before SLURM, so ox may be behind it but
@@ -395,6 +410,42 @@ else
     ok node-recorded
 fi
 
+# The CPU hours of each unit the second run saw end, against accounting's own
+# CPUTimeRAW, which is allocated CPUs times elapsed seconds (#74). The two must
+# agree to the second: ox divides the same product by 3600.
+hours_problem=''
+hours_checked=0
+hours_largest=0
+for pair in $(jqr "$ended" '.units[]? | select(.submission_id != null and .cache_hit != true) | "\(.submission_id):\(.job_id)"'); do
+    sub=${pair%%:*}
+    job=${pair#*:}
+    raw=$(sacct -X -n -P -j "$sub" -o CPUTimeRAW 2> /dev/null | head -1)
+    got=$(cpu_hours_of "$GRAPH" "$job")
+    hours_checked=$((hours_checked + 1))
+    if [ -z "$raw" ] || [ -z "$got" ]; then
+        hours_problem="ox says '$got' CPU hours for job $job, accounting CPUTimeRAW '$raw'"
+        break
+    fi
+    if ! awk -v raw="$raw" -v got="$got" \
+        'BEGIN { d = got * 3600 - raw; exit !(d < 1 && d > -1) }'; then
+        hours_problem="ox says $got CPU hours for job $job, accounting CPUTimeRAW $raw"
+        break
+    fi
+    [ "$raw" -gt "$hours_largest" ] && hours_largest=$raw
+done
+# A job of under a second has CPUTimeRAW 0, and agreeing on zero proves
+# nothing: one job of the graph sleeps, so one figure must be above zero.
+if [ "$hours_checked" -eq 0 ]; then
+    ko cpu-hours-match-accounting "no unit that ended in the run carries a submission id"
+elif [ -n "$hours_problem" ]; then
+    ko cpu-hours-match-accounting "$hours_problem"
+elif [ "$hours_largest" -eq 0 ]; then
+    ko cpu-hours-match-accounting \
+        "accounting reports CPUTimeRAW 0 for every one of the $hours_checked units"
+else
+    ok cpu-hours-match-accounting
+fi
+
 # =================================================================================
 # 4. A failing job and its dependents.
 # =================================================================================
@@ -554,7 +605,86 @@ else
 fi
 
 # =================================================================================
-# 7. The same work through slurmrestd.
+# 7. The environment a rule declares, prepared here and entered there. The
+# compute nodes of many sites have no route to the network: the job script must
+# neither resolve nor download anything (#73).
+# =================================================================================
+say "environments: a uv project is prepared before submission and entered in the job"
+env_names="uv-prepared-before-submission uv-job-installs-nothing uv-job-completes uv-job-cached"
+if ! command -v uv > /dev/null; then
+    for name in $env_names; do
+        if [ "${OX_CI_REQUIRE_UV:-no}" = yes ]; then
+            ko "$name" "uv is not installed on this runner"
+        else
+            skip "$name" "uv is not installed on this runner"
+        fi
+    done
+else
+    UVDIR=$WORK/uvenv
+    project "$UVDIR"
+    cat >> "$UVDIR/Oxymakefile.toml" <<'TOML'
+[rule.version]
+output = ["version.txt"]
+environment = { uv = "pyproject.toml" }
+resources = { cpus = 1, mem_mb = 256, time = "0:05:00" }
+# The import is the proof: iniconfig is in the project, not in the system's
+# Python, so the command only finds it inside the environment the rule names.
+shell = """
+python -c 'import iniconfig; print(iniconfig.__file__)' > version.txt
+"""
+TOML
+    cat > "$UVDIR/pyproject.toml" <<'TOML'
+[project]
+name = "ox-slurm-ci"
+version = "0.1.0"
+requires-python = ">=3.8"
+dependencies = ["iniconfig"]
+TOML
+    uv_before=$(next_id)
+    (cd "$UVDIR" && "$OX" run --executor slurm > run.log 2>&1)
+    uv_rc=$?
+    if grep -q 'Preparing .*uv project' "$UVDIR/run.log"; then
+        ok uv-prepared-before-submission
+    else
+        ko uv-prepared-before-submission \
+            "ox run said nothing about preparing it: $(tail -3 "$UVDIR/run.log" | tr '\n' ' ')"
+    fi
+    uv_script=$(find "$UVDIR/.oxymake/runs" -name job.sh | head -1)
+    if [ -z "$uv_script" ]; then
+        ko uv-job-installs-nothing "no job script was written (ox run exited $uv_rc)"
+    elif grep -qE 'uv (pip install|sync)|module load' "$uv_script"; then
+        ko uv-job-installs-nothing "the script resolves on the node: $(grep -nE 'uv (pip install|sync)|module load' "$uv_script" | tr '\n' ' ')"
+    elif ! grep -q 'uv run --no-sync --offline' "$uv_script"; then
+        ko uv-job-installs-nothing "the script does not enter the project: $(grep -n 'uv run' "$uv_script" | tr '\n' ' ')"
+    else
+        ok uv-job-installs-nothing
+    fi
+    uv_job=$(added "$uv_before" | head -1)
+    if [ "$uv_job" = unreadable ] || [ -z "$uv_job" ]; then
+        ko uv-job-completes "nothing was submitted: $(tail -3 "$UVDIR/run.log" | tr '\n' ' ')"
+        ko uv-job-cached "nothing was submitted"
+    else
+        until_true 300 is_over "$uv_job" || echo "   it had not ended after 300 s"
+        if is_state "$uv_job" COMPLETED && [ -s "$UVDIR/version.txt" ]; then
+            ok uv-job-completes
+        else
+            ko uv-job-completes \
+                "state $(state_of "$uv_job" || echo unknown), output $(wc -c < "$UVDIR/version.txt" 2> /dev/null || echo 0) bytes"
+        fi
+        # The job ran in the environment its cache key names, so the next run
+        # is a cache hit rather than a second submission.
+        again=$(next_id)
+        (cd "$UVDIR" && "$OX" run --executor slurm > again.log 2>&1)
+        if [ "$(added "$again" | head -1)" = "" ]; then
+            ok uv-job-cached
+        else
+            ko uv-job-cached "it was submitted a second time: $(tail -3 "$UVDIR/again.log" | tr '\n' ' ')"
+        fi
+    fi
+fi
+
+# =================================================================================
+# 8. The same work through slurmrestd.
 # =================================================================================
 say "slurmrestd: submission, completion, cache, and a dependent of a failing job"
 rest_names="rest-submits rest-job-completes rest-dependent-cancelled rest-cache-on-the-second-run
@@ -666,7 +796,7 @@ TOML
 fi
 
 # =================================================================================
-# 8. What this SLURM prints where the code assumes a shape.
+# 9. What this SLURM prints where the code assumes a shape.
 # =================================================================================
 say "observations the code depends on"
 finished=${rbase_job:-$boom_job}

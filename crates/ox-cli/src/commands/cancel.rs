@@ -109,6 +109,10 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         .filter(|id| !stranded.contains(id.as_str()))
         .collect();
     let cancelled_ids = db.cancel_job_ids(&selected)?;
+    // The history row of each SLURM job goes in now, while its `jobs` row is
+    // still this run's: a later run that submits the job again takes that row
+    // over, and the hours of the cancelled attempt belong to this one.
+    slurm_records::record_cancelled(&db, &cancelled_ids)?;
     slurm_records::close_runs(&db)?;
 
     // Send SIGTERM to processes that were running (not just pending).

@@ -15,7 +15,8 @@ pub async fn sbatch(script_path: &std::path::Path) -> Result<u32, SlurmError> {
 const IDS_PER_QUERY: usize = 1000;
 
 /// Accounting columns, in the order [`parse_sacct`] reads them.
-const SACCT_FIELDS: &str = "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End";
+const SACCT_FIELDS: &str =
+    "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES";
 
 fn join_ids(job_ids: &[u32]) -> String {
     job_ids
@@ -114,6 +115,7 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             continue;
         };
         let seconds = |column: usize| fields.get(column).and_then(|value| value.parse().ok());
+        let column = |index: usize| fields.get(index).copied().unwrap_or_default();
         records.push(SacctRecord {
             job_id,
             state: fields[1].to_string(),
@@ -123,6 +125,11 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             node: fields[5].to_string(),
             started_at: seconds(6),
             ended_at: seconds(7),
+            // The allocation row already sums the CPU time of its steps. A
+            // sum of exactly zero is accounting measuring nothing, as a
+            // `MaxRSS` of zero is: a job that ran reports milliseconds.
+            cpu_time: parse_elapsed(column(8)).filter(|cpu| !cpu.is_zero()),
+            allocated: parse_alloc_tres(column(9)),
         });
     }
 
@@ -311,6 +318,22 @@ pub async fn check_slurm_available() -> Result<String, SlurmError> {
     Ok(version)
 }
 
+/// What SLURM allocated to a job, read from `AllocTRES`.
+///
+/// Each count is absent when accounting does not report it: a job read from
+/// the queue or from `slurmrestd` has none of them, and a figure nobody
+/// measured is not a figure of zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocatedResources {
+    /// Hardware threads where the site counts threads, cores where it counts
+    /// cores: `ox` cannot know a site's ratio.
+    pub cpus: Option<u64>,
+    /// GPUs of every type together.
+    pub gpus: Option<u64>,
+    /// What the site charges the allocation for, in its own unit.
+    pub billing: Option<u64>,
+}
+
 /// A parsed record from `sacct` output.
 #[derive(Debug, Clone)]
 pub struct SacctRecord {
@@ -325,6 +348,10 @@ pub struct SacctRecord {
     /// and when the source does not report them.
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
+    /// `TotalCPU`: user + system time over every step of the allocation.
+    /// Absent when the source does not report it.
+    pub cpu_time: Option<std::time::Duration>,
+    pub allocated: AllocatedResources,
 }
 
 impl SacctRecord {
@@ -340,6 +367,8 @@ impl SacctRecord {
             node: String::new(),
             started_at: None,
             ended_at: None,
+            cpu_time: None,
+            allocated: AllocatedResources::default(),
         }
     }
 
@@ -387,17 +416,76 @@ fn parse_max_rss(s: &str) -> Option<u64> {
     (bytes.is_finite() && bytes >= 1.0).then_some(bytes.round() as u64)
 }
 
-/// Parse sacct Elapsed format `[DD-[HH:]]MM:SS` → Duration.
+/// Parse a sacct duration, `[DD-[HH:]]MM:SS[.mmm]` → Duration.
+///
+/// `Elapsed` is whole seconds; `TotalCPU` carries milliseconds while it is
+/// under a minute (`00:17.101`) and drops them above (`1-02:03:04`).
 fn parse_elapsed(s: &str) -> Option<std::time::Duration> {
-    let (days, time) = match s.trim().split_once('-') {
-        Some((days, time)) => (days.parse::<u64>().ok()?, time),
-        None => (0, s.trim()),
+    let (whole, millis) = match s.trim().split_once('.') {
+        Some((whole, fraction)) if (1..=3).contains(&fraction.len()) => (
+            whole,
+            fraction.parse::<u64>().ok()? * 10u64.pow(3 - fraction.len() as u32),
+        ),
+        Some(_) => return None,
+        None => (s.trim(), 0),
     };
-    let mut seconds = 0;
+    let (days, time) = match whole.split_once('-') {
+        Some((days, time)) => (days.parse::<u64>().ok()?, time),
+        None => (0, whole),
+    };
+    let mut seconds: u64 = 0;
     for part in time.split(':') {
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+        seconds = seconds
+            .checked_mul(60)?
+            .checked_add(part.parse::<u64>().ok()?)?;
     }
-    Some(std::time::Duration::from_secs(days * 86_400 + seconds))
+    let seconds = seconds.checked_add(days.checked_mul(86_400)?)?;
+    Some(std::time::Duration::from_millis(
+        seconds.checked_mul(1_000)?.checked_add(millis)?,
+    ))
+}
+
+/// Parse sacct `AllocTRES`, e.g.
+/// `billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1`.
+///
+/// A column that names resources but no GPU is a job that was allocated none,
+/// which is known and zero. An empty column is an allocation accounting never
+/// recorded, and leaves every count absent.
+fn parse_alloc_tres(s: &str) -> AllocatedResources {
+    let s = s.trim();
+    if s.is_empty() {
+        return AllocatedResources::default();
+    }
+    let mut allocated = AllocatedResources::default();
+    // `gres/gpu=N` is the total and `gres/gpu:<type>=N` the same GPUs by
+    // type, so a site that prints both must not count them twice; a site that
+    // prints only types has its types summed. No `gres/gpu` key at all is a
+    // job allocated none, which is known and zero, while a count that cannot
+    // be read leaves the figure unknown.
+    let (mut total_seen, mut total) = (false, None);
+    let (mut typed_seen, mut typed) = (false, Some(0));
+    for item in s.split(',') {
+        let Some((key, value)) = item.split_once('=') else {
+            continue;
+        };
+        let count = value.trim().parse::<u64>().ok();
+        match key.trim() {
+            "cpu" => allocated.cpus = count,
+            "billing" => allocated.billing = count,
+            "gres/gpu" => (total_seen, total) = (true, count),
+            typed_key if typed_key.starts_with("gres/gpu:") => {
+                typed_seen = true;
+                typed = typed.zip(count).map(|(sum, count)| sum + count);
+            }
+            _ => {}
+        }
+    }
+    allocated.gpus = match (total_seen, typed_seen) {
+        (true, _) => total,
+        (false, true) => typed,
+        (false, false) => Some(0),
+    };
+    allocated
 }
 
 #[cfg(test)]
@@ -502,6 +590,140 @@ mod tests {
         assert_eq!(parse_max_rss("0.00M"), None);
         for value in ["K", "x", "nan", "infM", "-1K"] {
             assert_eq!(parse_max_rss(value), None, "{value}");
+        }
+    }
+
+    /// The two accounting rows of the issue, read on Slurm 25.11.8: a GPU job
+    /// and a job of one core, in the column order of [`SACCT_FIELDS`]. The
+    /// typed and untyped `gres/gpu` of one job are one GPU, not two.
+    #[test]
+    fn allocation_rows_of_a_real_site_give_cpu_time_and_resources() {
+        let gpu = "billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1";
+        let core = "billing=1,cpu=2,energy=19593,mem=4000M,node=1";
+        let rows = [
+            format!("2188713|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:17.101|{gpu}"),
+            format!(
+                "2188713.batch|COMPLETED|0:0|3092K|00:00:29|r1i2n5|1798093021|1798093050|00:17.101|{gpu}"
+            ),
+            format!(
+                "2188713.extern|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:00:00|{gpu}"
+            ),
+            format!("331472|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00.112|{core}"),
+            format!(
+                "331472.batch|COMPLETED|0:0|3980K|00:01:03|r2i0n1|1798180000|1798180063|00:00.112|{core}"
+            ),
+            format!(
+                "331472.extern|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00:00|{core}"
+            ),
+        ];
+        let records = parse_sacct(&rows.join("\n"));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].cpu_time, Some(Duration::from_millis(17_101)));
+        assert_eq!(
+            records[0].allocated,
+            AllocatedResources {
+                cpus: Some(24),
+                gpus: Some(1),
+                billing: Some(1),
+            }
+        );
+        assert_eq!(records[0].peak_memory_bytes, Some(3092 * 1024));
+        // One core with --hint=nomultithread is two hardware threads, and the
+        // site charges it as one: `ox` reports both, and invents neither.
+        assert_eq!(records[1].cpu_time, Some(Duration::from_millis(112)));
+        assert_eq!(
+            records[1].allocated,
+            AllocatedResources {
+                cpus: Some(2),
+                gpus: Some(0),
+                billing: Some(1),
+            }
+        );
+    }
+
+    /// A `TotalCPU` of zero is accounting measuring nothing, not a job that
+    /// used no CPU time at all.
+    #[test]
+    fn a_total_cpu_of_zero_is_unavailable() {
+        let records =
+            parse_sacct("7|COMPLETED|0:0||00:00:03|c1|1798093021|1798093024|00:00:00|cpu=2,node=1");
+        assert_eq!(records[0].cpu_time, None);
+        assert_eq!(records[0].allocated.cpus, Some(2));
+    }
+
+    /// A site that prints only typed GPUs, and several types in one job.
+    #[test]
+    fn typed_gpus_are_summed_when_no_total_is_printed() {
+        assert_eq!(
+            parse_alloc_tres("billing=8,cpu=16,gres/gpu:a100=2,gres/gpu:v100=1,node=1"),
+            AllocatedResources {
+                cpus: Some(16),
+                gpus: Some(3),
+                billing: Some(8),
+            }
+        );
+    }
+
+    /// Without `gres` the job had no GPU: zero is known. An empty column is
+    /// an allocation nothing recorded, and stays unknown.
+    #[test]
+    fn a_job_without_gres_has_no_gpu_and_an_empty_column_has_no_figures() {
+        assert_eq!(
+            parse_alloc_tres("billing=1,cpu=2,energy=19593,mem=4000M,node=1"),
+            AllocatedResources {
+                cpus: Some(2),
+                gpus: Some(0),
+                billing: Some(1),
+            }
+        );
+        for value in ["", "   "] {
+            assert_eq!(parse_alloc_tres(value), AllocatedResources::default());
+        }
+        // Some sites price nothing: `billing` alone may be missing.
+        assert_eq!(
+            parse_alloc_tres("cpu=4,gres/gpu=2,node=1"),
+            AllocatedResources {
+                cpus: Some(4),
+                gpus: Some(2),
+                billing: None,
+            }
+        );
+        // A count that cannot be read says nothing about that resource:
+        // unknown, not zero.
+        assert_eq!(
+            parse_alloc_tres("cpu=,gres/gpu=x,node=1"),
+            AllocatedResources::default()
+        );
+        assert_eq!(
+            parse_alloc_tres("cpu=4,gres/gpu:a100=2,gres/gpu:v100=x,node=1"),
+            AllocatedResources {
+                cpus: Some(4),
+                gpus: None,
+                billing: None,
+            }
+        );
+    }
+
+    /// `TotalCPU` of a job of several days keeps whole seconds; under a
+    /// minute it carries milliseconds.
+    #[test]
+    fn total_cpu_spans_days_and_milliseconds() {
+        for (text, millis) in [
+            ("3-04:05:06", 273_906_000),
+            ("1-00:00:00", 86_400_000),
+            ("00:17.101", 17_101),
+            ("00:00.112", 112),
+            ("00:00:00", 0),
+            ("12:30.5", 750_500),
+        ] {
+            assert_eq!(
+                parse_elapsed(text),
+                Some(Duration::from_millis(millis)),
+                "{text}"
+            );
+        }
+        for text in ["", ".101", "00:17.", "00:17.1012", "UNLIMITED"] {
+            assert_eq!(parse_elapsed(text), None, "{text}");
         }
     }
 

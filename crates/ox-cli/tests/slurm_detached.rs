@@ -112,6 +112,47 @@ impl Fake {
         );
     }
 
+    /// The same, recording every call in the file `calls` reads, so a test
+    /// can see what `ox` asked of `uv`, `conda` or `apptainer`.
+    fn recording_stub(&self, name: &str, body: &str) {
+        let calls = shell_quote(&self.at("slurm/calls").display().to_string());
+        self.stub(name, &format!("echo \"{name} $*\" >> {calls}\n{body}"));
+    }
+
+    /// A `uv` that records its call, and the cache directory it was given,
+    /// then runs what follows `--`, as `uv run` does.
+    fn uv_stub(&self) {
+        let calls = shell_quote(&self.at("slurm/calls").display().to_string());
+        self.stub(
+            "uv",
+            &format!(
+                "echo \"uv $* [cache=${{UV_CACHE_DIR:-unset}}]\" >> {calls}\n\
+                 while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+                 shift || true\nexec \"$@\"\n"
+            ),
+        );
+    }
+
+    /// A `conda` that records its call, answers `shell.bash hook` and
+    /// `env update`, and for `conda run` executes what follows its options.
+    /// Like conda 24.5, it takes a `--` there for the command itself.
+    fn conda_stub(&self) {
+        self.recording_stub(
+            "conda",
+            "case \"$1\" in\n\
+             shell.bash) printf 'conda() { :; }\\n'; exit 0 ;;\n\
+             env) exit 0 ;;\n\
+             run) shift ;;\n\
+             esac\n\
+             while :; do case \"$1\" in\n\
+             -n | -p) shift 2 ;;\n\
+             --no-capture-output) shift ;;\n\
+             --) echo '--: command not found' >&2; exit 127 ;;\n\
+             *) exec \"$@\" ;;\n\
+             esac; done\n",
+        );
+    }
+
     /// Start `ox` without waiting for it, its output kept in `<name>.log`.
     /// Two `ox` processes have to overlap to show what a lock is for.
     fn spawn(&self, args: &[&str], name: &str) -> Child {
@@ -318,6 +359,23 @@ impl Fake {
     /// Report peak memory for a job, as a step row of accounting does.
     fn peak_memory(&self, slurm_job_id: u32, max_rss: &str) {
         self.write(&format!("slurm/jobs/{slurm_job_id}/maxrss"), max_rss);
+    }
+
+    /// What accounting says a job was allocated (`AllocTRES`) and how much
+    /// CPU time its steps used (`TotalCPU`).
+    fn allocation(&self, slurm_job_id: u32, alloc_tres: &str, total_cpu: &str) {
+        self.write(&format!("slurm/jobs/{slurm_job_id}/tres"), alloc_tres);
+        self.write(&format!("slurm/jobs/{slurm_job_id}/totalcpu"), total_cpu);
+    }
+
+    /// Make accounting report that a job held its allocation for `seconds`.
+    /// The fake's jobs end in a moment, which would put every hour at zero.
+    fn held_for(&self, slurm_job_id: u32, seconds: i64) {
+        let (_, end) = self.job_times(slurm_job_id);
+        self.write(
+            &format!("slurm/jobs/{slurm_job_id}/start"),
+            &(end - seconds).to_string(),
+        );
     }
 
     /// Submission ID state.db holds for each job, by OxyMake job ID.
@@ -536,9 +594,12 @@ for id in "${IDS[@]}"; do
                                           $(((last - start_s) % 60))
         )
     fi
-    echo "$id|$state|$code:0||$elapsed|$node|$start|$end"
+    # A site without accounting for allocations leaves both columns empty.
+    tres=$(cat "$d/tres" 2> /dev/null || echo "")
+    cpu=$(cat "$d/totalcpu" 2> /dev/null || echo "")
+    echo "$id|$state|$code:0||$elapsed|$node|$start|$end|$cpu|$tres"
     if [ -e "$d/maxrss" ]; then
-        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end"
+        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres"
     fi
 done
 exit 0
@@ -633,6 +694,17 @@ shell = "cat in.txt > a.txt"
 input = ["a.txt"]
 output = ["b.txt"]
 shell = "cat a.txt > b.txt"
+"#;
+
+/// Two SLURM jobs with nothing between them, both in flight at once.
+const TWO: &str = r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+shell = "cat in.txt > b.txt"
 "#;
 
 /// A local rule and two SLURM rules that read what it writes: a mixed run,
@@ -1022,6 +1094,36 @@ shell = "cat a.txt > b.txt"
         assert_eq!(row["node"], expected, "{row}");
     }
     assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+/// A command that ends well without its declared output has failed, as it has
+/// in a local run. SLURM knows only the exit code, and would otherwise start
+/// the job that needs the file (#73).
+#[test]
+fn a_job_that_does_not_write_its_output_fails() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "true"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#,
+    ));
+    let jobs = submit(&fake, &["b.txt"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "FAILED");
+    assert_eq!(fake.state(jobs["b"]), "CANCELLED by 1000");
+
+    fake.output(&["status"]);
+    let statuses = fake.statuses();
+    assert_eq!(statuses["a"], "failed", "{statuses:?}");
+    assert_eq!(statuses["b"], "cancelled", "{statuses:?}");
+    let logs = fake.output(&["logs", "a"]);
+    let said = String::from_utf8_lossy(&logs.stdout);
+    assert!(said.contains("output not produced: a.txt"), "{said}");
 }
 
 /// Rule 8: the staging directory is under the project unless the workflow
@@ -1717,10 +1819,10 @@ fn a_forgotten_job_without_its_record_has_failed() {
     assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
 }
 
-/// Rule 2: the SLURM script does not enter a declared container, so what the
-/// job produced is not what the cache key describes.
+/// Rule 2: an environment no job script can enter stops the run before the
+/// first `sbatch`, by name, instead of running the command outside it (#73).
 #[test]
-fn a_job_whose_environment_the_script_ignores_is_not_cached() {
+fn a_docker_environment_never_reaches_slurm() {
     let fake = Fake::new(&workflow(
         None,
         r#"[rule.a]
@@ -1735,35 +1837,357 @@ shell = "cat in.txt > plain.txt"
 "#,
     ));
     fake.write("in.txt", "seed");
-    fake.flag("auto_run", true);
-    // Executor messages are behind -vv.
-    let output = fake.output(&[
-        "run",
-        "a.txt",
-        "plain.txt",
-        "--executor",
-        "slurm",
-        "--follow",
-        "-vv",
-    ]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    let output = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.contains("'a'"), "the rule was not named: {said}");
+    assert!(said.contains("apptainer"), "no way out was named: {said}");
     assert!(
-        stderr(&output).contains("docker"),
-        "the unapplied environment was not named: {}",
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// An image that is not there is an error at submission, not a job that waits
+/// in the queue to fail on the compute node (#73).
+#[test]
+fn a_missing_image_stops_the_run_by_name() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "images/tools.sif" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.contains("'a'"), "the rule was not named: {said}");
+    assert!(
+        said.contains("images/tools.sif"),
+        "the image was not named: {said}"
+    );
+    assert!(
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// singularity 3 starts a command in the home directory, without a word, when
+/// the current directory is not in the container, and the outputs land there.
+/// The project directory is mounted by name (#73).
+#[test]
+fn a_container_is_given_the_project_directory() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "image.sif" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("image.sif", "");
+    // Sees no directory of the host but those it is told to mount.
+    fake.recording_stub(
+        "apptainer",
+        "shift\ncd /\n\
+         while [ \"$1\" = --bind ]; do cd \"$2\"; shift 2; done\n\
+         shift\nexec \"$@\"\n",
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+}
+
+/// An image named by a URI has to be pulled to a file first: the compute node
+/// has no route to the registry (#73).
+#[test]
+fn an_image_uri_is_refused_before_submission() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "docker://python:3.12" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("docker://python:3.12"),
+        "{}",
         stderr(&output)
     );
-    fake.flag("auto_run", false);
+    assert!(
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
 
-    let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
+/// Two rules that declare one environment prepare it once, and the scripts
+/// resolve nothing on the compute node (#73).
+#[test]
+fn two_rules_with_one_environment_prepare_it_once() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    let output = fake.output(&["run", "a.txt", "b.txt", "--executor", "slurm"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let prepared: Vec<String> = fake
+        .calls("uv")
+        .into_iter()
+        .filter(|call| !call.contains("--offline"))
+        .collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    assert!(prepared[0].contains("--with-requirements"), "{prepared:?}");
+    assert_eq!(fake.calls("sbatch").len(), 2, "{:?}", fake.calls("sbatch"));
+    for job in ["a", "b"] {
+        let script = fs::read_to_string(fake.job_dir(job).join("job.sh")).unwrap();
+        assert!(
+            script.contains("uv run --no-sync --offline --with-requirements"),
+            "{job}: {script}"
+        );
+        assert!(!script.contains("uv pip install"), "{job}: {script}");
+    }
+}
+
+/// A conda environment described by a file is created once, by `ox run`,
+/// before the first job — on a local run too, since several jobs updating one
+/// environment at the same time destroy it (#73).
+#[test]
+fn a_local_run_creates_the_conda_environment_once() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("ml-env.yaml", "name: whatever\n");
+    fake.conda_stub();
+    let output = fake.output(&["run", "a.txt", "b.txt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let calls = fake.calls("conda");
+    let updates: Vec<&String> = calls
+        .iter()
+        .filter(|call| call.contains("env update"))
+        .collect();
+    assert_eq!(updates.len(), 1, "{calls:?}");
+    assert!(updates[0].contains("-n ml-env --prune"), "{calls:?}");
+    // Before the first job, and never the creation that removes it.
+    assert!(calls[0].contains("env update"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call.contains("env create")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("run --no-capture-output -n ml-env"))
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+    assert_eq!(fs::read_to_string(fake.at("b.txt")).unwrap(), "seed");
+}
+
+/// The preparation runs with the variables the rule declares that a tool may
+/// read: a `UV_CACHE_DIR` naming a directory the nodes can read has to be the
+/// cache the preparation fills, or the job looks elsewhere and, offline, finds
+/// nothing (#73).
+#[test]
+fn the_preparation_is_given_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+env = { UV_CACHE_DIR = "/work/uv-cache", SEED = "17" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let prepared: Vec<String> = fake
+        .calls("uv")
+        .into_iter()
+        .filter(|call| !call.contains("--offline"))
+        .collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    assert!(
+        prepared[0].contains("[cache=/work/uv-cache]"),
+        "{prepared:?}"
+    );
+}
+
+/// A rule may say where conda keeps its environments, as is usual where the
+/// home directory is small. The preparation is given that variable, so the
+/// activation in the job has to see it too, or it looks for the environment
+/// elsewhere and the job dies there (#73).
+#[test]
+fn the_activation_sees_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+env = { CONDA_ENVS_DIRS = "/work/envs" }
+shell = "printf '%s' \"$CONDA_PREFIX\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.recording_stub(
+        "conda",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_PREFIX=\"$CONDA_ENVS_DIRS/$2\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(fake.at("a.txt")).unwrap(),
+        "/work/envs/ml"
+    );
+}
+
+/// `conda activate` sources the activation scripts of the installed packages,
+/// and some of them read variables that nothing set. The script turns `set -u`
+/// off around the activation; with it on, the job dies there (#73).
+#[test]
+fn the_script_survives_an_activation_that_reads_an_unset_variable() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+shell = "printf '%s' \"$CONDA_DEFAULT_ENV\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    // `conda shell.bash hook` prints the function the script then calls, as
+    // conda does; activating reads a variable nothing set, as a package's own
+    // activation script does.
+    fake.recording_stub(
+        "conda",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_DEFAULT_ENV=\"$2${NOT_SET_ANYWHERE}\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    // The activation ran: the command saw what it exported.
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "ml");
+
+    // And `set +u` is what carried it: without that line the script dies on
+    // the activation instead of running the command.
+    let script = fs::read_to_string(fake.job_dir("a").join("job.sh")).unwrap();
+    assert!(script.contains("set +u\n"), "{script}");
+    let strict = script.replace("set +u\n", "");
+    fs::write(fake.at("a.txt"), "untouched").unwrap();
+    let broken = StdCommand::new("/bin/bash")
+        .arg("-c")
+        .arg(&strict)
+        .current_dir(&fake.root)
+        .env("PATH", &fake.path)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&broken.stderr);
+    assert!(!broken.status.success(), "{said}");
+    // It died on the activation, not on something else.
+    assert!(said.contains("NOT_SET_ANYWHERE"), "{said}");
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "untouched");
+}
+
+/// A run whose jobs are all cached prepares nothing: the environments are
+/// prepared for the jobs about to be submitted, not for the whole workflow
+/// (#73).
+#[test]
+fn a_fully_cached_run_prepares_nothing() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    fake.flag("auto_run", true);
+    let first = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    fake.flag("auto_run", false);
+    let before = fake.calls("uv").len();
+
+    // The job SLURM ran is a cache hit now that the script entered the
+    // environment the cache key names, so nothing is submitted and nothing
+    // is prepared.
+    let submitted = fake.calls("sbatch").len();
+    let again = fake.output(&["run", "a.txt", "--executor", "slurm", "--json"]);
     assert!(again.status.success(), "{}", stderr(&again));
-    // The rule without an environment is cached; the one whose container the
-    // script never entered is not.
-    let submitted = summary(&again.stdout);
-    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
-    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
-    let calls = fake.calls("sbatch");
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[2].contains("/a/job.sh"), "{calls:?}");
+    assert!(reported_cached(&again.stdout, "a"), "{}", stderr(&again));
+    assert_eq!(
+        fake.calls("sbatch").len(),
+        submitted,
+        "{:?}",
+        fake.calls("sbatch")
+    );
+    assert_eq!(fake.calls("uv").len(), before, "{:?}", fake.calls("uv"));
 }
 
 /// Rule 9: a site limit refuses a submission half-way. The jobs SLURM already
@@ -1899,12 +2323,11 @@ fn accounting_reaches_job_history_without_a_live_process() {
 // Environments, counts and the behaviours nothing kept from regressing
 // --------------------------------------------------------------------------
 
-/// A `uv` environment with a requirements file is installed by the job script
-/// without a virtual environment to install it into, so the rule's command
-/// does not run in the environment the cache key names. The job may well
-/// succeed; its outputs are still not cached (#67, #73).
+/// A `uv` environment with a requirements file is prepared on the submitting
+/// host and entered by the job script, so what the job produced is what its
+/// cache key describes (#67, #73).
 #[test]
-fn a_uv_requirements_environment_is_not_cached() {
+fn a_uv_requirements_environment_is_cached() {
     let fake = Fake::new(&workflow(
         None,
         r#"[rule.a]
@@ -1919,12 +2342,9 @@ shell = "cat in.txt > plain.txt"
 "#,
     ));
     fake.write("in.txt", "seed");
-    fake.write("requirements.txt", "numpy\n");
-    // The install the script runs must succeed: this test is about caching a
-    // job that completed, not about a job that died installing.
-    fake.stub("uv", "exit 0");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
     fake.flag("auto_run", true);
-    // Executor messages are behind -vv.
     let output = fake.output(&[
         "run",
         "a.txt",
@@ -1932,22 +2352,56 @@ shell = "cat in.txt > plain.txt"
         "--executor",
         "slurm",
         "--follow",
-        "-vv",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
     assert!(
-        stderr(&output).contains("uv requirements"),
-        "the unapplied environment was not named: {}",
+        stderr(&output).contains("uv"),
+        "the environment it prepared was not named: {}",
         stderr(&output)
     );
     fake.flag("auto_run", false);
 
+    let submitted = fake.calls("sbatch").len();
     let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
     assert!(again.status.success(), "{}", stderr(&again));
-    let submitted = summary(&again.stdout);
-    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
-    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
+    for job in ["a", "plain"] {
+        assert!(reported_cached(&again.stdout, job), "{}", stderr(&again));
+    }
+    assert_eq!(
+        fake.calls("sbatch").len(),
+        submitted,
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// Every line `--json` writes to stdout parses, including a run that prepares
+/// an environment first (#73).
+#[test]
+fn preparing_an_environment_leaves_json_parseable() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    // A preparation that writes to its own stdout, as `conda env create` does.
+    fake.recording_stub(
+        "uv",
+        "echo 'Resolved 3 packages'\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift || true\nexec \"$@\"\n",
+    );
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line}"));
+    }
 }
 
 /// A run that adopts a job SLURM already has reports the jobs it submitted
@@ -2367,4 +2821,194 @@ fn a_forgotten_job_of_a_mixed_run_is_lost_after_two_rounds() {
             "job {id} was asked about in {asked} round(s), not two: {rounds:?}"
         );
     }
+}
+
+// --------------------------------------------------------------------------
+// Issue #74: the hours a run used
+// --------------------------------------------------------------------------
+
+/// `AllocTRES` of a GPU node, as Slurm 25.11.8 prints it: the typed and the
+/// untyped `gres/gpu` are the same single GPU.
+const GPU_TRES: &str = "billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1";
+
+/// The hours of a run are those of every job that ended, not only of the ones
+/// that completed: a job its time limit stopped held its allocation too.
+#[test]
+fn a_run_adds_up_the_hours_of_the_jobs_that_ended() {
+    let fake = Fake::new(&workflow(None, TWO));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["a.txt", "b.txt"]);
+    for job in ["a", "b"] {
+        fake.allocation(jobs[job], GPU_TRES, "00:17.101");
+    }
+    fake.run_job(jobs["a"]);
+    fake.run_job(jobs["b"]);
+    fake.held_for(jobs["a"], 3_600);
+    fake.held_for(jobs["b"], 1_800);
+    fake.set_state(jobs["b"], "TIMEOUT");
+
+    fake.output(&["status"]);
+    assert_eq!(fake.statuses()["a"], "completed");
+    assert_eq!(fake.statuses()["b"], "failed");
+
+    let run = fake.run_of("a");
+    let detail = fake.output(&["history", "--run-id", &run, "--json"]);
+    let rows = events(&detail.stdout);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        let held = if row["job_id"] == "a" { 1.0 } else { 0.5 };
+        assert_eq!(row["gpu_hours"].as_f64(), Some(held), "{row}");
+        assert_eq!(row["cpu_hours"].as_f64(), Some(24.0 * held), "{row}");
+        assert_eq!(row["billing_hours"].as_f64(), Some(held), "{row}");
+        // TotalCPU of the allocation row already sums its steps.
+        assert_eq!(row["cpu_time_ms"].as_u64(), Some(17_101), "{row}");
+    }
+
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["gpu_hours"].as_f64(), Some(1.5), "{totals}");
+    assert_eq!(totals["cpu_hours"].as_f64(), Some(36.0), "{totals}");
+    assert_eq!(totals["billing_hours"].as_f64(), Some(1.5), "{totals}");
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(0), "{totals}");
+
+    let text = String::from_utf8_lossy(&fake.output(&["history"]).stdout).to_string();
+    assert!(
+        text.contains("used: 1.5 GPU h, 36.0 CPU h (site count: 1.5)"),
+        "{text}"
+    );
+}
+
+/// A job `ox cancel` stopped used its hours, and nothing else would ever ask
+/// SLURM for them: its row is terminal at once. The next reading of
+/// accounting completes it, and leaves its state alone.
+#[test]
+fn the_hours_of_a_cancelled_job_are_read_at_the_next_status() {
+    let fake = one_rule(None);
+    let jobs = submit(&fake, &[]);
+    fake.set_state(jobs["a"], "RUNNING");
+    fake.allocation(jobs["a"], GPU_TRES, "00:01:32");
+
+    let output = fake.output(&["cancel"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = fake.run_of("a");
+    // Accounting lags a cancellation by a few seconds, so `ox cancel` does
+    // not wait for it: the row it leaves has neither node nor hours.
+    let before = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(before["node"], Value::Null, "{before}");
+    assert_eq!(before["gpu_hours"], Value::Null, "{before}");
+    // A job the scheduler answered for whose figures are missing is counted,
+    // so the run says how much of its bill it cannot account for.
+    let unread = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(unread["hours_unknown"].as_u64(), Some(1), "{unread}");
+
+    fake.held_for(jobs["a"], 92);
+    let asked = fake.calls("sacct").len();
+    fake.output(&["status"]);
+    let after = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(after["node"], "c1", "{after}");
+    assert_eq!(after["gpu_hours"].as_f64(), Some(92.0 / 3600.0), "{after}");
+    assert_eq!(
+        after["cpu_hours"].as_f64(),
+        Some(24.0 * 92.0 / 3600.0),
+        "{after}"
+    );
+    assert_eq!(after["cpu_time_ms"].as_u64(), Some(92_000), "{after}");
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(0), "{totals}");
+    // The state the cancellation recorded is not re-decided.
+    assert_eq!(fake.statuses()["a"], "cancelled");
+    assert_eq!(after["exit_code"], Value::Null, "{after}");
+
+    // Read once: with its allocation known the row is no longer asked about.
+    let after_first = fake.calls("sacct").len();
+    assert!(after_first > asked, "status never asked accounting");
+    fake.output(&["status"]);
+    assert_eq!(
+        fake.calls("sacct").len(),
+        after_first,
+        "a completed row was asked about again"
+    );
+}
+
+/// A later run that submits a cancelled job again takes its `jobs` row over.
+/// The hours of the attempt that was cancelled stay with the run that
+/// recorded it, and the new attempt counts its own.
+#[test]
+fn a_cancelled_attempt_keeps_its_hours_when_the_job_runs_again() {
+    let fake = Fake::new(&workflow(None, TWO));
+    fake.write("in.txt", "seed");
+    let jobs = submit(&fake, &["a.txt", "b.txt"]);
+    let first = fake.run_of("a");
+    fake.set_state(jobs["a"], "RUNNING");
+    fake.allocation(jobs["a"], GPU_TRES, "00:01:32");
+    let output = fake.output(&["cancel", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fake.held_for(jobs["a"], 92);
+
+    let again = submit(&fake, &["a.txt"]);
+    assert_ne!(again["a"], jobs["a"], "the job was not submitted again");
+    let second = fake.run_of("a");
+    assert_ne!(second, first);
+    fake.allocation(again["a"], GPU_TRES, "00:00:10");
+    fake.run_job(again["a"]);
+    fake.held_for(again["a"], 3_600);
+    fake.output(&["status"]);
+
+    let cancelled = json(
+        &fake
+            .output(&["history", "--run-id", &first, "--json"])
+            .stdout,
+    );
+    assert_eq!(cancelled["job_id"], "a", "{cancelled}");
+    assert_eq!(cancelled["node"], "c1", "{cancelled}");
+    assert_eq!(
+        cancelled["gpu_hours"].as_f64(),
+        Some(92.0 / 3600.0),
+        "{cancelled}"
+    );
+    let rerun = json(
+        &fake
+            .output(&["history", "--run-id", &second, "--json"])
+            .stdout,
+    );
+    assert_eq!(rerun["job_id"], "a", "{rerun}");
+    assert_eq!(rerun["gpu_hours"].as_f64(), Some(1.0), "{rerun}");
+}
+
+/// The SLURM jobs of a mixed run end in the executor, not through `settle`,
+/// so their CPU time reaches history but their allocation does not: their
+/// hours are `null` and the run counts them in `hours_unknown`. The local
+/// jobs of the same run are not counted at all.
+#[test]
+fn the_slurm_jobs_of_a_mixed_run_report_cpu_time_without_hours() {
+    let fake = Fake::new(&workflow_with(None, "poll_interval = 1\n", MIXED_TWO));
+    // The two SLURM rules take the first two IDs; the local rule takes none.
+    for id in [FIRST_ID, FIRST_ID + 1] {
+        fake.allocation(id, GPU_TRES, "00:00:05");
+    }
+    fake.flag("auto_run", true);
+    let output = fake.output(&[
+        "run",
+        "a.txt",
+        "b.txt",
+        "--executor",
+        "slurm",
+        "--jobs",
+        "3",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let run = fake.run_of("a");
+    let rows = events(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        for key in ["cpu_hours", "gpu_hours", "billing_hours"] {
+            assert_eq!(row[key], Value::Null, "{row}");
+        }
+    }
+    for row in rows.iter().filter(|row| row["executor"] == "slurm") {
+        assert_eq!(row["cpu_time_ms"].as_u64(), Some(5_000), "{row}");
+    }
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["cpu_hours"], Value::Null, "{totals}");
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(2), "{totals}");
 }

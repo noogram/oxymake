@@ -177,6 +177,10 @@ pub struct JobProvenance {
 ///     exit_code: Some(0),
 ///     reproducibility_class: Some("deterministic".into()),
 ///     artifact_provenance_json: None,
+///     alloc_cpus: Some(24),
+///     alloc_gpus: Some(1),
+///     alloc_billing: Some(1),
+///     alloc_ms: Some(42000),
 /// };
 /// assert_eq!(entry.rule_name, "align");
 /// ```
@@ -219,9 +223,70 @@ pub struct JobHistoryEntry {
     pub reproducibility_class: Option<String>,
     /// JSON-encoded `ArtifactProvenance` (defined in `ox_core::model`) for cache correctness auditing.
     pub artifact_provenance_json: Option<String>,
+    /// CPUs the scheduler allocated, in the unit the site counts (threads on
+    /// a site with simultaneous multithreading, cores elsewhere).
+    pub alloc_cpus: Option<u64>,
+    /// GPUs the scheduler allocated, of every type together.
+    pub alloc_gpus: Option<u64>,
+    /// What the site charges the allocation for, in its own unit.
+    pub alloc_billing: Option<u64>,
+    /// How long the allocation was held, in milliseconds. Unlike
+    /// `wall_time_ms`, it is recorded for every job that ended, including one
+    /// its time limit or a cancellation stopped: those used their hours too.
+    pub alloc_ms: Option<u64>,
+}
+
+/// What SLURM says one job's allocation used, for
+/// [`StateDb::record_job_usage`]. Every figure is absent when accounting
+/// does not report it: a figure nobody measured is not a figure of zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobUsage {
+    /// CPUs allocated, in the unit the site counts.
+    pub alloc_cpus: Option<u64>,
+    /// GPUs allocated, of every type together.
+    pub alloc_gpus: Option<u64>,
+    /// What the site charges the allocation for, in its own unit.
+    pub alloc_billing: Option<u64>,
+    /// How long the allocation was held, in milliseconds.
+    pub alloc_ms: Option<u64>,
+    /// User + system CPU time over every step of the allocation.
+    pub cpu_time_ms: Option<u64>,
+    /// The node the allocation was placed on.
+    pub node: Option<String>,
+    /// Start and end of the allocation, in seconds since the epoch.
+    pub started_at: Option<u64>,
+    pub completed_at: Option<u64>,
+}
+
+/// A job `ox cancel` ended, from
+/// [`StateDb::cancelled_submissions_without_usage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledSubmission {
+    /// The run whose history row holds the cancelled attempt.
+    pub run_id: String,
+    pub job_id: String,
+    /// The scheduler's own identifier for the submission.
+    pub submission_id: String,
+}
+
+/// The hours one run used, from [`StateDb::run_usage`]. A total is absent
+/// when no job of the run reports that figure; it is never guessed at zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunUsage {
+    /// Allocated CPUs × the time they were held, in hours.
+    pub cpu_hours: Option<f64>,
+    /// Allocated GPUs × the time they were held, in hours.
+    pub gpu_hours: Option<f64>,
+    /// The site's own billing unit × the time it was held, in hours.
+    pub billing_hours: Option<f64>,
+    /// Started jobs of the run whose allocation was never read.
+    pub hours_unknown: u64,
 }
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Milliseconds in an hour, as a divisor for allocated-resource products.
+const MS_PER_HOUR: f64 = 3_600_000.0;
 
 /// Convert bytes to whole MiB, rounding upward without overflowing.
 fn bytes_to_mib_rounded_up(bytes: u64) -> u64 {
@@ -517,7 +582,7 @@ pub struct GateRecord {
 /// let db = StateDb::open(tmp.path()).unwrap();
 ///
 /// // Database is at the current schema version after open.
-/// assert_eq!(db.schema_version().unwrap(), 13);
+/// assert_eq!(db.schema_version().unwrap(), 14);
 ///
 /// db.close().unwrap();
 /// ```
@@ -1603,9 +1668,10 @@ impl StateDb {
                  params_hash, env_hash, executor, hostname,
                  started_at, completed_at, wall_time_ms, peak_mem_mb, exit_code,
                  reproducibility_class, artifact_provenance_json, cpu_time_ms, node,
-                 status, cached, submission_id)
+                 status, cached, submission_id,
+                 alloc_cpus, alloc_gpus, alloc_billing, alloc_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22)",
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             rusqlite::params![
                 entry.run_id,
                 entry.job_id,
@@ -1629,6 +1695,10 @@ impl StateDb {
                 status,
                 cached,
                 submission_id,
+                entry.alloc_cpus,
+                entry.alloc_gpus,
+                entry.alloc_billing,
+                entry.alloc_ms,
             ],
         )?;
         Ok(())
@@ -1732,6 +1802,14 @@ impl StateDb {
         cpu_times_ms: &std::collections::HashMap<String, u64>,
         nodes: &std::collections::HashMap<String, String>,
     ) -> Result<usize, StateError> {
+        let mut usage: std::collections::HashMap<String, JobUsage> =
+            std::collections::HashMap::new();
+        for (job_id, cpu_time_ms) in cpu_times_ms {
+            usage.entry(job_id.clone()).or_default().cpu_time_ms = Some(*cpu_time_ms);
+        }
+        for (job_id, node) in nodes {
+            usage.entry(job_id.clone()).or_default().node = Some(node.clone());
+        }
         self.record_unrecorded_history(
             run_id,
             None,
@@ -1741,8 +1819,7 @@ impl StateDb {
             peak_memory_bytes,
             provenance,
             executors,
-            cpu_times_ms,
-            nodes,
+            &usage,
         )
     }
 
@@ -1759,8 +1836,7 @@ impl StateDb {
         hostname: &str,
         wall_times: &std::collections::HashMap<String, u64>,
         peak_memory_bytes: &std::collections::HashMap<String, u64>,
-        cpu_times_ms: &std::collections::HashMap<String, u64>,
-        nodes: &std::collections::HashMap<String, String>,
+        usage: &std::collections::HashMap<String, JobUsage>,
     ) -> Result<usize, StateError> {
         self.record_unrecorded_history(
             run_id,
@@ -1771,8 +1847,7 @@ impl StateDb {
             peak_memory_bytes,
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
-            cpu_times_ms,
-            nodes,
+            usage,
         )
     }
 
@@ -1789,8 +1864,7 @@ impl StateDb {
         peak_memory_bytes: &std::collections::HashMap<String, u64>,
         provenance: &std::collections::HashMap<String, JobProvenance>,
         executors: &std::collections::HashMap<String, String>,
-        cpu_times_ms: &std::collections::HashMap<String, u64>,
-        nodes: &std::collections::HashMap<String, String>,
+        usage: &std::collections::HashMap<String, JobUsage>,
     ) -> Result<usize, StateError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, rule_name, wildcards, status, started_at, completed_at, exit_code,
@@ -1817,8 +1891,7 @@ impl StateDb {
                     .map(bytes_to_mib_rounded_up);
                 let prov = provenance.get(job_id.as_str()).cloned().unwrap_or_default();
                 let actual_executor = executors.get(&job_id).map_or(executor, String::as_str);
-                let cpu_time_ms = cpu_times_ms.get(&job_id).copied();
-                let node = nodes.get(&job_id).cloned();
+                let used = usage.get(&job_id).cloned().unwrap_or_default();
                 let cached: Option<bool> = row.get(7)?;
                 let submission_id: Option<String> = row.get(8)?;
                 Ok((
@@ -1841,11 +1914,18 @@ impl StateDb {
                         // Warm workers and SLURM REST remain unmeasured; work that
                         // escapes the child is outside its observation.
                         peak_mem_mb,
-                        cpu_time_ms,
-                        node,
+                        cpu_time_ms: used.cpu_time_ms,
+                        node: used.node,
                         exit_code,
                         reproducibility_class: prov.reproducibility_class,
                         artifact_provenance_json: prov.artifact_provenance_json,
+                        // The hours an allocation used are written with the
+                        // row: a second statement could be interrupted
+                        // between the two, and nothing asks for them again.
+                        alloc_cpus: used.alloc_cpus,
+                        alloc_gpus: used.alloc_gpus,
+                        alloc_billing: used.alloc_billing,
+                        alloc_ms: used.alloc_ms,
                     },
                     status,
                     cached,
@@ -1862,6 +1942,7 @@ impl StateDb {
         };
 
         let count = entries.len();
+        let tx = self.conn.unchecked_transaction()?;
         for (entry, status, cached, submission_id) in &entries {
             self.record_job_history_with_state(
                 entry,
@@ -1870,6 +1951,7 @@ impl StateDb {
                 submission_id.as_deref(),
             )?;
         }
+        tx.commit()?;
         Ok(count)
     }
 
@@ -1879,7 +1961,8 @@ impl StateDb {
             "SELECT run_id, job_id, rule_name, wildcards, input_hashes, output_hashes,
                     params_hash, env_hash, executor, hostname,
                     started_at, completed_at, wall_time_ms, peak_mem_mb, exit_code,
-                    reproducibility_class, artifact_provenance_json, cpu_time_ms, node
+                    reproducibility_class, artifact_provenance_json, cpu_time_ms, node,
+                    alloc_cpus, alloc_gpus, alloc_billing, alloc_ms
              FROM job_history WHERE run_id = ?1
              ORDER BY id",
         )?;
@@ -1904,6 +1987,10 @@ impl StateDb {
                 artifact_provenance_json: row.get(16)?,
                 cpu_time_ms: row.get(17)?,
                 node: row.get(18)?,
+                alloc_cpus: row.get(19)?,
+                alloc_gpus: row.get(20)?,
+                alloc_billing: row.get(21)?,
+                alloc_ms: row.get(22)?,
             })
         })?;
         let mut entries = Vec::new();
@@ -1911,6 +1998,132 @@ impl StateDb {
             entries.push(row?);
         }
         Ok(entries)
+    }
+
+    /// Record against the history row of `job_id` in `run_id` what SLURM
+    /// says the job's allocation used.
+    ///
+    /// Only figures the row does not have yet are written, so a second
+    /// reading adds what was missing and overwrites nothing. The row's
+    /// state, exit code and cache verdict are never touched: this completes
+    /// an observation, it does not re-decide an outcome. Returns the number
+    /// of rows written — zero when the job has no history row yet, which a
+    /// later finalisation creates.
+    pub fn record_job_usage(
+        &self,
+        run_id: &str,
+        job_id: &str,
+        usage: &JobUsage,
+    ) -> Result<usize, StateError> {
+        Ok(self.conn.execute(
+            "UPDATE job_history SET
+                 alloc_cpus = COALESCE(alloc_cpus, ?3),
+                 alloc_gpus = COALESCE(alloc_gpus, ?4),
+                 alloc_billing = COALESCE(alloc_billing, ?5),
+                 alloc_ms = COALESCE(alloc_ms, ?6),
+                 cpu_time_ms = COALESCE(cpu_time_ms, ?7),
+                 node = COALESCE(node, ?8),
+                 started_at = COALESCE(started_at, ?9),
+                 completed_at = COALESCE(completed_at, ?10)
+             WHERE run_id = ?1 AND job_id = ?2",
+            rusqlite::params![
+                run_id,
+                job_id,
+                usage.alloc_cpus,
+                usage.alloc_gpus,
+                usage.alloc_billing,
+                usage.alloc_ms,
+                usage.cpu_time_ms,
+                usage.node,
+                usage.started_at,
+                usage.completed_at,
+            ],
+        )?)
+    }
+
+    /// Jobs `ox cancel` ended whose accounting was never read.
+    ///
+    /// Such a job is terminal at once, so no later command asks SLURM about
+    /// it again, and the hours it used — it ran until the cancellation — stay
+    /// unknown together with its node. The rows are read from history, not
+    /// from `jobs`: a later run that submits the same job takes its `jobs`
+    /// row over, and the hours of the cancelled attempt belong to the run
+    /// that recorded it.
+    ///
+    /// One reading of accounting takes a row out of this list, because
+    /// `alloc_ms` is then known, zero included for a job that never started.
+    /// Rows cancelled longer than `max_age_secs` ago are left out: a site
+    /// whose accounting never answers must not be asked for ever.
+    /// Jobs submitted through `slurmrestd` are left out too, because that
+    /// endpoint reports neither the elapsed time nor the allocation.
+    pub fn cancelled_submissions_without_usage(
+        &self,
+        executor: &str,
+        max_age_secs: u64,
+    ) -> Result<Vec<CancelledSubmission>, StateError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT h.run_id, h.job_id, h.submission_id
+             FROM job_history h JOIN dag_submissions d ON d.run_id = h.run_id
+             WHERE h.executor = ?1 AND h.status = 'cancelled'
+               AND h.submission_id IS NOT NULL AND h.alloc_ms IS NULL
+               AND d.dashboard_address IS NULL
+               AND h.completed_at IS NOT NULL AND h.completed_at >= ?2",
+        )?;
+        let floor = unix_now().saturating_sub(max_age_secs);
+        let rows = stmt.query_map(rusqlite::params![executor, floor], |row| {
+            Ok(CancelledSubmission {
+                run_id: row.get(0)?,
+                job_id: row.get(1)?,
+                submission_id: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    /// The hours a run's jobs used on a scheduler that reports allocations.
+    ///
+    /// Jobs served from the cache used nothing in the run that found them
+    /// cached, and are left out. A job adopted by a later run keeps its row
+    /// in the run that recorded its end, so each is counted once.
+    pub fn run_usage(&self, run_id: &str) -> Result<RunUsage, StateError> {
+        // A completed or failed job ran; a cancelled one with a submission
+        // was with the scheduler, whether or not it reached a node.
+        let answerable = "(status IN ('completed', 'failed')
+                          OR (status = 'cancelled' AND submission_id IS NOT NULL))";
+        // An allocation of no time used nothing, whatever start accounting
+        // prints for it, so it is not a figure that is missing.
+        let missing = "(alloc_ms IS NULL
+                        OR (alloc_ms > 0 AND alloc_cpus IS NULL AND alloc_gpus IS NULL
+                            AND alloc_billing IS NULL))";
+        let hours = |column: &str| {
+            format!(
+                "SUM(CASE WHEN {column} IS NOT NULL AND alloc_ms IS NOT NULL THEN {column} * alloc_ms END)"
+            )
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {}, {}, {},
+                    COUNT(CASE WHEN {answerable} AND {missing} THEN 1 END)
+             FROM job_history
+             WHERE run_id = ?1 AND executor = 'slurm' AND NOT COALESCE(cached, 0)",
+            hours("alloc_cpus"),
+            hours("alloc_gpus"),
+            hours("alloc_billing"),
+        ))?;
+        stmt.query_row(rusqlite::params![run_id], |row| {
+            let hours = |index: usize| -> rusqlite::Result<Option<f64>> {
+                Ok(row
+                    .get::<_, Option<f64>>(index)?
+                    .map(|units| units / MS_PER_HOUR))
+            };
+            Ok(RunUsage {
+                cpu_hours: hours(0)?,
+                gpu_hours: hours(1)?,
+                billing_hours: hours(2)?,
+                hours_unknown: row.get(3)?,
+            })
+        })
+        .map_err(StateError::from)
     }
 
     /// Return per-rule duration statistics for a run, ordered by total wall time descending.
@@ -3112,7 +3325,6 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &Default::default(),
-            &Default::default(),
         )
         .unwrap();
         assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
@@ -3162,7 +3374,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_tmp, db) = temp_db();
-        assert_eq!(db.schema_version().unwrap(), 13);
+        assert_eq!(db.schema_version().unwrap(), 14);
     }
 
     /// Two sessions opening a fresh `state.db` at the same time must both
@@ -3185,7 +3397,7 @@ mod tests {
                 .collect();
             for w in workers {
                 let version = w.join().unwrap().expect("concurrent open must succeed");
-                assert_eq!(version, 13);
+                assert_eq!(version, 14);
             }
         }
     }
@@ -3477,6 +3689,10 @@ mod tests {
             exit_code: Some(0),
             reproducibility_class: Some("deterministic".into()),
             artifact_provenance_json: None,
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
         let entry2 = JobHistoryEntry {
             run_id: "run-1".into(),
@@ -3498,6 +3714,10 @@ mod tests {
             exit_code: Some(1),
             reproducibility_class: None,
             artifact_provenance_json: None,
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
 
         db.record_job_history(&entry1).unwrap();
@@ -3548,6 +3768,10 @@ mod tests {
             exit_code: Some(0),
             reproducibility_class: Some("seed_deterministic".into()),
             artifact_provenance_json: Some(prov_json.into()),
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
         db.record_job_history(&entry).unwrap();
 
@@ -3791,11 +4015,17 @@ mod tests {
 
         let wall = HashMap::from([("synced".to_string(), 2_000_u64)]);
         let memory = HashMap::from([("synced".to_string(), 3 * 1024 * 1024 + 1)]);
-        let cpu = HashMap::from([("synced".to_string(), 1_900_u64)]);
-        let nodes = HashMap::from([("synced".to_string(), "worker-2".to_string())]);
+        let usage = HashMap::from([(
+            "synced".to_string(),
+            JobUsage {
+                cpu_time_ms: Some(1_900),
+                node: Some("worker-2".to_string()),
+                ..JobUsage::default()
+            },
+        )]);
         let ids = ["synced".to_string(), "pending".to_string()];
         let sync = || {
-            db.record_synced_job_history(run_id, &ids, "ray", "head", &wall, &memory, &cpu, &nodes)
+            db.record_synced_job_history(run_id, &ids, "ray", "head", &wall, &memory, &usage)
                 .unwrap()
         };
         // `pending` is not terminal and `cached` is not listed: the run's
@@ -3906,6 +4136,10 @@ mod tests {
                 exit_code: Some(0),
                 reproducibility_class: None,
                 artifact_provenance_json: None,
+                alloc_cpus: None,
+                alloc_gpus: None,
+                alloc_billing: None,
+                alloc_ms: None,
             };
             db.record_job_history(&entry).unwrap();
         }
@@ -4032,7 +4266,7 @@ mod tests {
         let (_tmp, db) = temp_db();
         let backend: &dyn StateBackend = &db;
 
-        assert_eq!(backend.schema_version().unwrap(), 13);
+        assert_eq!(backend.schema_version().unwrap(), 14);
 
         let sid = backend.create_session(1, "localhost", None).unwrap();
 

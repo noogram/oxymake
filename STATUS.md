@@ -99,6 +99,12 @@ selector.
   submission metadata, `run_started.metadata`, and `ox history --json` run
   records. Labels are excluded from cache identity; SLURM comments are not
   supported. Event and history schema versions stay at 1 (additive fields).
+- `ox history --json` reports `cpu_hours`, `gpu_hours`, `billing_hours` and
+  `hours_unknown` for a run, and the same three hours for each job of
+  `--run-id`. They come from what SLURM allocated times how long the
+  allocation was held; `null` means the source did not report them, never
+  zero. A site's own accounting stays the reference. History schema version
+  stays at 1 (additive fields).
 - `ox run --resource-budget KEY=VALUE` enables per-run local admission with
   repeatable, comma-separated capacities. It validates the selected DAG even
   when all jobs are cached; in mixed SLURM runs only selected local jobs
@@ -216,7 +222,7 @@ The state database is an **internal artifact** of the `ox` process. It
 holds run history, job status, and cache validation metadata. Users
 should not query it directly.
 
-- Schema version: `LATEST_VERSION = 13` (see
+- Schema version: `LATEST_VERSION = 14` (see
   `crates/ox-state/src/migration.rs`).
 - Migrations: forward-only, transactional, run on open.
 - **Public contract:** *opening a state DB written by an older `ox`
@@ -564,6 +570,14 @@ Run-label support adds unstable Rust surfaces
 `ox_state::db::{StateDb::begin_run_with_metadata, RunRecord::metadata}` and
 `ox_report_json::reporter::JsonReporter::with_metadata`. Existing `begin_run`
 callers and legacy database rows default to empty labels.
+
+The `ox_core::environment` module is an **unstable** Rust surface: `wrap`,
+`preparation`, `tool_variables`, `Wrap`, `Wrapped`, `Preparation`,
+`PrepareStep`, `Refused`, `label`, `conda_env_name`, `conda_target`,
+`is_conda_file` and `container_command`. It is the one answer to what command
+runs a rule inside the environment it declares, and to what a host must prepare
+first; the local and SLURM backends both ask it. It replaces
+`ox_exec_slurm::job_script::unapplied_environment`, which is gone (#73).
 
 `ox_core::job_graph::JobGraph::priority_topological_order` is an **unstable**
 Rust API for priority-aware, insertion-stable topological ordering. Ray's DAG

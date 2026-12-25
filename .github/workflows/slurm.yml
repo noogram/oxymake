@@ -73,6 +73,11 @@ jobs:
           ./ox --version
           echo "OX=$RUNNER_TEMP/release/ox" >> "$GITHUB_ENV"
 
+      - name: Install uv, for the environment step of the scenario
+        run: |
+          pipx install uv==0.12.0
+          uv --version
+
       - name: Bring up a one-node cluster
         run: tests/slurm-ci/cluster-up.sh
 
@@ -81,6 +86,7 @@ jobs:
         env:
           OX_CI_WORK: ${{ runner.temp }}/ox-slurm
           OX_CI_REQUIRE_REST: "yes"
+          OX_CI_REQUIRE_UV: "yes"
 
       - name: SLURM logs
         if: failure()
