@@ -89,8 +89,9 @@ file after the project.
 A value that does not end in `.yaml` or `.yml` is an environment that must
 already exist: its name, or its path when it is one (`/work/envs/ml`), which is
 how a site with a small home directory usually names one. conda refuses a
-*name* containing a separator, so a value with a `/` is passed as a path. Before a SLURM run `ox run` checks that it does, on
-the submitting host; a local run leaves that to `conda run`.
+*name* containing a separator, so a value with a `/` is passed as a path.
+Before a SLURM run `ox run` checks on the submitting host that the environment
+exists; a local run leaves that to `conda run`.
 
 ### Docker / OCI Containers
 

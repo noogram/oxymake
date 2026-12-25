@@ -431,16 +431,6 @@ fn resolve_job_environment(
     resolve_environment(command, environment, shell)
 }
 
-/// Resolve `InMemory` inputs to temporary files for call-mode execution.
-///
-/// When a call-mode job has `OutputRef::InMemory` inputs, the data must be
-/// materialized to temp files so the generated Python wrapper can read it.
-/// Returns `Some(cloned_job)` with InMemory inputs replaced by File refs,
-/// or `None` if no InMemory inputs exist (no modification needed).
-/// Build the command argv for spawning a warm worker process.
-///
-/// For `uv` environments, produces `["uv", "run", ..., "python3", "script.py"]`.
-/// For no environment, just `["python3", "script.py"]`.
 /// The key a warm worker is pooled under: one per environment, and two
 /// environments that differ in any way get two keys.
 ///
@@ -476,6 +466,10 @@ fn warm_env_key(environment: Option<&EnvSpec>) -> String {
     }
 }
 
+/// Build the command argv for spawning a warm worker process.
+///
+/// For `uv` environments, produces `["uv", "run", ..., "python3", "script.py"]`.
+/// For no environment, just `["python3", "script.py"]`.
 fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<String> {
     use ox_core::model::EnvSpec;
     let script = script_path.display().to_string();
@@ -534,6 +528,9 @@ fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<Str
 /// - `OutputRef::InMemory` — data keyed by type_hint in the memory map
 /// - `OutputRef::File` where the file doesn't exist on disk but data is
 ///   available in the memory map (Stage 2: upstream kept data in memory)
+///
+/// Returns the job with these inputs replaced by files, or `None` when it has
+/// none.
 async fn resolve_memory_inputs(
     job: &ConcreteJob,
     work_dir: &std::path::Path,

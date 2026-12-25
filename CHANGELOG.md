@@ -7,21 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- **`ox history` says how many GPU and CPU hours a run used.** `sacct` is now
-  asked for `AllocTRES` and `TotalCPU`, so each SLURM job records the CPUs, the
-  GPUs and the site's billing unit it was allocated, and how long it held them.
-  `ox history --json` reports `cpu_hours`, `gpu_hours`, `billing_hours` and
-  `hours_unknown` for a run, `ox history --run-id ID --json` the same three
-  hours for each job, and the text output adds one `used:` line under a run
-  that has any. A figure the source does not report is `null`, never zero, and
-  a site's own accounting remains the reference: CPU hours follow the unit the
-  site counts in, threads on a site with simultaneous multithreading and cores
-  elsewhere. Jobs a time limit or a cancellation stopped count their hours like
-  any other, and `ox status` now reads the accounting of a job `ox cancel`
-  stopped, which fills in the node it ran on as well (#74).
-
 ### Breaking changes
 
 - **A rule's resources now override `[executor.slurm] extra_flags`.**
@@ -58,7 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
-
 - **A SLURM job script no longer loads a module for the tool of an
   environment.** `module load conda || true` and `module load uv || true` are
   gone from the generated script. A site that provides `conda`, `uv`,
@@ -83,9 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared `docker = "…"` used to be submitted, write `WARNING: Docker executor
   on SLURM — using apptainer exec <image> instead` in its own log, and then run
   outside the image: the script set a variable nothing read. `ox run --executor
-  slurm` now stops before the first `sbatch` and names the rule. An `apptainer` value that is a URI (`docker://…`) is refused
-  the same way: pull the image to a file first. Both remain legal for the
-  local executor and for a rule with `executor = "local"` (#73).
+  slurm` now stops before the first `sbatch` and names the rule. An `apptainer`
+  value that is a URI (`docker://…`) is refused the same way: pull the image to
+  a file first. Both remain legal for the local executor and for a rule with
+  `executor = "local"` (#73).
 
 ### Added
 
@@ -96,8 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   happens there, once per distinct environment of the jobs about to be
   submitted — `uv run -- true` for a project, `uv run --with-requirements F --
   true` for a requirements file, `conda env update --prune` for a `conda`
-  file, `conda run -n NAME -- true` for a `conda` name, `nix develop EXPR -c
-  true`, the existence of what an `apptainer` image names — and the job script
+  file, `conda run … -- true` for a `conda` environment that must already
+  exist, given by name or by path, `nix develop EXPR -c true`, the existence of
+  what an `apptainer` image names — and the job script
   then runs the command inside the environment with nothing left to resolve
   (`uv run --no-sync --offline`, `uv run --no-sync --offline
   --with-requirements`, `nix develop --offline`, `apptainer exec`, or
@@ -106,11 +92,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beginning with `UV_`, `CONDA_`, `NIX_`, `APPTAINER_`, `SINGULARITY_` or
   `XDG_` — are given to the preparation too, so that a `UV_CACHE_DIR` naming a
   directory the nodes can read is the cache the job then reads from; two jobs
-  share one preparation when their environment and those variables agree. A failure stops the
-  run before the first `sbatch` and names the rule, the environment and the
-  command; `ox run` prints one line per environment it prepares. A run whose
-  jobs are all cache hits prepares nothing (#73).
-
+  share one preparation when their environment and those variables agree. A
+  failure stops the run before the first `sbatch` and names the rule, the
+  environment and the command; `ox run` prints one line per environment it
+  prepares. A run whose jobs are all cache hits prepares nothing (#73).
+- **`ox history` says how many GPU and CPU hours a run used.** `sacct` is now
+  asked for `AllocTRES` and `TotalCPU`, so each SLURM job records the CPUs, the
+  GPUs and the site's billing unit it was allocated, and how long it held them.
+  `ox history --json` reports `cpu_hours`, `gpu_hours`, `billing_hours` and
+  `hours_unknown` for a run, `ox history --run-id ID --json` the same three
+  hours for each job, and the text output adds one `used:` line under a run
+  that has any. A figure the source does not report is `null`, never zero, and
+  a site's own accounting remains the reference: CPU hours follow the unit the
+  site counts in, threads on a site with simultaneous multithreading and cores
+  elsewhere. Jobs a time limit or a cancellation stopped count their hours like
+  any other, and `ox status` now reads the accounting of a job `ox cancel`
+  stopped, which fills in the node it ran on as well (#74).
 - **A project on a shared filesystem is supported.** `state.db` and `cache.db`
   read the kind of filesystem they are on and take SQLite's rollback journal
   on a network one (NFS, Lustre, GPFS, CIFS/SMB, BeeGFS, CephFS, AFS, PanFS,
@@ -199,10 +196,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A job that SLURM completed is recorded in the cache, so the next run skips it
   instead of recomputing it. The entry is written only when the job's
   definition is still the one submitted, its inputs have not changed since it
-  started, its outputs are still those it left. `ox run --follow` records it as the job
-  ends; a
-  detached run's jobs are recorded by the next `ox run`. `ox status` never
-  writes to the cache (#67).
+  started and its outputs are still those it left. `ox run --follow` records it
+  as the job ends; a detached run's jobs are recorded by the next `ox run`.
+  `ox status` never writes to the cache (#67).
 - `ox run --executor slurm` adopts the jobs an earlier run left with SLURM
   rather than submitting them again, and makes the new jobs that need them
   depend on them. With `--json`, `run_submitted` counts them as
@@ -311,10 +307,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cached.** The job script wrapped nothing but `conda`, so the command ran
   outside the declared environment — or the job tried to install packages from
   a node with no network. The script now enters the environment, and these jobs
-  are cached like any other. A `conda` value naming
-  a YAML file used to be activated as if it were an environment name, which
-  fails; the environment the file describes is now created before submission
-  and activated by its own name (#73).
+  are cached like any other. A `conda` value naming a YAML file used to be
+  activated as if it were an environment name, which fails; the environment the
+  file describes is now created before submission and activated by its own name
+  (#73).
 - `ox status` reads SLURM whatever `staging_dir` is set to, and shows a job as
   running or as queued with its SLURM job ID. It used to leave every job of a
   detached run `pending` for ever, whatever the cluster said (#68).

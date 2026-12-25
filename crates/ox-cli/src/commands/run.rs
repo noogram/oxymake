@@ -629,9 +629,6 @@ fn job_spec_parts(job: &ConcreteJob) -> (String, Option<String>, Option<String>,
     )
 }
 
-/// Identity of what a job computes, the content of its inputs aside. A job
-/// submitted earlier with the same definition computes the same thing from the
-/// same inputs.
 /// Whether this host prepares the environment of `job` before the run.
 ///
 /// A job that goes to SLURM runs on a compute node, and the nodes of many
@@ -656,6 +653,9 @@ fn prepared_here(job: &ConcreteJob, executor: &str) -> bool {
         )
 }
 
+/// Identity of what a job computes, the content of its inputs aside. A job
+/// submitted earlier with the same definition computes the same thing from the
+/// same inputs.
 pub(super) fn job_definition(job: &ConcreteJob) -> String {
     let (_, _, _, job_spec_hash) = job_spec_parts(job);
     let mut hasher = blake3::Hasher::new();

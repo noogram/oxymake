@@ -443,8 +443,9 @@ Key points:
 - **The command runs in a subshell, in the background**, and the script waits
   for it. A `trap`, an `exec` or an `exit` inside the command therefore cannot
   end the script before it has recorded the outputs, and a signal sent to the
-  batch shell alone is forwarded to the command at once. The command's exit
-  code is kept in `$ox_status` and is the script's own.
+  batch shell alone is forwarded to that subshell at once, which is not always
+  the program ([Signals](#signals)). The command's exit code is kept in
+  `$ox_status` and is the script's own.
 - **The definition line is last**, after `exit`, so it is never executed. A
   later `ox run` reads it to tell whether a job in flight is still the job it
   would submit.
@@ -916,10 +917,9 @@ set -u
 ```
 
 conda is the one environment that is entered rather than wrapped around: the
-command then runs in the script's own shell, with nothing between the
-scheduler's signals and the program. `set -u` is off around the activation
-because `conda activate` sources the activation scripts of the installed
-packages, and some of them read variables that are not set.
+command then runs in the script's own shell. `set -u` is off around the
+activation because `conda activate` sources the activation scripts of the
+installed packages, and some of them read variables that are not set.
 
 A `conda` value that ends in `.yaml` or `.yml` names a file describing the
 environment. The preparation creates or updates an environment named after the
@@ -945,22 +945,24 @@ apptainer pull pytorch.sif docker://pytorch/pytorch:latest
 run locally by a rule-level `executor = "local"`, and by `ox run --executor
 local`.
 
-### Signals through a wrapper
+### Signals
 
-`ox` sends a job's grace signal to the command (see
-[Submit, disconnect, resume](#submit-disconnect-resume)). A wrapper sits
-between the two, so it has to pass the signal on.
+`scancel --batch --signal=USR1 <id>`, or `--signal=B:USR1@300` in
+`extra_flags`, sends a signal to the batch shell alone, for instance to ask a
+program for a checkpoint before the time limit. The script forwards it to the
+shell that runs the command. With `cd x && python train.py`, with two lines or
+with `bash train.sh`, that shell ends and the program is not told. So let the
+program take the shell's place, with `exec python train.py` as the last line of
+the command, or handle the signal in the command with `trap`.
 
-| Wrapper | Passes a signal to the command |
+An environment does not change that, provided its wrapper passes the signal on:
+
+| Environment | Between the script and the command |
 |---|---|
-| none, and `conda` | yes — the command runs in the script's own shell |
-| `uv run` 0.12.0 | yes, measured for `USR1` and `TERM` |
-| `apptainer exec` | undocumented: its manual page says nothing about signals |
-| `nix develop -c` | no guarantee; not measured |
-
-So a rule that checkpoints on `USR1` should declare `conda` or `uv`. Entering
-the container in the command itself (`shell = "apptainer exec img.sif …"`)
-changes nothing: the same wrapper is still between `ox` and the program.
+| none, `conda` | nothing |
+| `nix` | nothing: `nix develop -c` replaces itself with the command (read in its source) |
+| `uv` | `uv run`, which passes `USR1` and `TERM` on (measured with 0.12.0) |
+| `apptainer` | `apptainer exec`, which passes signals on when it has no terminal, as in a batch job (read in its source, not measured) |
 
 
 ## Shared Filesystem Constraint
