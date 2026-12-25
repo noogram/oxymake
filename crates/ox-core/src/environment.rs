@@ -8,6 +8,7 @@
 //! made ready before submission, by [`preparation`] (#73).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -113,18 +114,17 @@ fn uv_project(project: Option<&String>) -> String {
 /// and only for a rule that names a container.
 pub fn container_command() -> &'static str {
     static FOUND: OnceLock<&'static str> = OnceLock::new();
-    FOUND.get_or_init(|| {
-        fn on_path(program: &str) -> bool {
-            std::env::var_os("PATH").is_some_and(|path| {
-                std::env::split_paths(&path).any(|dir| dir.join(program).exists())
-            })
-        }
-        if !on_path("apptainer") && on_path("singularity") {
-            "singularity"
-        } else {
-            "apptainer"
-        }
-    })
+    FOUND.get_or_init(|| container_command_in(&std::env::var_os("PATH").unwrap_or_default()))
+}
+
+/// The container runner the directories of `path` have.
+fn container_command_in(path: &OsStr) -> &'static str {
+    let has = |program: &str| std::env::split_paths(path).any(|dir| dir.join(program).exists());
+    if !has("apptainer") && has("singularity") {
+        "singularity"
+    } else {
+        "apptainer"
+    }
 }
 
 /// How to wrap a command in the environment its rule declares.
@@ -707,6 +707,75 @@ mod tests {
         assert!(
             wrapped.command.starts_with("singularity exec "),
             "{wrapped:?}"
+        );
+    }
+
+    /// Where both names are there, or neither, the command is `apptainer`.
+    #[test]
+    fn the_container_runner_is_the_one_the_path_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().as_os_str();
+        assert_eq!(container_command_in(path), "apptainer");
+        std::fs::write(dir.path().join("singularity"), "").unwrap();
+        assert_eq!(container_command_in(path), "singularity");
+        std::fs::write(dir.path().join("apptainer"), "").unwrap();
+        assert_eq!(container_command_in(path), "apptainer");
+
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        assert_eq!(container_command(), container_command_in(&own));
+    }
+
+    /// `ox run` says what it prepares, and what it refuses, in these words.
+    #[test]
+    fn messages_name_the_environment_the_rule_declares() {
+        for (env, expected) in [
+            (EnvSpec::System, "the system environment"),
+            (uv(None, Some("req.txt")), "the uv requirements of req.txt"),
+            (
+                uv(Some("env/pyproject.toml"), None),
+                "the uv project of env/pyproject.toml",
+            ),
+            (uv(None, None), "the uv project"),
+            (
+                EnvSpec::Conda {
+                    env: "ml.yaml".into(),
+                },
+                "the conda environment of ml.yaml",
+            ),
+            (
+                EnvSpec::Conda { env: "ml".into() },
+                "the conda environment ml",
+            ),
+            (
+                EnvSpec::Docker {
+                    image: "python:3.12".into(),
+                },
+                "the Docker image python:3.12",
+            ),
+            (
+                EnvSpec::Nix {
+                    expr: ".#dev".into(),
+                },
+                "the nix environment .#dev",
+            ),
+            (
+                EnvSpec::Apptainer {
+                    image: "img.sif".into(),
+                },
+                "the Apptainer image img.sif",
+            ),
+        ] {
+            assert_eq!(label(&env), expected);
+        }
+
+        let docker = EnvSpec::Docker {
+            image: "python:3.12".into(),
+        };
+        let refused = wrap("work", Some(&docker), &offline(SHELL)).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "docker = \"python:3.12\": a Docker daemon is not there to run it on a compute node; \
+             use apptainer = \"<image>.sif\" instead"
         );
     }
 
