@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use ox_core::filesystem::{JournalMode, NetworkFilesystem, SqliteFailure};
 use ox_core::model::{ContentHash, PlatformScope};
 use ox_core::output_visibility::output_exists;
 
@@ -93,6 +94,9 @@ impl CacheHitStatus {
 /// any existing `manifest.json` is migrated automatically.
 pub struct CacheStore {
     conn: Connection,
+    /// The journal the database is actually on; a conversion out of WAL
+    /// that another process blocked leaves it in WAL.
+    journal_mode: JournalMode,
     /// Kept for legacy migration detection.
     cache_dir: PathBuf,
     /// How output files are validated against cache entries.
@@ -101,25 +105,98 @@ pub struct CacheStore {
     input_memo: HashMap<PathBuf, ContentHash>,
 }
 
-/// `PRAGMA journal_mode=wal`, retried for up to ~30 s while another
-/// connection holds the lock the switch needs (SQLITE_BUSY / SQLITE_LOCKED
-/// are not routed through `busy_timeout` for this pragma).
-fn set_wal_journal_mode(conn: &Connection) -> Result<(), CacheError> {
+/// Which journal `conn` is on now.
+fn current_journal_mode(conn: &Connection) -> Option<JournalMode> {
+    let value: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .ok()?;
+    JournalMode::from_pragma(&value)
+}
+
+/// Put `conn` on `wanted`, and report the journal it ended up on.
+///
+/// The switch needs an exclusive lock that SQLite does not route through
+/// `busy_timeout`. Going to WAL waits ~30 s for a peer that is creating the
+/// same fresh database; coming out of WAL does not wait at all, because
+/// whoever holds the lock is a process using the cache and a reading
+/// command must not stop for it. The database then stays in WAL, with one
+/// warning, and the next opening tries again.
+fn set_journal_mode(
+    conn: &Connection,
+    wanted: JournalMode,
+    path: &Path,
+    fs: Option<&NetworkFilesystem>,
+) -> Result<JournalMode, CacheError> {
+    if current_journal_mode(conn) == Some(wanted) {
+        return Ok(wanted);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match conn.pragma_update(None, "journal_mode", "wal") {
-            Ok(()) => return Ok(()),
+        match conn.pragma_update(None, "journal_mode", wanted.pragma_value()) {
+            Ok(()) => return Ok(wanted),
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if matches!(
                     err.code,
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
+                ) =>
             {
+                if wanted == JournalMode::Rollback {
+                    ox_core::filesystem::warn_once(
+                        &ox_core::filesystem::wal_conversion_blocked_warning(fs, path),
+                    );
+                    return Ok(JournalMode::Wal);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(sqlite_error(
+                        "sqlite pragma",
+                        rusqlite::Error::SqliteFailure(err, None),
+                        path,
+                        fs,
+                    ));
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(e) => return Err(CacheError::Manifest(format!("sqlite pragma: {e}"))),
+            Err(e) => return Err(sqlite_error("sqlite pragma", e, path, fs)),
         }
     }
+}
+
+/// How `err` reads to the filesystem layer.
+fn failure_kind(err: &rusqlite::Error) -> SqliteFailure {
+    let rusqlite::Error::SqliteFailure(err, _) = err else {
+        return SqliteFailure::Other;
+    };
+    match err.code {
+        rusqlite::ErrorCode::SystemIoFailure => SqliteFailure::Io,
+        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+            SqliteFailure::Busy
+        }
+        _ => SqliteFailure::Other,
+    }
+}
+
+/// Turn a SQLite failure into the message an operator can act on: a
+/// filesystem that serves no file lock answers SQLite with an I/O error,
+/// which on its own says nothing about the mount option to ask for.
+fn sqlite_error(
+    context: &str,
+    err: rusqlite::Error,
+    path: &Path,
+    fs: Option<&NetworkFilesystem>,
+) -> CacheError {
+    if let Some(fs) = fs
+        && ox_core::filesystem::is_missing_lock_failure(fs, failure_kind(&err))
+    {
+        return CacheError::NoFileLocks {
+            message: ox_core::filesystem::lock_failure_message(
+                fs,
+                path,
+                ox_core::filesystem::LockKind::Fcntl,
+            ),
+            source: err,
+        };
+    }
+    CacheError::Manifest(format!("{context}: {err}"))
 }
 
 /// Add cache-entry provenance columns introduced after the original SQLite
@@ -183,8 +260,10 @@ impl CacheStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|e| CacheError::Manifest(format!("sqlite read-only open: {e}")))?;
+        let journal_mode = current_journal_mode(&conn).unwrap_or(JournalMode::Wal);
         Ok(Self {
             conn,
+            journal_mode,
             cache_dir,
             validation,
             input_memo: HashMap::new(),
@@ -197,21 +276,33 @@ impl CacheStore {
         std::fs::create_dir_all(&cache_dir)?;
         let db_path = cache_dir.join("cache.db");
 
+        // WAL shares memory between the processes that open the database,
+        // which a network filesystem does not provide between hosts, so a
+        // cache on one takes the rollback journal instead.
+        let fs = ox_core::filesystem::network_filesystem(&db_path);
+        let wanted = ox_core::filesystem::journal_override()?
+            .unwrap_or_else(|| ox_core::filesystem::journal_for_filesystem(fs.as_ref()));
+
         let mut conn = Connection::open(&db_path)
-            .map_err(|e| CacheError::Manifest(format!("sqlite open: {e}")))?;
+            .map_err(|e| sqlite_error("sqlite open", e, &db_path, fs.as_ref()))?;
 
         // Wait for a peer's lock instead of failing: two `ox run` starting
-        // together in a fresh directory otherwise race the WAL switch and
-        // the schema creation below, and the loser reports the manifest
+        // together in a fresh directory otherwise race the journal switch
+        // and the schema creation below, and the loser reports the manifest
         // as "corrupted: database is locked".
         conn.busy_timeout(std::time::Duration::from_secs(30))
-            .map_err(|e| CacheError::Manifest(format!("sqlite busy_timeout: {e}")))?;
+            .map_err(|e| sqlite_error("sqlite busy_timeout", e, &db_path, fs.as_ref()))?;
 
-        // WAL mode for concurrent reads + single-writer performance.
-        // Switching the journal mode needs an exclusive lock and SQLite does
-        // not run the busy handler for it, so retry while a peer that is
-        // opening the same fresh manifest holds the file.
-        set_wal_journal_mode(&conn)?;
+        let journal_mode = set_journal_mode(&conn, wanted, &db_path, fs.as_ref())?;
+        if let Some(fs) = fs.as_ref() {
+            // Locks that stop at the node keep two processes of this host
+            // apart and nothing else, so only one host may use the project.
+            ox_core::filesystem::warn_if_node_local(
+                fs,
+                &db_path,
+                ox_core::filesystem::LockKind::Fcntl,
+            );
+        }
 
         // NOTE: The `mtime_secs` column now stores nanoseconds (not seconds)
         // for sub-second precision. The column name is kept for backward
@@ -255,12 +346,22 @@ impl CacheStore {
 
         let mut store = Self {
             conn,
+            journal_mode,
             cache_dir,
             validation,
             input_memo: HashMap::new(),
         };
         store.migrate_json_if_needed()?;
         Ok(store)
+    }
+
+    /// The journal this connection is on.
+    ///
+    /// Not always the one the filesystem asks for: a conversion out of WAL
+    /// that another process blocked leaves the database in WAL until the
+    /// next opening.
+    pub fn journal_mode(&self) -> JournalMode {
+        self.journal_mode
     }
 
     /// Migrate a legacy `manifest.json` into SQLite if it exists.

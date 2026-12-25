@@ -58,6 +58,21 @@ pub enum StateError {
     /// name, or the gate is no longer pending).
     #[error("gate error: {0}")]
     Gate(String),
+
+    /// `OX_SQLITE_JOURNAL` held something that is not a journal mode.
+    #[error(transparent)]
+    Journal(#[from] ox_core::filesystem::JournalOverrideError),
+
+    /// The filesystem the database is on serves no file lock, so SQLite
+    /// cannot keep two `ox` processes apart on it. The message names the
+    /// filesystem, the path and the mount option to ask for.
+    #[error("{message} (underlying error: {source})")]
+    NoFileLocks {
+        /// What the operator has to change, in words.
+        message: String,
+        /// The SQLite failure that revealed it.
+        source: rusqlite::Error,
+    },
 }
 
 impl StateError {
