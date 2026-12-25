@@ -2841,7 +2841,8 @@ poll_interval = 15
             assert!(error.contains(replacement), "{key}: {error}");
         }
         // The table that replaces `max_submit` is itself a key of the schema.
-        let toml = "format_version = \"2\"\nox_version = \">=0.7.0\"\n\n                    [executor.slurm.job_array]\nenabled = true\nmax_concurrent = 2\n";
+        let toml = "format_version = \"2\"\nox_version = \">=0.7.0\"\n\n\
+                    [executor.slurm.job_array]\nenabled = true\nmax_concurrent = 2\n";
         assert!(parse_workflow(toml, Path::new("test.toml")).is_ok());
     }
 
@@ -2855,8 +2856,8 @@ poll_interval = 15
         let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
         let said = wf.warnings.join("\n");
         for (key, replacement) in REPLACED_SLURM_KEYS {
-            assert!(said.contains(key), "{key}: {said}");
-            assert!(said.contains(replacement), "{key}: {said}");
+            let warning = format!("[executor.slurm] {key} is not read; use {replacement} instead");
+            assert!(said.contains(&warning), "{key}: {said}");
         }
         // None of them reaches the executor.
         let slurm = wf.executor_config.slurm.unwrap();
