@@ -37,6 +37,17 @@ impl SubmitLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
+        // `File::lock` takes an `flock` lock, which a network filesystem may
+        // serve for this host only, or not at all. The mount options say
+        // which, and the operator can act on an option name.
+        let fs = ox_core::filesystem::network_filesystem(&path);
+        if let Some(fs) = fs.as_ref() {
+            ox_core::filesystem::warn_if_node_local(
+                fs,
+                &path,
+                ox_core::filesystem::LockKind::Flock,
+            );
+        }
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -47,12 +58,18 @@ impl SubmitLock {
             // Without a lock nothing keeps two submissions apart, so refuse
             // rather than submit a graph a second process may submit again.
             Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "nothing was submitted: {} cannot be locked, so two 'ox' processes could submit the same jobs at once",
+                let what = match fs.as_ref() {
+                    Some(fs) => ox_core::filesystem::lock_failure_message(
+                        fs,
+                        &path,
+                        ox_core::filesystem::LockKind::Flock,
+                    ),
+                    None => format!(
+                        "{} cannot be locked, so two 'ox' processes could submit the same jobs at once",
                         path.display()
-                    )
-                });
+                    ),
+                };
+                return Err(e).with_context(|| format!("nothing was submitted: {what}"));
             }
         }
         Ok(Self { _file: file })

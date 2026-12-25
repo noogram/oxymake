@@ -2463,6 +2463,17 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             state_db_path.display()
         );
     }
+    // Say which journal the databases are on, when it is not the usual one.
+    // Only `ox run`: a reading command says nothing, so that `ox status`
+    // during a run stays one screen of state.
+    if let Some(ref db) = state_db
+        && let Some(line) = ox_core::filesystem::journal_notice(
+            db.journal_mode(),
+            ox_core::filesystem::network_filesystem(&state_db_path).as_ref(),
+        )
+    {
+        println!("{line}");
+    }
     // Resolved once here and reused for the session row and for every
     // job_history row: the audit trail has to say which machine ran the
     // job, and both sites used to write the literal "localhost" (#12).
