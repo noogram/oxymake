@@ -256,7 +256,7 @@ task fusion) before submission.
 ### Phase 1: Core executor (CLI mode) — Complete
 - `SlurmExecutor` implementing full `Executor` trait
 - CLI wrappers: `sbatch --parsable`, `sacct --parsable2`, `squeue`, `scancel`
-- Resource mapping (`resource_mapper.rs`)
+- Resource mapping (`job_options.rs`)
 - Adaptive polling with backoff (5s → 60s)
 - Failed node exclusion via `--exclude`
 - Job script generation (`job_script.rs`) with environment support

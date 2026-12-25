@@ -155,7 +155,7 @@ bump and a `CHANGELOG.md` entry:
 - `[gate.<name>]` — `after`, `before`, `message`.
 - `[profile.<name>]` — flag-overrides documented in the book.
 - `[environment]` (global) — `uv`, `conda`, `docker`, `nix`, `apptainer`.
-- `[executor.slurm]` — fields documented in `docs/book/src/concepts/slurm-integration.md`.
+- `[executor.slurm]` — fields documented in `docs/book/src/concepts/slurm-integration.md`, `omit_flags` among them.
 
 ### Unstable
 

@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A rule can choose its SLURM account, node feature and threading: `account`,
+  `constraint` and `hint` join the keys a rule's `resources` accepts, with the
+  same precedence as `partition` and `qos` — the rule overrides
+  `[executor.slurm]`. `hint` accepts only `"nomultithread"`, the one hint
+  `slurmrestd` can be given. A workflow can therefore prepare data on CPU nodes
+  and train on GPU nodes of a named generation, charged to different accounts
+  (#70).
+- A rule's resources now reach SLURM through `slurmrestd` as well. A job is
+  submitted with one option list, computed once from the configuration and then
+  the rule; the job script writes it as `#SBATCH` directives and a REST request
+  fills `cpus_per_task`, `memory_per_node`, `memory_per_cpu`, `time_limit`,
+  `tasks`, `tasks_per_node`, `nodes`, `constraints`, `account`,
+  `threads_per_core`, `tres_per_job` and `tres_per_node` from the same values.
+  Until now a REST submission carried only the partition, account and QoS of
+  `[executor.slurm]`, and every job ran with the partition's defaults (#70).
+- `ox run --executor slurm` names, once per rule and per key, every key of a
+  rule's `resources` that the SLURM backend does not use, with or without
+  `--dry-run`. It is a warning, not an error: a named token such as `api_slots`
+  is a legitimate resource that a local run and `--resource-budget` still
+  count. A run that reaches `slurmrestd` also says, once, which `extra_flags`
+  entries it cannot send (#70).
+- `ox run --dry-run --executor slurm` shows the SLURM options of each job, as a
+  `slurm:` line in the text output and as `slurm_options` in the `dry_run_job`
+  event of `--json` (#70).
+- `omit_flags` in `[executor.slurm]`: SLURM options this site refuses, never
+  sent on either path. For instance Jean Zay rejects `--mem` and
+  `--mem-per-cpu`, where memory follows the cores, so
+  `omit_flags = ["--mem", "--mem-per-cpu"]` lets a graph that declares its
+  memory run there; the rule keeps the value for a local run and for
+  `--resource-budget`. Each entry is one long option name with no value, and
+  anything else is an error when the Oxymakefile is read. Dropping an option
+  this way is silent and `--dry-run` does not show it (#70).
+- A SLURM run (`ox run --executor slurm`) refuses a resource value it cannot
+  turn into an option before submitting anything, instead of dropping it: a
+  memory size or time limit it cannot read, a `hint` other than
+  `"nomultithread"`, or a value holding a line break (#70).
 - A SLURM run can be submitted, left, and resumed. `ox run --executor slurm`
   returns once the jobs are with the cluster, and nothing has to stay alive on
   the login node. `ox status`, `ox cancel` and the next `ox run` each ask SLURM
@@ -44,6 +80,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A rule's resources now override `extra_flags`.** `extra_flags` is
+  configuration, and it used to be written last in the job script, so `sbatch`
+  kept it and it beat the rule. Whichever of its entries name an option a rule
+  can set — whatever the spelling, `-C x`, `-Cx`, `--constraint x` or
+  `--constraint=x` — now apply at configuration precedence, and the rule wins.
+  An entry that names no such option, `--exclusive` for example, is unchanged:
+  the script still carries it verbatim (#70).
+- A SLURM `--time` directive is written from the limit in whole minutes
+  (`01:30:00` for `time = "90"`), and seconds round up rather than down. SLURM's
+  own limit counts whole minutes, so a job keeps at least the time it asked for
+  (#70).
+- `resource_mapper` is gone from `ox-exec-slurm` (unstable); `job_options`
+  replaces it, and computes one option list per job for both submission paths.
+  `SlurmDirective` moved with it. `SubmitParams` and `ArraySubmitParams` carry
+  an `options` field, and `JobDescription` gained the fields listed above (#70).
 - `StateBackend::register_edges` (unstable) takes the jobs of the graph being
   registered as well as its edges, and replaces the edges into those jobs. An
   implementation keeps the insert and adds the delete; a caller passes the job

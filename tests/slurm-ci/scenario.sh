@@ -158,8 +158,10 @@ ox_state_for() {
     esac
 }
 
+# $3 is the extra_flags list, as TOML. Unset gives the constraint; an empty
+# string writes none, for a graph whose rules carry their own (#70).
 project() {
-    local dir=$1 rest=${2:-no}
+    local dir=$1 rest=${2:-no} flags=${3-"[\"--constraint=$FEATURE\"]"}
     mkdir -p "$dir"
     {
         echo 'format_version = "2"'
@@ -169,7 +171,7 @@ project() {
         echo "partition = \"$PARTITION\""
         echo "account = \"$ACCOUNT\""
         echo "staging_dir = \"$dir/.oxymake/runs\""
-        echo "extra_flags = [\"--constraint=$FEATURE\"]"
+        [ -n "$flags" ] && echo "extra_flags = $flags"
         if [ "$rest" = rest ]; then
             echo "api_url = \"$REST_URL\""
             # As the guide gives it: it prints SLURM_JWT=<token>.
@@ -234,15 +236,17 @@ echo "   time limit: job ${TIMEOUT_JOB:-none}; to forget: jobs ${late_boom:-none
 # =================================================================================
 say "detached submission: ox ends, ox status still reads SLURM"
 GRAPH=$WORK/graph
-project "$GRAPH"
-cat >> "$GRAPH/Oxymakefile.toml" <<'TOML'
+# No extra_flags: `gen` asks for the feature itself, so what sacct reports
+# below is the rule's own constraint (#70).
+project "$GRAPH" no ""
+cat >> "$GRAPH/Oxymakefile.toml" <<TOML
 [config]
 samples = ["a", "b", "c", "d"]
 
 [rule.gen]
 output = ["data/{sample}.csv"]
 wildcard_constraints = { sample = "a|b|c|d" }
-resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00", constraint = "$FEATURE" }
 shell = """
 mkdir -p data
 sleep 25
@@ -553,7 +557,8 @@ fi
 # 7. The same work through slurmrestd.
 # =================================================================================
 say "slurmrestd: submission, completion, cache, and a dependent of a failing job"
-rest_names="rest-submits rest-job-completes rest-dependent-cancelled rest-cache-on-the-second-run"
+rest_names="rest-submits rest-job-completes rest-dependent-cancelled rest-cache-on-the-second-run
+rest-resources-applied"
 if ! listening "$REST_PORT" && [ "${OX_CI_REQUIRE_REST:-no}" != yes ]; then
     for name in $rest_names; do
         skip "$name" "nothing listens on $REST_URL"
@@ -627,11 +632,36 @@ TOML
         ko rest-cache-on-the-second-run \
             "SLURM received $rest_again job(s) for work it had already finished"
     fi
-    # Known defect #70: a REST submission carries none of the rule's resources.
-    # Printed once against a real server, never asserted on.
-    if [ -n "$rbase_job" ]; then
-        echo "   #70 — the rule asked for 2 CPUs, 512 MB and 4 minutes; sacct reports:"
-        sacct -X -n -P -j "$rbase_job" -o JobIDRaw,AllocCPUS,ReqCPUS,ReqMem,Timelimit | sed 's/^/      /'
+    # #70: a REST submission carries the rule's resources. `rbase` asks for
+    # 2 CPUs, 512 MB and 4 minutes, and the configuration for the feature.
+    if [ -z "$rbase_job" ]; then
+        ko rest-resources-applied "nothing had been submitted through slurmrestd"
+    else
+        rest_asked=$(sacct -X -n -P -j "$rbase_job" -o ReqCPUS,ReqMem,Timelimit,Constraints)
+        echo "   job $rbase_job: ReqCPUS|ReqMem|Timelimit|Constraints = $rest_asked"
+        rest_wrong=""
+        case "$rest_asked" in
+            2'|'*) ;;
+            *) rest_wrong="CPUs" ;;
+        esac
+        case "$rest_asked" in
+            *'|'512M*) ;;
+            *) rest_wrong="$rest_wrong memory" ;;
+        esac
+        case "$rest_asked" in
+            *'|'00:04:00'|'*) ;;
+            *) rest_wrong="$rest_wrong time limit" ;;
+        esac
+        case "$rest_asked" in
+            *"$FEATURE"*) ;;
+            *) rest_wrong="$rest_wrong constraint" ;;
+        esac
+        if [ -z "$rest_wrong" ]; then
+            ok rest-resources-applied
+        else
+            ko rest-resources-applied \
+                "slurmrestd did not get the$rest_wrong the rule asked for: $rest_asked"
+        fi
     fi
 fi
 
