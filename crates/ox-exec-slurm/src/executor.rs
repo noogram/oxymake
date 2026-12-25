@@ -1159,7 +1159,7 @@ fn record_to_job_result(
         exit_code,
         duration: record.elapsed.unwrap_or_default(),
         peak_memory_bytes: record.peak_memory_bytes,
-        cpu_time: None,
+        cpu_time: record.cpu_time,
         log_path: Some(log_path),
         stderr_tail: failure.map(|f| format!("SLURM terminal state {}: {f}", record.state)),
     }
@@ -1226,6 +1226,8 @@ mod tests {
             node: "c1".into(),
             started_at: None,
             ended_at: None,
+            cpu_time: Some(Duration::from_millis(2_500)),
+            allocated: Default::default(),
         }
     }
 
