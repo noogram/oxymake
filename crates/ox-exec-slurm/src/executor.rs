@@ -34,8 +34,12 @@ pub struct SlurmConfig {
     pub poll_interval_min: Duration,
     /// Maximum polling interval for adaptive backoff.
     pub poll_interval_max: Duration,
-    /// Extra `sbatch` flags passed through verbatim.
+    /// Extra `sbatch` flags passed through verbatim. Configuration, so a
+    /// rule's resources override whichever of them name the same option.
     pub extra_flags: Vec<String>,
+    /// SLURM options never sent, on either path: long option names, for a
+    /// site that refuses them. Dropping an option this way is silent.
+    pub omit_flags: Vec<String>,
     /// SLURM QOS for job submissions.
     pub qos: Option<String>,
     /// Job array configuration for wildcard-expanded rules.
@@ -59,6 +63,7 @@ impl Default for SlurmConfig {
             poll_interval_min: Duration::from_secs(5),
             poll_interval_max: Duration::from_secs(60),
             extra_flags: vec![],
+            omit_flags: vec![],
             qos: None,
             job_array: JobArrayConfig::default(),
             api_url: None,
@@ -361,6 +366,7 @@ impl SlurmExecutor {
                 working_dir: &ctx.project_dir.display().to_string(),
                 array_spec: &array_flag,
                 env_vars: &std::collections::HashMap::new(),
+                options: &job_script::options(&spec.jobs[0], &self.config)?,
             });
             client.submit_job(&request).await?
         } else {
@@ -591,6 +597,7 @@ impl Executor for SlurmExecutor {
                 excluded_nodes: &excluded,
                 working_dir: &ctx.project_dir.display().to_string(),
                 env_vars: &std::collections::HashMap::new(),
+                options: &job_script::options(job, &self.config)?,
             });
             client.submit_job(&request).await?
         } else {
@@ -864,6 +871,7 @@ impl Executor for SlurmExecutor {
                     excluded_nodes: &excluded,
                     working_dir: &ctx.project_dir.display().to_string(),
                     env_vars: &std::collections::HashMap::new(),
+                    options: &job_script::options(job, &self.config)?,
                 });
                 client.submit_job_with_deps(request, &dep_slurm_ids).await?
             } else {

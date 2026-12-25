@@ -26,9 +26,9 @@
 pub mod error;
 pub mod executor;
 pub mod job_array;
+pub mod job_options;
 pub mod job_script;
 pub mod job_trace;
-pub mod resource_mapper;
 pub mod slurm_cli;
 pub mod slurm_rest;
 pub mod status_parser;
@@ -36,4 +36,5 @@ pub mod status_parser;
 pub use error::SlurmError;
 pub use executor::{SlurmConfig, SlurmExecutor, Submission, SubmissionContext};
 pub use job_array::{JobArrayConfig, JobArraySpec};
+pub use job_options::{ComputedOptions, JobOptions};
 pub use slurm_rest::SlurmRestClient;

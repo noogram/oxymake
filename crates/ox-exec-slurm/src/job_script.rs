@@ -7,7 +7,8 @@ use ox_core::model::{ConcreteJob, EnvSpec, ExecutionBlock};
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
 use crate::job_array::{ArrayTaskParams, JobArraySpec};
-use crate::{job_trace, resource_mapper};
+use crate::job_options::{self, JobOptions};
+use crate::job_trace;
 
 /// Log file name of a job, standard output and error together. `job_id` is
 /// the SLURM job ID, or `%j` in a directive.
@@ -46,41 +47,17 @@ pub fn generate(
     // Without --error, SLURM writes standard error to the same file.
     let job_dir = staging_dir.join(job.id.as_str());
     let log_path = job_dir.join(log_name("%j")).display().to_string();
-    if log_path.contains(char::is_whitespace) {
-        write_directive(&mut script, "--output", &format!("\"{log_path}\""));
-    } else {
-        write_directive(&mut script, "--output", &log_path);
-    }
+    write_directive(&mut script, "--output", &log_path);
 
-    // Partition from config (overridable per-job via resources)
-    if let Some(ref partition) = config.partition {
-        write_directive(&mut script, "--partition", partition);
-    }
-
-    // Account
-    if let Some(ref account) = config.account {
-        write_directive(&mut script, "--account", account);
-    }
-
-    // QOS
-    if let Some(ref qos) = config.qos {
-        write_directive(&mut script, "--qos", qos);
-    }
-
-    // Resource directives from job resources
-    let directives = resource_mapper::map_resources(&job.resources, job.timeout)?;
-    for d in &directives {
-        script.push_str(&format!("{d}\n"));
+    // One option list per job, configuration then rule (#70). The REST path
+    // builds its request fields from the same list.
+    for flag in options(job, config)?.as_flags() {
+        script.push_str(&format!("#SBATCH {flag}\n"));
     }
 
     // Excluded nodes (failed in this run)
     if !excluded_nodes.is_empty() {
         write_directive(&mut script, "--exclude", &excluded_nodes.join(","));
-    }
-
-    // Extra flags from config
-    for flag in &config.extra_flags {
-        script.push_str(&format!("#SBATCH {flag}\n"));
     }
 
     script.push('\n');
@@ -187,9 +164,20 @@ fn collect_output_dirs(job: &ConcreteJob) -> Vec<String> {
     dirs.into_iter().collect()
 }
 
-/// Write a single `#SBATCH` directive.
+/// Write a single `#SBATCH` directive, with the value quoted so that
+/// `sbatch` reads it back unchanged (see [`job_options::quote`]).
 fn write_directive(script: &mut String, flag: &str, value: &str) {
-    script.push_str(&format!("#SBATCH {flag}={value}\n"));
+    script.push_str(&format!("#SBATCH {flag}={}\n", job_options::quote(value)));
+}
+
+/// The SLURM options of `job`: the one list both submission paths use.
+///
+/// # Errors
+///
+/// Whatever [`job_options::compute`] refuses: a conflict between two
+/// resources, a value it cannot read, or a `hint` `slurmrestd` cannot carry.
+pub fn options(job: &ConcreteJob, config: &SlurmConfig) -> Result<JobOptions, SlurmError> {
+    Ok(job_options::compute(&job.resources, job.timeout, config)?.options)
 }
 
 /// Resolve the job's `ExecutionBlock` into a shell command string.
@@ -263,31 +251,14 @@ pub fn generate_array(
     write_directive(&mut script, "--output", &out_path.display().to_string());
     write_directive(&mut script, "--error", &err_path.display().to_string());
 
-    // Partition, account, QOS from config
-    if let Some(ref partition) = config.partition {
-        write_directive(&mut script, "--partition", partition);
-    }
-    if let Some(ref account) = config.account {
-        write_directive(&mut script, "--account", account);
-    }
-    if let Some(ref qos) = config.qos {
-        write_directive(&mut script, "--qos", qos);
-    }
-
-    // Resource directives from template job
-    let directives = resource_mapper::map_resources(&template.resources, template.timeout)?;
-    for d in &directives {
-        script.push_str(&format!("{d}\n"));
+    // The same option list as a single job, from the template (#70).
+    for flag in options(template, config)?.as_flags() {
+        script.push_str(&format!("#SBATCH {flag}\n"));
     }
 
     // Excluded nodes
     if !excluded_nodes.is_empty() {
         write_directive(&mut script, "--exclude", &excluded_nodes.join(","));
-    }
-
-    // Extra flags from config
-    for flag in &config.extra_flags {
-        script.push_str(&format!("#SBATCH {flag}\n"));
     }
 
     script.push('\n');
@@ -478,6 +449,7 @@ mod tests {
             poll_interval_min: Duration::from_secs(5),
             poll_interval_max: Duration::from_secs(60),
             extra_flags: vec![],
+            omit_flags: vec![],
             qos: None,
             job_array: crate::job_array::JobArrayConfig::default(),
             api_url: None,
