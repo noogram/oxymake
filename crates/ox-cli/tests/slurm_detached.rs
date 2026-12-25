@@ -2472,6 +2472,10 @@ fn the_hours_of_a_cancelled_job_are_read_at_the_next_status() {
     let before = json(&fake.output(&["history", "--run-id", &run, "--json"]).stdout);
     assert_eq!(before["node"], Value::Null, "{before}");
     assert_eq!(before["gpu_hours"], Value::Null, "{before}");
+    // A job the scheduler answered for whose figures are missing is counted,
+    // so the run says how much of its bill it cannot account for.
+    let unread = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(unread["hours_unknown"].as_u64(), Some(1), "{unread}");
 
     fake.held_for(jobs["a"], 92);
     let asked = fake.calls("sacct").len();
@@ -2485,6 +2489,8 @@ fn the_hours_of_a_cancelled_job_are_read_at_the_next_status() {
         "{after}"
     );
     assert_eq!(after["cpu_time_ms"].as_u64(), Some(92_000), "{after}");
+    let totals = json(&fake.output(&["history", "--json"]).stdout);
+    assert_eq!(totals["hours_unknown"].as_u64(), Some(0), "{totals}");
     // The state the cancellation recorded is not re-decided.
     assert_eq!(fake.statuses()["a"], "cancelled");
     assert_eq!(after["exit_code"], Value::Null, "{after}");
