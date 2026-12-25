@@ -121,7 +121,7 @@ impl std::fmt::Debug for SubmissionContext {
 /// What one question to SLURM answered about one job.
 enum Seen {
     /// SLURM answered for the job.
-    Known(slurm_cli::SacctRecord),
+    Known(Box<slurm_cli::SacctRecord>),
     /// The question succeeded and named neither the job nor its end. The
     /// count is how many rounds in a row have been like that.
     Absent(u32),
@@ -163,7 +163,7 @@ impl Round {
             return Seen::Unavailable;
         };
         match answer.get(&slurm_job_id) {
-            Some(record) => Seen::Known(record.clone()),
+            Some(record) => Seen::Known(Box::new(record.clone())),
             None => Seen::Absent(self.absent.get(&slurm_job_id).copied().unwrap_or_default()),
         }
     }
@@ -1209,10 +1209,12 @@ mod tests {
             peak_memory_bytes: Some(1024),
             elapsed: Some(Duration::from_secs(3)),
             node: "c1".into(),
+            first_started_at: None,
             started_at: None,
             ended_at: None,
             cpu_time: Some(Duration::from_millis(2_500)),
             allocated: Default::default(),
+            executions: Some(1),
         }
     }
 

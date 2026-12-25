@@ -438,6 +438,9 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                         "ended_at": u.view.completed_at,
                         "exit_code": u.view.exit_code,
                         "cache_hit": u.cache_hit,
+                        // The last execution that started, for a rule that
+                        // resumes after its time limit (#72).
+                        "attempt": slurm_jobs.get(&u.view.id).and_then(slurm_records::LiveJob::attempt),
                     })
                 })
                 .collect();
@@ -524,10 +527,15 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
             );
             for j in &running_jobs {
                 let name = format_job_name(&j.rule_name, &j.wildcards);
-                let elapsed = j
+                let mut elapsed = j
                     .started_at
                     .map(|s| format_elapsed(now_secs.saturating_sub(s)))
                     .unwrap_or_else(|| "?".to_string());
+                // Which execution this is, for a rule that resumes after its
+                // time limit (#72).
+                if let Some(attempt) = slurm_jobs.get(&j.id).and_then(|job| job.attempt()) {
+                    elapsed.push_str(&format!("  attempt {attempt}"));
+                }
                 println!(
                     "  {:<30} {}  {}",
                     theme.highlight.apply_to(&name),
@@ -582,12 +590,14 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
             for j in &pending_jobs {
                 let name = format_job_name(&j.rule_name, &j.wildcards);
                 if let Some(job) = slurm_jobs.get(&j.id) {
+                    let mut queued = format!("queued as SLURM job {}", job.slurm_job_id);
+                    if let Some(attempt) = job.attempt() {
+                        queued.push_str(&format!(", after attempt {attempt}"));
+                    }
                     println!(
                         "  {:<30} {}",
                         theme.highlight.apply_to(&name),
-                        theme
-                            .muted
-                            .apply_to(format!("queued as SLURM job {}", job.slurm_job_id))
+                        theme.muted.apply_to(queued)
                     );
                 } else if j.waiting_for.is_empty() {
                     println!(

@@ -149,6 +149,53 @@ pub enum ResourceError {
     },
 }
 
+/// Read a `time` resource as whole minutes, the way SLURM's `--time` reads it:
+/// `minutes`, `minutes:seconds`, `hours:minutes:seconds`, `days-hours`,
+/// `days-hours:minutes`, `days-hours:minutes:seconds`, and `UNLIMITED` or
+/// `INFINITE` for no limit at all, which SLURM turns into a zero. Seconds
+/// round up, as a SLURM limit counts whole minutes.
+///
+/// `None` is a value SLURM would not read. One reader, because two of them
+/// disagreeing is a job submitted with a limit the run never checked.
+///
+/// ```
+/// use ox_core::resource::time_limit_minutes;
+///
+/// assert_eq!(time_limit_minutes("90"), Some(90));
+/// assert_eq!(time_limit_minutes("2:00:00"), Some(120));
+/// assert_eq!(time_limit_minutes("1-00:00:00"), Some(24 * 60));
+/// assert_eq!(time_limit_minutes("UNLIMITED"), Some(0));
+/// assert_eq!(time_limit_minutes("soon"), None);
+/// ```
+pub fn time_limit_minutes(value: &str) -> Option<u64> {
+    let text = value.trim();
+    if text.eq_ignore_ascii_case("unlimited") || text.eq_ignore_ascii_case("infinite") {
+        return Some(0);
+    }
+    let (days, rest, dashed) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest, true),
+        None => (0, text, false),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let number = |s: &str| s.parse::<u64>().ok();
+    let (hours, minutes, seconds) = match (dashed, parts.as_slice()) {
+        // days-hours
+        (true, [h]) => (number(h)?, 0, 0),
+        // minutes
+        (false, [m]) => (0, number(m)?, 0),
+        // days-hours:minutes
+        (true, [h, m]) => (number(h)?, number(m)?, 0),
+        // minutes:seconds
+        (false, [m, s]) => (0, number(m)?, number(s)?),
+        (_, [h, m, s]) => (number(h)?, number(m)?, number(s)?),
+        _ => return None,
+    };
+    if seconds >= 60 {
+        return None;
+    }
+    Some(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
+}
+
 /// Resolve a raw resource key to its canonical identity.
 pub fn canonicalize_resource_key(key: &str) -> Result<CanonicalResource, ResourceError> {
     if key.trim().is_empty() {
@@ -394,5 +441,34 @@ fn invalid_value(
         key: key.to_owned(),
         value: value.to_string(),
         kind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_limit_minutes;
+
+    /// Every spelling `--time` takes, with seconds rounded up to the minute.
+    #[test]
+    fn a_time_limit_is_read_in_every_spelling_slurm_takes() {
+        for (text, minutes) in [
+            ("90", 90),
+            (" 15 ", 15),
+            ("4:00", 4),
+            ("4:01", 5),
+            ("1:59", 2),
+            ("2:03:00", 123),
+            ("2:03:04", 124),
+            ("1-12", 36 * 60),
+            ("1-12:30", 36 * 60 + 30),
+            ("2-01:02:03", 2943),
+            ("UNLIMITED", 0),
+            ("infinite", 0),
+        ] {
+            assert_eq!(time_limit_minutes(text), Some(minutes), "{text}");
+        }
+        for text in ["", "soon", "-5", "1.5", "1:60", "1:2:3:4", "1-2:3:4:5"] {
+            assert_eq!(time_limit_minutes(text), None, "{text}");
+        }
     }
 }

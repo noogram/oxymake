@@ -184,6 +184,7 @@ mod graph_tests {
 
     fn job(outputs: Vec<OutputRef>) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from("job"),
             rule: RuleName("work".into()),
             wildcards: BTreeMap::new(),

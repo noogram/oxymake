@@ -16,6 +16,7 @@ use ox_exec_ray::*;
 /// Helper to create a minimal ConcreteJob for testing.
 fn test_job(id: &str, command: &str) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(id),
         rule: RuleName::from("test-rule"),
         wildcards: BTreeMap::new(),
@@ -530,6 +531,7 @@ async fn test_submit_with_resources() {
 /// Helper to create a call-mode ConcreteJob for testing.
 fn call_job(id: &str, function: &str) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(id),
         rule: RuleName::from("test-rule"),
         wildcards: BTreeMap::new(),
@@ -686,6 +688,7 @@ async fn test_call_mode_in_memory_outputs() {
 
     // Create a job with InMemory input and output.
     let job = ConcreteJob {
+        resume: None,
         id: JobId::from("call-mem-1"),
         rule: RuleName::from("transform"),
         wildcards: BTreeMap::new(),

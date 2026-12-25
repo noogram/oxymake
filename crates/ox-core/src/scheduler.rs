@@ -3368,6 +3368,7 @@ mod tests {
 
     fn make_job(id: &str, rule: &str, inputs: Vec<&str>, outputs: Vec<&str>) -> ConcreteJob {
         ConcreteJob {
+            resume: None,
             id: JobId::from(id),
             rule: RuleName::from(rule),
             wildcards: BTreeMap::new(),

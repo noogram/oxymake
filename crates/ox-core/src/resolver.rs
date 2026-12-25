@@ -698,6 +698,7 @@ impl<'a> ResolveState<'a> {
             clean_outputs: rule.clean_outputs,
             platform_scope: rule.platform_scope,
             reproducibility: rule.reproducibility,
+            resume: rule.resume,
         };
 
         self.jobs.push(job);
@@ -774,6 +775,7 @@ impl<'a> ResolveState<'a> {
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///
@@ -883,6 +885,7 @@ pub fn resolve_with_source_fallback_at(
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///
@@ -1095,6 +1098,7 @@ pub fn evaluate_guard(guard: &GuardExpr, wildcards: &Wildcards, config: &Config)
 ///     clean_outputs: Default::default(),
 ///     platform_scope: Default::default(),
 ///     reproducibility: ReproducibilityClass::default(),
+///     resume: None,
 ///     source_line: None,
 /// };
 ///
@@ -1673,6 +1677,7 @@ mod tests {
     /// patterns.  Uses shell execution with a placeholder command.
     fn make_rule(name: &str, inputs: &[&str], outputs: &[&str]) -> Rule {
         Rule {
+            resume: None,
             name: RuleName::from(name),
             priority: None,
             inputs: inputs

@@ -207,6 +207,7 @@ mod tests {
 
     fn make_rule(name: &str, command: &str) -> Rule {
         Rule {
+            resume: None,
             name: RuleName(name.into()),
             priority: None,
             inputs: vec![],

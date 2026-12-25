@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use crate::error::StateError;
 
 /// The latest schema version.  Bump this when adding a migration.
-const LATEST_VERSION: u32 = 14;
+const LATEST_VERSION: u32 = 15;
 
 /// Run all pending migrations, bringing the database up to
 /// `LATEST_VERSION`.
@@ -90,6 +90,7 @@ fn migrate_locked(conn: &Connection) -> Result<(), StateError> {
             11 => migrate_v11_to_v12(conn)?,
             12 => migrate_v12_to_v13(conn)?,
             13 => migrate_v13_to_v14(conn)?,
+            14 => migrate_v14_to_v15(conn)?,
             _ => {
                 return Err(StateError::Migration {
                     from: v,
@@ -630,6 +631,25 @@ fn migrate_v13_to_v14(conn: &Connection) -> Result<(), StateError> {
     Ok(())
 }
 
+/// Record how many times a job was executed, for a rule that resumes after
+/// its time limit (#72). Existing rows keep `NULL`: accounting was read once,
+/// for one execution, and nothing said there were others.
+fn migrate_v14_to_v15(conn: &Connection) -> Result<(), StateError> {
+    conn.execute_batch(
+        "SAVEPOINT migration_step;
+         ALTER TABLE job_history ADD COLUMN executions INTEGER;
+         DELETE FROM schema_version;
+         INSERT INTO schema_version (version) VALUES (15);
+         RELEASE migration_step;",
+    )
+    .map_err(|e| StateError::Migration {
+        from: 14,
+        to: 15,
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +689,41 @@ mod tests {
         assert_eq!(jobs[0].alloc_gpus, None);
         assert_eq!(jobs[0].alloc_billing, None);
         assert_eq!(jobs[0].alloc_ms, None);
+        assert_eq!(jobs[0].executions, None);
+    }
+
+    /// The execution count of #72 arrives empty on a database written before
+    /// it, and the rows it had are still there.
+    #[test]
+    fn v15_adds_the_execution_count_to_v14_history_and_keeps_rows() {
+        let conn = v9_database();
+        migrate_v9_to_v10(&conn).unwrap();
+        migrate_v10_to_v11(&conn).unwrap();
+        migrate_v11_to_v12(&conn).unwrap();
+        migrate_v12_to_v13(&conn).unwrap();
+        migrate_v13_to_v14(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs (id, started_at) VALUES ('legacy', 42);
+             INSERT INTO job_history (run_id, job_id, rule_name, alloc_ms, alloc_cpus, status)
+             VALUES ('legacy', 'j1', 'r', 7000, 4, 'completed');",
+        )
+        .unwrap();
+        migrate_v14_to_v15(&conn).unwrap();
+        let version: u32 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 15);
+        let (alloc_ms, executions): (Option<u64>, Option<u32>) = conn
+            .query_row(
+                "SELECT alloc_ms, executions FROM job_history WHERE job_id = 'j1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(alloc_ms, Some(7000));
+        assert_eq!(executions, None);
     }
 
     #[test]

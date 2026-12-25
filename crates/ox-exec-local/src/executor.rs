@@ -1889,6 +1889,7 @@ mod tests {
     ) -> ConcreteJob {
         use ox_core::model::*;
         ConcreteJob {
+            resume: None,
             id: JobId::from("run-test"),
             rule: RuleName::from("analyze"),
             wildcards: std::collections::BTreeMap::from([("sample".into(), "s1".into())]),
@@ -2343,6 +2344,7 @@ mod tests {
         std::fs::write(&tmp, "stale").unwrap();
 
         let job = ox_core::model::ConcreteJob {
+            resume: None,
             id: ox_core::model::JobId::from("j1"),
             rule: ox_core::model::RuleName::from("r1"),
             wildcards: std::collections::BTreeMap::new(),
@@ -2489,6 +2491,7 @@ mod tests {
 
         // Create a shell job that copies input to output.
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("mem-test"),
             rule: RuleName::from("copy"),
             wildcards: BTreeMap::new(),
@@ -2574,6 +2577,7 @@ mod tests {
         let out_path = dir.path().join("output.txt");
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("prep-test"),
             rule: RuleName::from("proc"),
             wildcards: BTreeMap::new(),
@@ -2657,6 +2661,7 @@ mod tests {
         let out_path = dir.path().join("output.bin");
 
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("prio-test"),
             rule: RuleName::from("rule"),
             wildcards: BTreeMap::new(),

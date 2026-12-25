@@ -163,6 +163,7 @@ pub(crate) fn structural(
             "description",
             "benchmark",
             "retries",
+            "resume",
             "wildcard_constraints",
             "params",
             "param_files",

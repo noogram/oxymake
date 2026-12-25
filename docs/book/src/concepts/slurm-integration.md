@@ -414,21 +414,63 @@ if [ ! -e "$ox_dir/started" ]; then
 fi
 
 # --- Execute command ---
+# SLURM gives these signals to this shell alone (`--signal=B:USR1@300`). Pass them to the
+# programs of the command that catch, block (`srun` does) or ignore them; if there is
+# none, they stop the whole command.
+ox_told=
+ox_signal() {
+    local bit i masks pid settled=() pids=("$ox_command")
+    bit=$((1 << ($(kill -l "$1") - 1)))
+    for ((i = 0; i < ${#pids[@]}; i++)); do
+        pid=${pids[i]}
+        masks=($(sed -n 's/^Sig\(Blk\|Ign\|Cgt\):[[:space:]]*/16#/p' "/proc/$pid/status" 2> /dev/null || true))
+        [ ${#masks[@]} -eq 3 ] || continue
+        # Who catches SIGVTALRM (26) catches everything, without meaning this signal: a
+        # script with a trap on EXIT, a program in Go. Look below it.
+        # `uv` passes this signal to the shell it started, which would die of it: look below too.
+        { ((masks[2] & 1 << 25)) || [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = uv ]; } && masks[2]=0
+        if (((masks[0] | masks[1] | masks[2]) & bit)); then
+            settled+=("$pid")
+        else
+            pids+=($(cat "/proc/$pid/task/"*/children 2> /dev/null || true))
+        fi
+    done
+    [ ${#settled[@]} -eq 0 ] || pids=("${settled[@]}")
+    ox_told="$ox_told ${pids[*]}"
+    kill -s "$1" "${pids[@]}" 2> /dev/null || true
+}
 (
 trap - INT QUIT
+trap 'exit 143' TERM
 python train.py --sample=s01 --output=results/s01.parquet
 ) <&0 &
 ox_command=$!
-for ox_signal in HUP INT QUIT USR1 USR2 TERM; do
-    trap "kill -s $ox_signal $ox_command 2> /dev/null || true" "$ox_signal"
+for ox_signal in HUP INT QUIT USR1 USR2; do
+    trap "ox_signal $ox_signal" "$ox_signal"
 done
+trap : TERM
 while :; do
     ox_status=0
     wait "$ox_command" || ox_status=$?
     [ "$ox_status" -gt 128 ] && kill -0 "$ox_command" 2> /dev/null || break
 done
+# The command may have ended while the relay was still telling its programs.
+if [ "$ox_status" -gt 128 ]; then
+    ox_reaped=0
+    wait "$ox_command" || ox_reaped=$?
+    [ "$ox_reaped" -eq 127 ] || ox_status=$ox_reaped
+fi
+# A program that was told may outlive the shell that ran it.
+while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5 || true; done
 
 # --- Record the outputs for ox ---
+trap '' TERM
+if [ "$ox_status" -eq 0 ]; then
+    for ox_output in 'results/s01.parquet'; do
+        [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
+        [ -e "$ox_output" ] || { echo "ox: output not produced: $ox_output" >&2; ox_status=1; }
+    done
+fi
 { echo "$ox_status $(date +%s)"; ox_stat 'results/s01.parquet'; } > "$ox_dir/ended.part" 2> /dev/null || true
 mv -f "$ox_dir/ended.part" "$ox_dir/ended" 2> /dev/null || true
 exit "$ox_status"
@@ -445,9 +487,9 @@ Key points:
 - **The command runs in a subshell, in the background**, and the script waits
   for it. A `trap`, an `exec` or an `exit` inside the command therefore cannot
   end the script before it has recorded the outputs, and a signal sent to the
-  batch shell alone is forwarded to that subshell at once, which is not always
-  the program ([Signals](#signals)). The command's exit code is kept in
-  `$ox_status` and is the script's own.
+  batch shell alone reaches the programs of the command at once
+  ([Signals](#signals)). The command's exit code is kept in `$ox_status` and
+  is the script's own.
 - **The definition line is last**, after `exit`, so it is never executed. A
   later `ox run` reads it to tell whether a job in flight is still the job it
   would submit.
@@ -972,23 +1014,148 @@ local`.
 
 ### Signals
 
-`scancel --batch --signal=USR1 <id>`, or `--signal=B:USR1@300` in
-`extra_flags`, sends a signal to the batch shell alone, for instance to ask a
-program for a checkpoint before the time limit. The script forwards it to the
-shell that runs the command. With `cd x && python train.py`, with two lines or
-with `bash train.sh`, that shell ends and the program is not told. So let the
-program take the shell's place, with `exec python train.py` as the last line of
-the command, or handle the signal in the command with `trap`.
+`--signal=B:USR1@300`, and `scancel --batch --signal=USR1 <id>`, send a signal
+to the batch shell alone — the usual way to ask a program for a checkpoint
+before the time limit. What the job script does with it:
 
-An environment does not change that, provided its wrapper passes the signal on:
+- **A signal the batch shell alone receives** — `HUP`, `INT`, `QUIT`, `USR1`,
+  `USR2` — goes **once to each program of the command that has decided what to
+  do with it**: it catches it, blocks it, or ignores it. Wherever that program
+  stands — `bash train.sh`, `srun`, a launcher of several processes, one side
+  of a pipeline — it is the one told, and the programs that have decided
+  nothing are left alone. If no program of the command has decided anything,
+  the signal stops the whole command and leaves nothing running.
+- **`SIGTERM` is not passed on.** SLURM already sends it to every process of
+  the job, at the time limit and on `scancel`, and waits `KillWait` before
+  `SIGKILL`; a second one would reach a program twice. The script waits for
+  the running program to end, and the next commands of the rule do not start.
+- **Nothing is recorded while a program the script told is still alive**,
+  whatever the guess was. A wrong guess may cost a status, never a checkpoint.
+
+So `python train.py` with a `signal.signal(signal.SIGUSR1, …)` handler is told,
+and so is the same program under `cd data && python train.py`, under `bash
+train.sh`, under `srun`, or as the first stage of a pipeline. Nothing has to be
+written as `exec python train.py` for the notice to arrive.
+
+An environment changes none of this. The wrapper a rule's environment puts
+between the script and the command is not a program of the command: the search
+goes through it, and the shell `ox` adds inside a wrapper is given `trap "exit
+143" TERM` beside the options it already sets, so that it waits for its program
+when SLURM stops the job.
 
 | Environment | Between the script and the command |
 |---|---|
-| none, `conda` | nothing |
+| none, `conda` | nothing: conda is activated in the script's own shell |
 | `nix` | nothing: `nix develop -c` replaces itself with the command (read in its source) |
-| `uv` | `uv run`, which passes `USR1` and `TERM` on (measured with 0.12.0) |
-| `apptainer` | `apptainer exec`, which passes signals on when it has no terminal, as in a batch job (read in its source, not measured) |
+| `uv` | `uv run`, which catches the signal and gives it to the shell it started; the search goes through it, by its name in `/proc` |
+| `apptainer` | `apptainer exec`, which catches every signal and gives it to the first process of the container; the search goes through it as well (read in its source, not tried) |
 
+Two things to know before a campaign relies on this:
+
+- **A program started by `srun` hears the notice, not the kill.** `srun` blocks
+  `USR1` and `USR2`, waits for them and passes them to its tasks, but on
+  `SIGTERM` or `SIGHUP` it kills its tasks at once (`srun.c`, `srun_job.c`,
+  SLURM 25.11). At the time limit a program under `srun` therefore has no time
+  to write a checkpoint unless it was given the notice.
+- **A program that stops early must exit with a non-zero code** when other
+  commands follow it in the rule. It handled the signal and returned, so the
+  rule's next command runs; exiting non-zero is how it says the work is
+  unfinished.
+
+The search reads `/proc`, which every Linux compute node has. On a host without
+one the signal reaches the command's own shell and goes no further.
+
+### Resuming after the time limit
+
+A rule whose work needs more hours than one allocation allows says how many
+executions the job may use:
+
+```toml
+[rule.train]
+output = ["model.pt"]
+resources = { time = "20:00:00", gpus = 8 }
+resume = { attempts = 10, notice = "5m" }
+shell = "python train.py --checkpoint ckpt/"
+```
+
+`attempts` counts the first execution, so this job may use ten executions of
+twenty hours: 200 h, and no more. `notice` is how long before each limit the
+command is told, through the SIGUSR1 the section above describes; five minutes
+by default. See [the format reference](../reference/format.md#resuming-after-a-time-limit)
+for what the two values refuse.
+
+What the script does, each execution:
+
+1. exports `OX_ATTEMPT` — 1, 2, … — and stops at its first line if SLURM
+   requeued the job past `attempts`;
+2. runs the command, passing the notice to the program as any other signal;
+3. once the command has ended, **if the notice was given**, decides whether the
+   work is finished.
+
+The work is **unfinished** when the command's exit code is not zero **or** a
+declared output is missing. So a program that caught the notice, wrote its
+checkpoint and exited 0 without producing `model.pt` is resumed — `resume`
+decides, not the
+[output check](#what-a-job-leaves-in-its-directory). Without `resume` that
+same program ends as failed, which is what it should be: nothing is going to
+produce the file.
+
+Unfinished, with an attempt left, the script calls `scontrol requeue` and waits
+for SLURM to stop it. It records **nothing**: the job has not ended, so `ox`
+still sees it as queued, with the inputs recorded by its first execution, the
+outputs and checkpoints the earlier ones wrote, and one log — the directives
+carry `--open-mode=append`. A requeue SLURM refuses is a failure, and the log
+says which call failed.
+
+Unfinished, with no attempt left, the job fails whatever the command's exit
+code, and the log says
+`ox: time limit reached, 10 attempts of 10 used`.
+
+A command no program of which handles SIGUSR1 is **stopped** by it, and starts
+again from its last checkpoint. That is the documented default, not an error.
+When one program of the command has decided what to do with the signal, only
+the programs that have decided are told, and the command keeps running.
+
+Three more things to know:
+
+- **The notice may come up to a minute early.** SLURM checks every 30 s and
+  sends it once `notice + 30 s` of the limit is left, so a notice of five
+  minutes can arrive five and a half or six minutes before the end.
+- **A program still working at the limit is stopped and resumed all the same**,
+  from its last checkpoint. Nothing is lost, but the hours since that
+  checkpoint are: make `notice` longer than a checkpoint takes to write.
+- **A cancelled job is not resumed.** `scancel` sends the same SIGTERM as the
+  time limit; the script tells the two apart by the job's end time, and a job
+  stopped before it records its end like any other.
+
+Three things `resume` does not do: it is not retries of an ordinary failure
+(one before the notice fails at once, as always), it chooses no checkpoint
+format, and it does not apply to a job array yet (#75).
+
+### What a resumed job looks like from outside
+
+Before the run, `ox plan` and `ox run --dry-run` give the worst case of every
+rule that resumes — every attempt taken, each using its whole time limit:
+
+```text
+  1. [train-s01] rule=train -> [results/s01.ckpt]
+     resume: up to 10 × 20:00:00, 200 h per job (1600 GPU h)
+```
+
+During the run, `ox status` shows the job as queued or running, never failed,
+with the last execution that started: `running … attempt 2`, or `queued as SLURM
+job 4242, after attempt 1` while the job waits to run again. `ox status --json
+--units` gives the same number as `attempt`. The job writes it to its staging
+directory at its first line, and gives it to the command as `OX_ATTEMPT`.
+
+After the run, `ox history --run-id <run> --json` reports how many `executions`
+the job had, and its times and hours are those of all of them: `ox` asks
+accounting for every execution of a job (`sacct --duplicates`) and adds up the
+elapsed and CPU time. That holds for any job SLURM ran again, after a node
+failure or a preemption as well as after a time limit. The allocated counts and
+the node are those of the last execution that ran. `executions` is `null` when
+neither accounting nor the job itself said, and through `slurmrestd` the hours
+are unknown, because that endpoint reports no allocation.
 
 ## Shared Filesystem Constraint
 

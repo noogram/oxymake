@@ -114,6 +114,7 @@ shell = "python process.py {input} {output}"
 | `params` | Table | No | Rule-specific parameters |
 | `clean_outputs` | String | No | `always` (default), `on-failure`, `never`; see Output cleanup below |
 | `cache_platform` | String | No | `exact` (default), `any`; see Cross-platform cache reuse below |
+| `resume` | Table | No | `{ attempts = 10, notice = "5m" }`: how many executions a job may use on SLURM, and how long before its time limit the command is told; see [Resuming after a time limit](#resuming-after-a-time-limit) |
 
 `environment` selects a software backend; `env` declares environment
 variables. The names are intentionally distinct and have no third alias.
@@ -131,6 +132,51 @@ output = [{ path = "a", materialize = "always" }]
 shell = "touch a"
 ```
 <!-- schema2-materialize-example-end -->
+
+### Resuming after a time limit
+
+A job that needs more hours than one SLURM allocation allows declares how many
+executions it may use:
+
+```toml
+[rule.train]
+output = ["model.pt"]
+resources = { time = "20:00:00", gpus = 8 }
+resume = { attempts = 10, notice = "5m" }
+shell = "python train.py --checkpoint ckpt/"
+```
+
+| Key | Type | Required | Description |
+|-----|------|----------|-------------|
+| `attempts` | Integer | Yes | How many executions of the job in all, the first one included. At least 2. With `time`, this is what bounds the hours one job may use: `attempts × time`. |
+| `notice` | Duration | No | How long before the time limit the command is told, through SIGUSR1. Default `5m`, at most 65535 s (SLURM's own limit). SLURM may send it up to a minute early, so it must leave more than a minute of the limit. |
+
+`resume` is not part of the cache key: adding it, or changing it, does not
+invalidate a result already in the cache.
+
+Each execution is given `OX_ATTEMPT`, counting from 1. A command that handles
+the notice writes a checkpoint and exits; the next execution reads it back.
+What the command does with the notice is the command's own business — OxyMake
+chooses no checkpoint format and writes none.
+
+Four mistakes stop the run before it submits anything:
+
+- `attempts` below 2 — one execution is not a resume.
+- no `time` resource on the rule, or `time = "UNLIMITED"` — nothing would ever
+  send the notice, and nothing would bound the hours.
+- `notice + 1 min` as long as the time limit, or longer. SLURM looks at a job
+  every 30 s and sends the notice once `notice + 30 s` of the limit is left, so
+  it may arrive up to a minute early — before the script is ready to pass it on,
+  if the margin is thin.
+- `notice` above 65535 s.
+
+`ox plan` and `ox run --dry-run` give the worst case of a rule that resumes,
+`ox status` the last execution that started (`attempt` in `--json --units`),
+and `ox history --json` how many executions the job had (`executions`) with the
+hours of all of them added up.
+
+Only SLURM acts on `resume`. The local and Ray routes ignore it: they have no
+time limit of their own to resume from.
 
 ### Cross-platform cache reuse
 

@@ -1325,6 +1325,48 @@ pub struct LogConfig {
 // Default is derived: both fields are None.
 
 // ---------------------------------------------------------------------------
+// Resuming a job the time limit stopped
+// ---------------------------------------------------------------------------
+
+/// How a rule resumes a job that reached its time limit (#72).
+///
+/// The scheduler puts the job back in its queue under the same identifier, so
+/// what depends on it is unaffected and no `ox` process has to stay alive.
+/// Writing a checkpoint and reading it back is the command's own business;
+/// this only says how many times the job may start and how long before the
+/// limit the command is told.
+///
+/// It acts on SLURM alone, and it is not part of the cache key: it does not
+/// change what the job computes.
+///
+/// ```
+/// use std::time::Duration;
+/// use ox_core::model::Resume;
+///
+/// let resume = Resume {
+///     attempts: 10,
+///     notice: Resume::DEFAULT_NOTICE,
+/// };
+/// assert_eq!(resume.notice, Duration::from_secs(300));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Resume {
+    /// Total number of executions, the first one included. Mandatory, and at
+    /// least two: it is what bounds the hours one job may use.
+    pub attempts: u32,
+    /// How long before the time limit the command is told.
+    pub notice: Duration,
+}
+
+impl Resume {
+    /// The notice a rule that does not say gets.
+    pub const DEFAULT_NOTICE: Duration = Duration::from_secs(300);
+    /// The longest notice SLURM takes: `--signal=B:<signal>@<seconds>` holds
+    /// the seconds in a 16-bit field (`get_signal_opts`, `src/common/slurm_opt.c`).
+    pub const LONGEST_NOTICE_SECS: u64 = 65_535;
+}
+
+// ---------------------------------------------------------------------------
 // Rule
 // ---------------------------------------------------------------------------
 
@@ -1376,6 +1418,9 @@ pub struct Rule {
     pub benchmark: Option<String>,
     /// Shorthand retry count — sets `error_strategy` to `Retry { count, .. }`.
     pub retries: Option<u32>,
+    /// How a job of this rule resumes after its time limit, on SLURM (#72).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
     /// Named parameters (key-value pairs, accessible as `{params.X}` in shell).
     #[serde(default)]
     pub params: BTreeMap<String, String>,
@@ -1514,6 +1559,9 @@ pub struct ConcreteJob {
     /// Reproducibility classification, inherited from the rule.
     #[serde(default)]
     pub reproducibility: ReproducibilityClass,
+    /// How this job resumes after its time limit, on SLURM (#72).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
 }
 
 impl fmt::Display for ConcreteJob {
@@ -2787,6 +2835,7 @@ mod tests {
     #[test]
     fn serde_roundtrip_rule() {
         let rule = Rule {
+            resume: None,
             name: RuleName::from("align"),
             priority: Some(10),
             inputs: vec![InputPattern {
@@ -2847,6 +2896,7 @@ mod tests {
     #[test]
     fn serde_roundtrip_concrete_job() {
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("align-A"),
             rule: RuleName::from("align"),
             wildcards: BTreeMap::from([("sample".into(), "A".into())]),
@@ -2897,6 +2947,7 @@ mod tests {
     #[test]
     fn rule_display_with_and_without_inputs() {
         let rule_with_inputs = Rule {
+            resume: None,
             name: RuleName::from("align"),
             priority: None,
             inputs: vec![InputPattern {
@@ -2960,6 +3011,7 @@ mod tests {
     #[test]
     fn concrete_job_display_with_and_without_wildcards() {
         let job_with_wc = ConcreteJob {
+            resume: None,
             id: JobId::from("align-A"),
             rule: RuleName::from("align"),
             wildcards: BTreeMap::from([
@@ -3003,6 +3055,7 @@ mod tests {
     #[test]
     fn job_node_display_job_and_output() {
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("test-1"),
             rule: RuleName::from("test"),
             wildcards: BTreeMap::new(),
@@ -3442,6 +3495,7 @@ mod tests {
         // internally-tagged enum, which serde cannot serialize to JSON.
         // We test the Job variant (struct) which works correctly.
         let job = ConcreteJob {
+            resume: None,
             id: JobId::from("j1"),
             rule: RuleName::from("r1"),
             wildcards: BTreeMap::new(),

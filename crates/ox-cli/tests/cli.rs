@@ -2574,7 +2574,7 @@ fn clean_state_removes_corrupt_state_db() {
 
     // The next open regenerates a fully usable DB at the latest schema.
     let db = ox_state::db::StateDb::open(&oxdir.join("state.db")).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 14);
+    assert_eq!(db.schema_version().unwrap(), 15);
 }
 
 /// `ox clean --all` removes the database too, and must take the same

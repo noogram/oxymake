@@ -175,6 +175,7 @@ pub enum RuleEdge {
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///         source_line: None,
 ///     },
 ///     Rule {
@@ -213,6 +214,7 @@ pub enum RuleEdge {
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///         source_line: None,
 ///     },
 /// ];
@@ -584,6 +586,7 @@ mod tests {
     /// Create a minimal rule with the given name, inputs, and outputs.
     fn make_rule(name: &str, inputs: &[&str], outputs: &[&str]) -> Rule {
         Rule {
+            resume: None,
             name: RuleName::from(name),
             priority: None,
             inputs: inputs

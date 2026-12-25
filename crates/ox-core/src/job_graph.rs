@@ -116,6 +116,7 @@ use crate::model::*;
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///     },
 ///     ConcreteJob {
 ///         id: JobId::from("align-A"),
@@ -150,6 +151,7 @@ use crate::model::*;
 ///         clean_outputs: Default::default(),
 ///         platform_scope: Default::default(),
 ///         reproducibility: ReproducibilityClass::default(),
+///         resume: None,
 ///     },
 /// ];
 ///
@@ -449,6 +451,7 @@ impl JobGraph {
     ///         clean_outputs: Default::default(),
     ///         platform_scope: Default::default(),
     ///         reproducibility: ReproducibilityClass::default(),
+    ///         resume: None,
     ///     },
     ///     ConcreteJob {
     ///         id: JobId::from("B"),
@@ -483,6 +486,7 @@ impl JobGraph {
     ///         clean_outputs: Default::default(),
     ///         platform_scope: Default::default(),
     ///         reproducibility: ReproducibilityClass::default(),
+    ///         resume: None,
     ///     },
     /// ];
     ///
@@ -693,6 +697,7 @@ impl JobGraph {
     ///     clean_outputs: Default::default(),
     ///     platform_scope: Default::default(),
     ///     reproducibility: ReproducibilityClass::default(),
+    ///     resume: None,
     /// }];
     ///
     /// let graph = JobGraph::build(jobs).unwrap();
@@ -810,6 +815,7 @@ impl JobGraph {
 /// with default settings, and a no-op shell command.
 pub fn make_test_job(name: &str, inputs: &[&str], outputs: &[&str]) -> ConcreteJob {
     ConcreteJob {
+        resume: None,
         id: JobId::from(name),
         rule: RuleName::from(name),
         wildcards: BTreeMap::new(),

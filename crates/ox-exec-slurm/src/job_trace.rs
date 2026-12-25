@@ -25,6 +25,10 @@ const SCRIPT: &str = "job.sh";
 /// Written by the job: a header line, then one `size mtime path` line per file.
 const STARTED: &str = "started";
 const ENDED: &str = "ended";
+/// The number of the execution running now, written by a job whose rule
+/// declares `resume` (#72). `sacct` and `squeue` do not report it, and a job
+/// requeued by SLURM alone counts too, so the job itself says.
+pub(crate) const ATTEMPT: &str = "attempt";
 
 /// Last line of the script, before the identity of what the job computes.
 const DEFINITION: &str = "# ox-definition: ";
@@ -39,9 +43,12 @@ pub struct JobTrace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobEnd {
     pub exit_code: i32,
-    /// Seconds since the epoch, on the compute node's clock.
+    /// Seconds since the epoch, on the compute node's clock. The start is the
+    /// first one of a job SLURM ran more than once.
     pub started_at: Option<u64>,
     pub ended_at: u64,
+    /// Which execution ended, when the job recorded it ([`JobTrace::attempt`]).
+    pub attempt: Option<u32>,
 }
 
 /// Why the files of a job cannot be taken for what the job read or wrote.
@@ -107,7 +114,15 @@ impl JobTrace {
                 .read(STARTED)
                 .and_then(|started| started.lines().next()?.parse().ok()),
             ended_at: ended_at.parse().ok()?,
+            attempt: self.attempt(),
         })
+    }
+
+    /// Which execution of the job is the current one, as the script recorded
+    /// it at its first line: 1 for a job SLURM has not requeued. `None` for a
+    /// job whose rule does not resume, and for one submitted before #72.
+    pub fn attempt(&self) -> Option<u32> {
+        self.read(ATTEMPT)?.trim().parse().ok()
     }
 
     /// Files the job left, among its declared outputs.
@@ -156,7 +171,7 @@ fn inputs_of(job: &ConcreteJob) -> Vec<&Path> {
         .collect()
 }
 
-fn outputs_of(job: &ConcreteJob) -> Vec<&Path> {
+pub(crate) fn outputs_of(job: &ConcreteJob) -> Vec<&Path> {
     job.outputs
         .iter()
         .filter_map(|output| file(&output.reference))
@@ -298,7 +313,7 @@ mv -f "$ox_dir/{ENDED}.part" "$ox_dir/{ENDED}" 2> /dev/null || true
     )
 }
 
-fn quoted(paths: &[&Path]) -> String {
+pub(crate) fn quoted(paths: &[&Path]) -> String {
     paths
         .iter()
         .map(|path| shell_quote(&path.to_string_lossy()))
