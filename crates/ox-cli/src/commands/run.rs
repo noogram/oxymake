@@ -37,6 +37,7 @@ use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
 
 use super::common;
+use super::environments;
 use super::remote_follow::{self, FollowPolicy, FollowRequest, FollowStop};
 use super::slurm_records::{self, EarlierJobs};
 use super::submit_lock;
@@ -2399,6 +2400,24 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             workflow.gates.len(),
             args.executor
         );
+    }
+
+    // The environments of the jobs about to be submitted, made ready here, on
+    // the submitting host, before the first `sbatch`: the job scripts resolve
+    // and download nothing, because the compute nodes of many sites have no
+    // route to the network (#73). Only the jobs this run submits, and only
+    // once per distinct environment; a job a local override keeps here is
+    // prepared by the local executor as it always was.
+    if args.executor == "slurm" {
+        let to_prepare: Vec<&ConcreteJob> = job_graph
+            .topological_order()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !skip_jobs.contains(*id) && !live.contains_key(*id))
+            .filter_map(|id| job_graph.get_job(id))
+            .filter(|job| job.executor.as_deref() != Some("local"))
+            .collect();
+        environments::prepare(&to_prepare, &project_dir)?;
     }
 
     let memory_budget_bytes =
