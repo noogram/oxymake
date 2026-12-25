@@ -159,6 +159,10 @@ bump and a `CHANGELOG.md` entry:
 
 ### Unstable
 
+- `[executor.slurm] omit_flags` — SLURM options never sent, on either
+  submission path.
+- `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
+  keys, added with #70.
 - Schema-2 `[resource_classes.NAME]` and rule-level `resource_class` — named
   resource bundles resolved across the include graph.
 - Root-level `[env]` and rule-level `env` tables — declared job environment

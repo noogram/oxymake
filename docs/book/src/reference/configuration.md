@@ -53,7 +53,8 @@ these keys:
 | `account` | none | `#SBATCH --account` |
 | `qos` | none | `#SBATCH --qos` |
 | `staging_dir` | `.oxymake/runs` | Where each job's directory goes |
-| `extra_flags` | `[]` | Extra `#SBATCH` lines, verbatim |
+| `extra_flags` | `[]` | Extra `#SBATCH` lines, read as `sbatch` reads them; a rule overrides the resource options they name, any other option reaches the script as written |
+| `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT |
 

@@ -33,6 +33,7 @@ use ox_core::traits::executor::{ExecContext, Executor, JobResult};
 use ox_exec_local::executor::LocalExecutor;
 use ox_exec_ray::{RayConfig, RayExecutor};
 use ox_exec_slurm::{SlurmConfig, SlurmExecutor, SubmissionContext};
+use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
 
 use super::common;
@@ -389,6 +390,93 @@ fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
         }
     }
     force_rerun
+}
+
+/// The `[executor.slurm]` options a run submits with, before the staging
+/// directory is known. The same precedence as the executor branch below:
+/// a command-line flag, then the file.
+fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> SlurmConfig {
+    SlurmConfig {
+        partition: args
+            .partition
+            .clone()
+            .or_else(|| slurm_toml.and_then(|s| s.partition.clone())),
+        account: args
+            .account
+            .clone()
+            .or_else(|| slurm_toml.and_then(|s| s.account.clone())),
+        qos: args
+            .qos
+            .clone()
+            .or_else(|| slurm_toml.and_then(|s| s.qos.clone())),
+        api_url: args
+            .slurm_api
+            .clone()
+            .or_else(|| slurm_toml.and_then(|s| s.api_url.clone())),
+        token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
+        extra_flags: slurm_toml
+            .map(|s| s.extra_flags.clone())
+            .unwrap_or_default(),
+        omit_flags: slurm_toml.map(|s| s.omit_flags.clone()).unwrap_or_default(),
+        ..SlurmConfig::default()
+    }
+}
+
+/// The SLURM options of every job of the graph, and what the run owes the
+/// operator about them (#70).
+///
+/// Computed before the first submission so that a value SLURM cannot be given
+/// stops the run instead of leaving part of the graph queued. A job a mixed
+/// run keeps local is not submitted to SLURM and is left out.
+///
+/// Carries the options per job id and the warnings in the order they are
+/// printed: a resource key SLURM does not use, once per rule and per key,
+/// then `extra_flags` that `slurmrestd` cannot be told about, once per run.
+struct SlurmOptionReport {
+    /// The options of each job, keyed by job id, as `#SBATCH` arguments.
+    per_job: BTreeMap<String, Vec<String>>,
+    /// What to print once, before the run begins.
+    warnings: Vec<String>,
+}
+
+fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<SlurmOptionReport> {
+    let mut per_job = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut said: HashSet<(String, String)> = HashSet::new();
+    let mut unmapped: Option<Vec<String>> = None;
+    for id in job_graph.job_ids() {
+        let Some(job) = job_graph.get_job(id) else {
+            continue;
+        };
+        if job.executor.as_deref() == Some("local") {
+            continue;
+        }
+        let computed = ox_exec_slurm::job_options::compute(&job.resources, job.timeout, config)
+            .with_context(|| format!("rule '{}'", job.rule.as_str()))?;
+        for key in &computed.unused_keys {
+            if said.insert((job.rule.as_str().to_string(), key.clone())) {
+                warnings.push(format!(
+                    "warning: rule '{}' declares resource '{key}', which the SLURM backend does \
+                     not use; it still counts for a local run and for --resource-budget",
+                    job.rule.as_str()
+                ));
+            }
+        }
+        if unmapped.is_none() && !computed.options.unmapped_flags.is_empty() {
+            unmapped = Some(computed.options.unmapped_flags.clone());
+        }
+        per_job.insert(id.as_str().to_string(), computed.options.as_flags());
+    }
+    if config.api_url.is_some()
+        && let Some(flags) = unmapped
+    {
+        warnings.push(format!(
+            "warning: [executor.slurm] extra_flags {} are written as #SBATCH directives, and \
+             slurmrestd submits the script without reading them: they do not apply to this run",
+            flags.join(" ")
+        ));
+    }
+    Ok(SlurmOptionReport { per_job, warnings })
 }
 
 /// Report only planned jobs with files present and no entry for this computation.
@@ -1651,6 +1739,17 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let force_rerun = forced_jobs(&job_graph, &args.forcerun);
 
     if args.dry_run {
+        // The options SLURM would be given, and what is not sent (#70).
+        let slurm_options = if args.executor == "slurm" {
+            let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
+            let report = slurm_job_options(&job_graph, &config)?;
+            for warning in &report.warnings {
+                eprintln!("{warning}");
+            }
+            report.per_job
+        } else {
+            BTreeMap::new()
+        };
         if !args.no_cache {
             let validation =
                 common::resolve_cache_validation(args.cache_validation.as_deref(), &workflow)?;
@@ -1745,6 +1844,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             job_event["remote_restore_possible"] =
                                 (!args.no_cache && !force_rerun.contains(job_id)).into();
                         }
+                        if let Some(options) = slurm_options.get(job_id.as_str()) {
+                            job_event["slurm_options"] = options.as_slice().into();
+                        }
                         println!("{}", ox_report_json::reporter::envelope_line(&job_event));
                     }
                 }
@@ -1788,6 +1890,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             job.rule.as_str(),
                             outputs.join(", ")
                         );
+                        if let Some(options) = slurm_options.get(job_id.as_str()) {
+                            println!("    slurm: {}", options.join(" "));
+                        }
                         print_dry_run_execution(&job.execution);
                     }
                 }
@@ -2873,30 +2978,20 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             }
             "slurm" => {
                 let slurm_config = SlurmConfig {
-                    partition: args
-                        .partition
-                        .clone()
-                        .or_else(|| slurm_toml.and_then(|s| s.partition.clone())),
-                    account: args
-                        .account
-                        .clone()
-                        .or_else(|| slurm_toml.and_then(|s| s.account.clone())),
-                    qos: args
-                        .qos
-                        .clone()
-                        .or_else(|| slurm_toml.and_then(|s| s.qos.clone())),
                     max_submit: Some(args.jobs),
-                    api_url: args
-                        .slurm_api
-                        .clone()
-                        .or_else(|| slurm_toml.and_then(|s| s.api_url.clone())),
-                    token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
                     staging_dir: slurm_staging.unwrap_or_default(),
-                    extra_flags: slurm_toml
-                        .map(|s| s.extra_flags.clone())
-                        .unwrap_or_default(),
-                    ..SlurmConfig::default()
+                    ..slurm_config_from(&args, slurm_toml)
                 };
+                // Every job's options, before the first submission: a value
+                // SLURM cannot be given must not leave half a graph queued.
+                let report = slurm_job_options(&job_graph, &slurm_config).map_err(|e| {
+                    ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
+                        message: format!("{e:#}"),
+                    })
+                })?;
+                for warning in &report.warnings {
+                    eprintln!("{warning}");
+                }
                 let endpoint = slurm_config
                     .api_url
                     .clone()
@@ -3742,6 +3837,30 @@ mod cache_key_tests {
         assert_eq!(
             job.resources, raw,
             "normalization must leave the raw declarations untouched"
+        );
+    }
+
+    /// #70 added `constraint`, `account` and `hint` to the keys a rule may
+    /// declare. A rule that names a node feature asks for different hardware,
+    /// not for different work: its outputs stay the same, so the key must not
+    /// move and a run on another machine must still hit the cache.
+    #[test]
+    fn a_slurm_constraint_does_not_change_the_cache_key() {
+        let plain = make_job(ExecutionBlock::Shell {
+            command: "echo constrained".into(),
+        });
+        let mut constrained = plain.clone();
+        constrained.resources = BTreeMap::from([
+            ("cpu".into(), ResourceValue::Int(24)),
+            ("constraint".into(), ResourceValue::Str("h100".into())),
+            ("account".into(), ResourceValue::Str("abc@h100".into())),
+            ("hint".into(), ResourceValue::Str("nomultithread".into())),
+        ]);
+        assert_ne!(plain.resources, constrained.resources);
+        assert_eq!(
+            job_cache_key(&plain, None).unwrap().as_str(),
+            job_cache_key(&constrained, None).unwrap().as_str(),
+            "a SLURM constraint, account or hint must not contribute to the cache key"
         );
     }
 

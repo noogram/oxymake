@@ -108,6 +108,9 @@ pub struct SlurmExecutorToml {
     pub staging_dir: Option<String>,
     /// Extra sbatch flags passed through verbatim.
     pub extra_flags: Vec<String>,
+    /// SLURM options this site refuses, never sent on either submission
+    /// path. Long option names, as in `["--mem", "--mem-per-cpu"]`.
+    pub omit_flags: Vec<String>,
 }
 
 /// A named profile — a bundle of CLI-equivalent flag overrides.
@@ -235,6 +238,8 @@ struct RawSlurmExecutor {
     staging_dir: Option<String>,
     #[serde(default)]
     extra_flags: Vec<String>,
+    #[serde(default)]
+    omit_flags: Vec<String>,
 }
 
 /// A raw profile as it appears in TOML.
@@ -469,7 +474,7 @@ fn parse_workflow_inner(
         .collect();
 
     let profiles = parse_profiles(raw.profile);
-    let executor_config = parse_executor_config(raw.executor);
+    let executor_config = parse_executor_config(raw.executor)?;
 
     let includes: Vec<PathBuf> = raw
         .include
@@ -779,23 +784,51 @@ fn resolve_resource_classes(workflow: &mut Workflow) -> Result<(), ParseError> {
 // Config parsing
 // ---------------------------------------------------------------------------
 
-fn parse_executor_config(raw: Option<RawExecutorTable>) -> ExecutorConfig {
+fn parse_executor_config(raw: Option<RawExecutorTable>) -> Result<ExecutorConfig, ParseError> {
     let raw = match raw {
         Some(r) => r,
-        None => return ExecutorConfig::default(),
+        None => return Ok(ExecutorConfig::default()),
     };
-    ExecutorConfig {
-        slurm: raw.slurm.map(|rs| SlurmExecutorToml {
-            mode: rs.mode,
-            api_url: rs.api_url,
-            token_cmd: rs.token_cmd,
-            partition: rs.partition,
-            account: rs.account,
-            qos: rs.qos,
-            staging_dir: rs.staging_dir,
-            extra_flags: rs.extra_flags,
-        }),
-    }
+    let slurm = match raw.slurm {
+        None => None,
+        Some(rs) => {
+            for entry in &rs.omit_flags {
+                validate_omit_flag(entry)?;
+            }
+            Some(SlurmExecutorToml {
+                mode: rs.mode,
+                api_url: rs.api_url,
+                token_cmd: rs.token_cmd,
+                partition: rs.partition,
+                account: rs.account,
+                qos: rs.qos,
+                staging_dir: rs.staging_dir,
+                extra_flags: rs.extra_flags,
+                omit_flags: rs.omit_flags,
+            })
+        }
+    };
+    Ok(ExecutorConfig { slurm })
+}
+
+/// An `omit_flags` entry names one SLURM option and nothing else: a long
+/// name, no value. A value would say which memory to drop rather than that
+/// memory is never sent, and a short name would not match what the executor
+/// computes, which uses long names throughout.
+fn validate_omit_flag(entry: &str) -> Result<(), ParseError> {
+    let reason = if !entry.starts_with("--") {
+        "expected a long option name such as \"--mem\""
+    } else if entry.contains('=') {
+        "expected an option name alone, without a value"
+    } else if entry.len() <= 2 || entry.contains(char::is_whitespace) {
+        "expected a long option name such as \"--mem\""
+    } else {
+        return Ok(());
+    };
+    Err(ParseError::InvalidField {
+        field: "executor.slurm.omit_flags".into(),
+        reason: format!("{entry:?}: {reason}"),
+    })
 }
 
 fn parse_profiles(raw: BTreeMap<String, RawProfile>) -> BTreeMap<String, Profile> {
@@ -2311,6 +2344,7 @@ account = "research"
 qos = "high"
 staging_dir = "/scratch/ox"
 extra_flags = ["--exclusive", "--gres=gpu:1"]
+omit_flags = ["--mem", "--mem-per-cpu"]
 "#;
         let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
         assert_eq!(
@@ -2324,7 +2358,34 @@ extra_flags = ["--exclusive", "--gres=gpu:1"]
                 qos: Some("high".into()),
                 staging_dir: Some("/scratch/ox".into()),
                 extra_flags: vec!["--exclusive".into(), "--gres=gpu:1".into()],
+                omit_flags: vec!["--mem".into(), "--mem-per-cpu".into()],
             })
+        );
+    }
+
+    /// An `omit_flags` entry names one SLURM option: a long name, no value.
+    /// Anything else is a mistake the operator must see when the file is read,
+    /// not an option silently kept (#70).
+    #[test]
+    fn omit_flags_rejects_what_is_not_an_option_name() {
+        for (entry, expected) in [
+            ("mem", "long option name"),
+            ("-C", "long option name"),
+            ("--", "long option name"),
+            ("--mem 512", "long option name"),
+            ("--mem=512M", "without a value"),
+        ] {
+            let toml = format!("[executor.slurm]\nomit_flags = [{entry:?}]\n");
+            let error = parse_workflow(&toml, Path::new("test.toml"))
+                .expect_err(&format!("{entry:?} must be refused"))
+                .to_string();
+            assert!(error.contains("omit_flags"), "{entry:?}: {error}");
+            assert!(error.contains(expected), "{entry:?}: {error}");
+        }
+        let toml = "[executor.slurm]\nomit_flags = [\"--mem-per-gpu\"]\n";
+        assert!(
+            parse_workflow(toml, Path::new("test.toml")).is_ok(),
+            "a long option name alone is accepted"
         );
     }
 
@@ -4403,7 +4464,7 @@ shell = "echo"
                     set.len() == names.len()
                 })
                 .prop_flat_map(|names| {
-                    let rule_strats: Vec<_> = names.into_iter().map(|n| arb_rule_toml(n)).collect();
+                    let rule_strats: Vec<_> = names.into_iter().map(arb_rule_toml).collect();
                     rule_strats
                 })
                 .prop_map(|rules| rules.join("\n"))

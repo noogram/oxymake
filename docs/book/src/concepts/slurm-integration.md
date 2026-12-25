@@ -551,38 +551,80 @@ the submission IDs from `state.db`, and only falls back to
 
 ## Resource Mapping
 
-In CLI mode, OxyMake resources map to SLURM `#SBATCH` directives
-(`resource_mapper.rs`). [REST mode](#mode-2-rest-api-slurmrestd) does not send them.
+A job is submitted with one list of SLURM options, computed once from
+`[executor.slurm]` and then from the rule's `resources` (`job_options.rs`). The
+job script writes that list as `#SBATCH` directives and a REST request fills its
+own fields from the same values, so both paths submit the same options.
 
-| OxyMake | SLURM | Notes |
-|---------|-------|-------|
-| `cpu` | `--cpus-per-task` | Per-task CPU cores |
-| `mem` | `--mem` | Total memory per node (e.g., `"8G"`) |
-| `mem_mb` | `--mem` | Memory in MB (auto-appends `M` suffix) |
-| `mem_per_cpu` | `--mem-per-cpu` | Memory per CPU core |
-| `gpu` | `--gpus` | GPU count |
-| `gres` | `--gres` | Generic resources (e.g., `"gpu:2"`) |
-| `nodes` | `--nodes` | Node count (multi-node jobs) |
-| `tasks` | `--ntasks` | MPI task count |
-| `ntasks_per_node` | `--ntasks-per-node` | Tasks per node |
-| `partition` | `--partition` | SLURM partition |
-| `time` | `--time` | Wall time limit (HH:MM:SS) |
-| `qos` | `--qos` | Quality of Service |
+| OxyMake | SLURM | `slurmrestd` field | Notes |
+|---------|-------|--------------------|-------|
+| `cpu` | `--cpus-per-task` | `cpus_per_task` | Per-task CPU cores |
+| `mem` | `--mem` | `memory_per_node` | Total memory per node (e.g., `"8G"`) |
+| `mem_mb` | `--mem` | `memory_per_node` | Memory in MB |
+| `mem_gb` | `--mem` | `memory_per_node` | Memory in GiB, a fraction allowed |
+| `mem_per_cpu` | `--mem-per-cpu` | `memory_per_cpu` | Memory per CPU core |
+| `gpu` | `--gpus` | `tres_per_job` | GPU count for the whole job, sent as `gres/gpu:<count>` |
+| `gres` | `--gres` | `tres_per_node` | Generic resources per node (e.g., `"gpu:2"`), sent as `gres/gpu:2` |
+| `nodes` | `--nodes` | `nodes` | Node count or range (multi-node jobs) |
+| `tasks` | `--ntasks` | `tasks` | MPI task count |
+| `ntasks_per_node` | `--ntasks-per-node` | `tasks_per_node` | Tasks per node |
+| `partition` | `--partition` | `partition` | SLURM partition |
+| `account` | `--account` | `account` | Account charged for the job |
+| `constraint` | `--constraint` | `constraints` | Node features, e.g. a GPU model |
+| `qos` | `--qos` | `qos` | Quality of Service |
+| `hint` | `--hint` | `threads_per_core` | Any value `sbatch` takes; through `slurmrestd`, only `"nomultithread"` |
+| `time` | `--time` | `time_limit` | Wall time limit |
 
-A key that is not in this table is ignored without a message — `constraint`,
-`account` and `hint` among them
-([#70](https://github.com/noogram/oxymake/issues/70)). Until that is fixed, pass
-them to every job of the workflow with `extra_flags` under `[executor.slurm]`.
+`partition`, `account` and `qos` are also `[executor.slurm]` keys, and every
+option of the table can be set there through `extra_flags`. A rule overrides
+the configuration either way.
 
-**Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
-OxyMake validates this at submission time and returns a clear error.
+A rule can therefore describe a workflow whose steps run on different hardware
+and are charged to different accounts:
 
 ```toml
+[executor.slurm]
+account = "abc@cpu"
+
+[rule.prepare]
+output = ["data/features.parquet"]
+resources = { cpu = 16, mem = "32G", time = "1:00:00" }
+shell = "python prepare.py"
+
 [rule.train]
+input = ["data/features.parquet"]
 output = ["model/weights.pt"]
-resources = { cpu = 8, mem = "32G", gpu = 2, time = "4:00:00" }
-environment = { conda = "torch-env" }
+resources = { cpu = 24, gpu = 2, time = "4:00:00", constraint = "h100", account = "abc@h100", hint = "nomultithread" }
 shell = "python train.py --epochs=100"
+```
+
+Memory is read as megabytes (`512M`, `8G`, `1.5G`, or a bare number) and a time
+limit as minutes (`90`, `4:00`, `2:00:00`, `1-00:00:00`); a value neither can be
+read from stops the run before anything is submitted, rather than being dropped.
+Seconds round up, because a SLURM time limit counts whole minutes, and so does a
+size that is not a whole number of megabytes — `512K` asks for one megabyte, as
+it does of `sbatch`. `--time=0`, `UNLIMITED` and `INFINITE` all mean no limit,
+and `mem = 0` all the memory of the node, on both paths. A value with a space, a
+`#` or a quote is quoted so that `sbatch` reads it back unchanged; a value with a
+line break is refused.
+
+**A key SLURM does not use** draws one warning per rule and per key at
+`ox run --executor slurm`, with or without `--dry-run`. It is not an error: a
+named token such as `api_slots` is a legitimate resource that the local
+scheduler counts and `--resource-budget` honours.
+
+**Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
+Asking for both in one rule, or both in `[executor.slurm]`, stops the run before
+anything is submitted. Across the two levels there is no conflict: a rule's
+memory replaces whichever spelling the configuration used, as it replaces any
+other option of the table.
+
+`ox run --dry-run --executor slurm` prints the options of each job, and the
+`dry_run_job` event of `--json` carries them as `slurm_options`:
+
+```
+  [prep] rule=prepare outputs=[data/features.parquet]
+    slurm: --account=abc@cpu --cpus-per-task=16 --mem=32768M --time=01:00:00
 ```
 
 
@@ -731,12 +773,11 @@ REST submissions carry the same contract as `sbatch`: one log file (no separate
 standard-error path) and `KILL_INVALID_DEPENDENCY` on a dependent job. Three
 differences are worth planning for:
 
-- **A rule's resources are not sent.** The request carries the partition, account
-  and QoS of `[executor.slurm]`. `cpu`, `mem`, `gpu`, `time` and `extra_flags` are
-  only written as `#SBATCH` lines, which `sbatch` reads and `slurmrestd` does not:
-  the job runs with the partition's defaults
-  ([#70](https://github.com/noogram/oxymake/issues/70)). Use the CLI mode for a
-  workflow that declares resources.
+- **`extra_flags` entries with no field of their own are not sent.** A REST
+  request carries every option of the [resource table](#resource-mapping), from
+  the configuration and from the rule alike. An `extra_flags` entry that names
+  none of them — `--exclusive`, say — is written as an `#SBATCH` line, which
+  `sbatch` reads and `slurmrestd` does not; a run that has one says so once.
 - **No usage from the job endpoint.** State, exit code and node come back; peak
   memory does not, so `ox history` shows `-` (`null` in JSON) for it. Times are
   not read from the endpoint either, but a job that wrote its own end record
@@ -880,11 +921,18 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `account` | none | Account for resource accounting (`--account`) |
 | `qos` | none | Quality of Service (`--qos`) |
 | `staging_dir` | `.oxymake/runs` | Where job directories go; must be readable by the compute nodes |
-| `extra_flags` | `[]` | Additional `#SBATCH` flags, passed through verbatim |
+| `extra_flags` | `[]` | Additional `#SBATCH` flags. An entry is read as `sbatch` reads the line — words, then options in any spelling (`-C x`, `--constraint=x`), several per entry if you like — and it is configuration, so a rule overrides whichever options of the [resource table](#resource-mapping) it names. Any other option still reaches the script as written |
+| `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
+
+`omit_flags` is for a site that refuses an option a workflow declares. Each
+entry is one long option name with no value; anything else is an error when the
+file is read. Dropping an option this way is silent, and `--dry-run` does not
+show it — the rule keeps the value for a local run and for
+`--resource-budget`.
 
 `staging_dir` is expanded before use: a leading `~`, and each `$NAME` or
 `${NAME}`, is replaced by its value in the environment. **A variable that is
@@ -897,7 +945,7 @@ staging_dir = "runs"                   # <project>/runs
 staging_dir = "$WORK/oxymake-staging"  # as $WORK says
 ```
 
-Those seven keys are the whole surface. `mode`, `max_submit`,
+Those eight keys are the whole surface. `mode`, `max_submit`,
 `poll_interval_min`, `poll_interval_max` and the `[executor.slurm.job_array]`
 table are **not read**: a workflow in format 1 ignores them in silence, format 2
 rejects the unknown ones. Polling intervals are the fixed 5 to 60 seconds
@@ -926,13 +974,34 @@ ox run --executor slurm
 
 ### IDRIS (Jean Zay)
 
+Jean Zay charges GPU and CPU work to different accounts (`<project>@h100`,
+`<project>@cpu`) and selects the GPU generation with a feature, so the accounts
+and constraints belong on the rules; the configuration holds what every job
+shares. The site also refuses `--mem`, `--mem-per-cpu` and `--mem-per-gpu` —
+memory follows the cores there — so `omit_flags` drops them while the rules keep
+their memory for a local run and for `--resource-budget`. One H100 comes with
+24 cores, and the site documents `--gres`, so a rule asks for `gres = "gpu:1"`
+alongside `cpu = 24`. The `-dev` QoS take ten submitted jobs at most, which a
+graph of any size exceeds: the configuration holds `qos_cpu-t3`, and a rule
+names a `-dev` QoS when it wants one.
+
 ```toml
 [executor.slurm]
-partition = "gpu_p13"
-account = "abc@v100"
-qos = "qos_gpu-t3"
+account = "abc@cpu"
+qos = "qos_cpu-t3"
 staging_dir = "$WORK/oxymake-staging"
-extra_flags = ["--hint=nomultithread"]
+omit_flags = ["--mem", "--mem-per-cpu"]
+
+[rule.prepare]
+output = ["data/features.parquet"]
+resources = { cpu = 10, mem = "40G", time = "1:00:00", hint = "nomultithread" }
+shell = "python prepare.py"
+
+[rule.train]
+input = ["data/features.parquet"]
+output = ["model/weights.pt"]
+resources = { cpu = 24, gres = "gpu:1", time = "4:00:00", constraint = "h100", account = "abc@h100", qos = "qos_gpu_h100-t3", hint = "nomultithread" }
+shell = "python train.py"
 ```
 
 ```bash
