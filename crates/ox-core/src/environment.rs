@@ -58,6 +58,22 @@ pub fn conda_env_name(env: &str) -> &str {
     }
 }
 
+/// How `conda run` is told which environment to enter: by name, or by path
+/// when the rule names one. conda refuses a name that contains a separator
+/// (`CondaValueError: Environment names cannot contain path separators`), and
+/// on a cluster with a small home an environment under a project directory is
+/// the usual way to have one. conda expands `$VAR` and `~` in such a value
+/// itself, so the value is passed through.
+pub fn conda_target(env: &str) -> (&'static str, &str) {
+    if is_conda_file(env) {
+        ("-n", conda_env_name(env))
+    } else if env.contains('/') {
+        ("-p", env)
+    } else {
+        ("-n", env)
+    }
+}
+
 /// Whether an image reference names a path or a registry to pull from.
 fn is_image_uri(image: &str) -> bool {
     image.contains("://")
@@ -215,9 +231,10 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                 // A file is created or updated once, before the first job, by
                 // the step of `ox run` that prepares environments: several
                 // jobs updating one environment at the same time destroy it.
+                let (flag, target) = conda_target(name);
                 plain(format!(
-                    "conda run --no-capture-output -n {} -- {} -c {}",
-                    quote(env_name),
+                    "conda run --no-capture-output {flag} {} -- {} -c {}",
+                    quote(target),
                     quote(how.shell),
                     quote(command),
                 ))
@@ -438,13 +455,14 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
                     ])],
                 }
             } else {
+                let (flag, target) = conda_target(name);
                 Preparation {
                     paths: vec![],
-                    // Not a creation: a named environment the submitting host
+                    // Not a creation: an environment the submitting host
                     // cannot enter is a mistake in the rule, not something to
                     // build here.
                     steps: vec![PrepareStep::new(&[
-                        "conda", "run", "-n", env_name, "--", "true",
+                        "conda", "run", flag, target, "--", "true",
                     ])],
                 }
             }
@@ -616,6 +634,33 @@ mod tests {
         );
         assert!(!file.command.contains("env create"), "{file:?}");
         assert!(!file.command.contains("env update"), "{file:?}");
+    }
+
+    /// conda refuses a name that contains a separator, so an environment the
+    /// rule names by its path is entered with `-p` (#73).
+    #[test]
+    fn a_conda_environment_named_by_its_path_is_entered() {
+        let env = EnvSpec::Conda {
+            env: "/work/envs/ml".into(),
+        };
+        assert_eq!(
+            wrap("work", Some(&env), &Wrap::here(SHELL))
+                .unwrap()
+                .command,
+            "conda run --no-capture-output -p '/work/envs/ml' -- '/bin/bash' -c 'work'"
+        );
+        assert_eq!(
+            preparation(&env).unwrap().steps[0].display(),
+            "conda run -p /work/envs/ml -- true"
+        );
+        // `conda activate` takes a path as it takes a name.
+        assert_eq!(
+            wrap("work", Some(&env), &offline(SHELL)).unwrap().prelude,
+            "set +u\neval \"$(conda shell.bash hook)\"\nconda activate '/work/envs/ml'\nset -u\n"
+        );
+        // A name is still a name, and a file still gives its stem.
+        assert_eq!(conda_target("ml"), ("-n", "ml"));
+        assert_eq!(conda_target("configs/ml-env.yaml"), ("-n", "ml-env"));
     }
 
     #[test]
