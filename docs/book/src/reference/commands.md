@@ -203,12 +203,14 @@ the exit code stays `1`, since a job did fail.
 code `1` after **three consecutive rounds containing a poll error**. An entirely
 successful round resets the counter, so one or two transient failures do not
 abort a long run. A successful poll of one job does not hide another job's
-persistent error. Ray waits 3 seconds between rounds and SLURM waits 5 seconds;
-request latency is additional, so this is a retry bound, not a wall-clock deadline.
+persistent error. Ray waits 3 seconds between rounds and SLURM waits
+`[executor.slurm] poll_interval` seconds, 30 by default; request latency is
+additional, so this is a retry bound, not a wall-clock deadline.
 A SLURM round makes at most one cluster query, covering every unfinished job of
-the run at once. That query starts at 5 seconds and grows by 1.5× up to 60
-seconds while no job changes state, returning to 5 seconds as soon as one does
-or a query fails; rounds in between answer from the last observation.
+the run at once. That query starts at `poll_interval` and grows by 1.5× up to
+four times it while no job changes state, returning to `poll_interval` as soon
+as one does or a query fails; rounds in between answer from the last
+observation.
 The summary names the endpoint and last error and reports last known job counts.
 
 The first Ctrl+C or `SIGTERM` stops following promptly, including during a poll
