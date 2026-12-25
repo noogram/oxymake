@@ -867,8 +867,9 @@ nothing at all.
 Not `uv sync`, which uninstalls what an extra put in the environment, and not
 `conda env create --yes`, which removes an environment that is there and builds
 it again under the jobs still using it. A `conda` file is prepared this way
-whatever the executor, local runs included: several jobs updating one
-environment at the same time destroy it.
+for a local run too — several jobs updating one environment at the same time
+destroy it — but not for an executor that builds the environment on its own
+workers: Ray and Kubernetes are given the file.
 
 Two rules prepare one environment once when they declare the same environment
 *and* the same variables a tool of it may read: `PATH`, `HOME`, and names
@@ -955,11 +956,11 @@ between the two, so it has to pass the signal on.
 | none, and `conda` | yes — the command runs in the script's own shell |
 | `uv run` 0.12.0 | yes, measured for `USR1` and `TERM` |
 | `apptainer exec` | undocumented: its manual page says nothing about signals |
-| `nix develop -c` | no guarantee; killing the wrapper is reported to leave the command running |
+| `nix develop -c` | no guarantee; not measured |
 
-So a rule that checkpoints on `USR1` should declare `conda` or `uv`, or enter
-the container in the command itself (`shell = "apptainer exec img.sif …"`),
-where `ox` signals the command directly.
+So a rule that checkpoints on `USR1` should declare `conda` or `uv`. Entering
+the container in the command itself (`shell = "apptainer exec img.sif …"`)
+changes nothing: the same wrapper is still between `ox` and the program.
 
 
 ## Shared Filesystem Constraint

@@ -632,6 +632,30 @@ fn job_spec_parts(job: &ConcreteJob) -> (String, Option<String>, Option<String>,
 /// Identity of what a job computes, the content of its inputs aside. A job
 /// submitted earlier with the same definition computes the same thing from the
 /// same inputs.
+/// Whether this host prepares the environment of `job` before the run.
+///
+/// A job that goes to SLURM runs on a compute node, and the nodes of many
+/// sites have no route to the network, so its script resolves and downloads
+/// nothing and the work is done here first. A conda environment described by
+/// a YAML file is prepared here as well for a job that runs *on this host*,
+/// because several jobs creating or updating one environment at the same time
+/// destroy it — but only then: Ray and Kubernetes hand the file to their own
+/// workers, which build the environment themselves, and this host may have no
+/// conda at all. Every other environment of a job that stays here is prepared
+/// by the local executor's own wrapper, as before (#73).
+fn prepared_here(job: &ConcreteJob, executor: &str) -> bool {
+    let own = job.executor.as_deref();
+    if executor == "slurm" && own != Some("local") {
+        return true;
+    }
+    let runs_here = own == Some("local") || (executor == "local" && own.is_none());
+    runs_here
+        && matches!(
+            &job.environment,
+            Some(EnvSpec::Conda { env }) if ox_core::environment::is_conda_file(env)
+        )
+}
+
 pub(super) fn job_definition(job: &ConcreteJob) -> String {
     let (_, _, _, job_spec_hash) = job_spec_parts(job);
     let mut hasher = blake3::Hasher::new();
@@ -2412,14 +2436,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         );
     }
 
-    // The environments made ready here, on the submitting host, before the
-    // first job: a job that goes to SLURM runs on a compute node, and the
-    // nodes of many sites have no route to the network, so its script resolves
-    // and downloads nothing. A conda environment described by a YAML file is
-    // prepared here whatever the executor, because several jobs creating or
-    // updating one environment at the same time destroy it. Every other
-    // environment of a job that stays on this host is still prepared by the
-    // local executor's own wrapper, as before (#73).
+    // The environments made ready here, before the first job (#73).
     {
         let to_prepare: Vec<&ConcreteJob> = job_graph
             .topological_order()
@@ -2427,15 +2444,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             .into_iter()
             .filter(|id| !skip_jobs.contains(*id) && !live.contains_key(*id))
             .filter_map(|id| job_graph.get_job(id))
-            .filter(|job| {
-                let to_slurm = args.executor == "slurm" && job.executor.as_deref() != Some("local");
-                to_slurm
-                    || matches!(
-                        &job.environment,
-                        Some(EnvSpec::Conda { env })
-                            if ox_core::environment::is_conda_file(env)
-                    )
-            })
+            .filter(|job| prepared_here(job, &args.executor))
             .collect();
         environments::prepare(&to_prepare, &project_dir)?;
     }
@@ -3786,6 +3795,44 @@ mod cache_key_tests {
             platform_scope: Default::default(),
             reproducibility: Default::default(),
         }
+    }
+
+    /// A conda file is prepared here for a job that runs here, and a SLURM job
+    /// whatever its environment — but nothing for an executor that builds the
+    /// environment on its own workers (#73).
+    #[test]
+    fn only_what_this_host_runs_or_submits_is_prepared_here() {
+        let mut job = make_job(ExecutionBlock::Shell {
+            command: "true".into(),
+        });
+        job.environment = Some(EnvSpec::Conda {
+            env: "ml-env.yaml".into(),
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        assert!(!prepared_here(&job, "k8s"));
+        // A conda environment that already exists is entered by the command.
+        job.environment = Some(EnvSpec::Conda { env: "ml".into() });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(!prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        // A uv project goes to SLURM prepared, and nowhere else.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("pyproject.toml".into()),
+            requirements: None,
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(!prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        // A rule kept on this host by its own override is not submitted.
+        job.executor = Some("local".into());
+        assert!(!prepared_here(&job, "slurm"));
+        job.environment = Some(EnvSpec::Conda {
+            env: "ml-env.yaml".into(),
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(prepared_here(&job, "ray"));
     }
 
     /// Up to #73 a `uv`, `nix` or `apptainer` job ran outside the environment
