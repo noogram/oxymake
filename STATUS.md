@@ -473,6 +473,8 @@ canonical list lives in `docs/format/env-vars.md`.
   SLURM for a rule that declares `resume`.
 - `OX_SESSION_LEASE_SECS` — lease (seconds) of an `ox run` session's job
   claims before a peer may reclaim them (ADR-012); default 90.
+- `OX_SHUTDOWN_GRACE_SECS` — seconds a cancelled job may take to exit after
+  `SIGTERM` before `ox run` sends `SIGKILL`; default 10.
 - `OX_SQLITE_JOURNAL` — forces the SQLite journal of `state.db` and
   `cache.db` (`wal` or `rollback`); unset, the journal follows the
   filesystem (ADR-004).

@@ -208,7 +208,7 @@ ox run --profile gcloud
 
 # Monitor jobs
 squeue -u $USER              # SLURM's view
-ox run --profile gcloud --status  # OxyMake's view (if supported)
+ox status                    # OxyMake's view
 ```
 
 On GCP with auto-scaling, compute nodes spin up on demand. The first run may

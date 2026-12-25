@@ -65,11 +65,16 @@ ox run --executor slurm
 ```
 
 Features:
-- The whole DAG submitted up front, one `sbatch` per job, chained with
-  `--dependency=afterok`; the run can be left and resumed
+- The whole DAG submitted up front, a sweep of one rule as one job array, and
+  chained with `--dependency`; the run can be left and picked up later
+- Work longer than one allocation: with `resume`, a rule says how many
+  executions its job may use
+- Environments prepared before the first submission, for nodes with no network
 - GPU scheduling via GRES
 - Resource mapping: `cpu`, `mem`, `gpu` map to SLURM `--cpus-per-task`,
   `--mem`, `--gres=gpu:N`
+
+[OxyMake × SLURM](slurm-integration.md) describes all of it.
 
 ## Ray Executor
 
@@ -94,25 +99,17 @@ ox run --executor ray
 
 ### Configuration
 
-Configure the Ray executor in `.oxymake/config.toml` or `Oxymakefile.toml`:
+Options of `ox run` configure the Ray executor. There is no `[executor.ray]`
+table: format 1 ignores one without a word, and format 2 refuses it.
 
-```toml
-[executor.ray]
-dashboard_address = "http://127.0.0.1:8265"
-working_dir = "/shared/oxymake"
-poll_interval_min = "2s"
-poll_interval_max = "30s"
-max_submit = 10
-```
+| Option | Default | Effect |
+|--------|---------|--------|
+| `--ray-address` | `http://127.0.0.1:8265` | Address of the Ray dashboard |
+| `--ray-python` | `python3` | [Python that runs the DAG driver](ray-integration.md#driver-python-interpreter), on the Ray hosts |
+| `--ray-allow-pending` | off | Submit even if no live node can hold a task; `ray_allow_pending` in a profile does the same |
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `dashboard_address` | `http://127.0.0.1:8265` | Ray dashboard URL |
-| `working_dir` | `.` | Staging directory on shared filesystem |
-| `poll_interval_min` | `2s` | Minimum status polling interval |
-| `poll_interval_max` | `30s` | Maximum status polling interval |
-| `max_submit` | unlimited | Max concurrent job submissions |
-| `autoscaler_aware` | `false` | Query cluster capacity before submitting |
+The driver and the record of each task are written under `.oxymake/runs`,
+beside the Oxymakefile, which the Ray hosts must see.
 
 ### Resource Mapping
 
@@ -163,9 +160,11 @@ The Ray executor supports all four execution modes:
 
 ## Mixed-Executor DAGs
 
-OxyMake owns the DAG; executors are job-dispatch backends. A future
-enhancement will allow per-rule executor assignment, enabling mixed-executor
-DAGs where some rules run locally and others dispatch to Ray or SLURM.
+OxyMake owns the DAG; executors are job-dispatch backends. In a SLURM run, a
+rule that declares `executor = "local"` runs on the host running `ox`, which
+must then stay alive until the run ends: see [Running a rule on the submitting
+host](slurm-integration.md#running-a-rule-on-the-submitting-host). A Ray run
+refuses such a rule, and one run cannot use two remote backends.
 
 ## Next Steps
 
