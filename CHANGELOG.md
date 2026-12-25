@@ -36,9 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails for such a run instead of reporting its jobs as pending; and
   `ox cancel` cancels the jobs at the other addresses, leaves these rows
   untouched and ends in an error, rather than mark a row `cancelled` while
-  SLURM still runs the job. Submission is unchanged: `--slurm-api` still
-  carries the file's `token_cmd`, so a run sent to an address the file does not
-  name can later be read only with `SLURM_JWT` (#70).
+  SLURM still runs the job. `--slurm-api` is the operator naming an address for
+  that command, so `ox run` both submits to it and reads the jobs it left there
+  with the file's `token_cmd`; `ox status` and `ox cancel` have no such option,
+  and read a run sent elsewhere only with `SLURM_JWT` (#70).
 - **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).

@@ -784,10 +784,12 @@ than report them as pending, and `ox cancel` cancels the jobs at the other
 addresses, leaves these rows as they are and ends in an error: a row that said
 `cancelled` while SLURM still ran the job would strand it, since its submission
 ID is the only way back. Addresses are compared as the client uses them, so the
-same server with and without a trailing `/` is the same server. The rule is
-about the addresses `state.db` recorded: `--slurm-api` still submits with the
-file's `token_cmd`, so a run sent to an address the file does not name can
-later be read only with `SLURM_JWT`.
+same server with and without a trailing `/` is the same server. `--slurm-api`
+is the operator naming an address for that one command: `ox run` submits to it
+with the file's `token_cmd` and reads the jobs it left there with it, so the
+same command run twice works. `ox status` and `ox cancel` have no such option,
+so a run sent elsewhere than to the address the file names can be read by them
+only with `SLURM_JWT`.
 
 ```bash
 # Obtain a token for the current user (valid 1 hour)

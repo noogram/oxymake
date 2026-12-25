@@ -198,7 +198,11 @@ pub(super) fn has_jobs_in_flight(db: &StateDb, run_id: &str) -> Result<bool> {
 /// any, and the command that mints a token for that address.
 #[derive(Debug, Clone, Default)]
 pub(super) struct FileToken {
-    pub api_url: Option<String>,
+    /// The addresses this command names for that token: the file's own
+    /// `api_url`, and for `ox run` the address `--slurm-api` gives, which the
+    /// operator named for this very command. Empty means the file names none,
+    /// so the token is not tied to any address.
+    pub addresses: Vec<String>,
     pub token_cmd: Option<String>,
 }
 
@@ -217,12 +221,12 @@ enum Credential<'a> {
 
 /// Which credential reads the jobs recorded at `address`.
 ///
-/// A file's `token_cmd` is used for a recorded address only when the file
-/// names no `api_url` or names that one: a token minted for one `slurmrestd`
-/// is an authorisation on that server, and offering it to another hands it
-/// over. For another address `SLURM_JWT` is used when it is set, and
-/// otherwise that address cannot be read at all — which still leaves every
-/// other run of the project readable.
+/// A file's `token_cmd` is used for a recorded address only when this command
+/// names that address, or names none: a token minted for one `slurmrestd` is
+/// an authorisation on that server, and offering it to another hands it over.
+/// For any other address `SLURM_JWT` is used when it is set, and otherwise
+/// that address cannot be read at all — which still leaves every other run of
+/// the project readable.
 fn credential<'a>(address: Option<&str>, file: &'a FileToken, jwt: bool) -> Credential<'a> {
     let Some(address) = address else {
         return Credential::Cli;
@@ -230,11 +234,15 @@ fn credential<'a>(address: Option<&str>, file: &'a FileToken, jwt: bool) -> Cred
     let Some(command) = file.token_cmd.as_deref() else {
         return Credential::Environment;
     };
-    match file.api_url.as_deref() {
-        None => Credential::Command(command),
-        Some(named) if same_address(named, address) => Credential::Command(command),
-        Some(_) if jwt => Credential::Environment,
-        Some(_) => Credential::Refused,
+    let named = file.addresses.is_empty()
+        || file
+            .addresses
+            .iter()
+            .any(|named| same_address(named, address));
+    match (named, jwt) {
+        (true, _) => Credential::Command(command),
+        (false, true) => Credential::Environment,
+        (false, false) => Credential::Refused,
     }
 }
 
@@ -349,7 +357,7 @@ pub(super) fn file_token(file: &str) -> FileToken {
     };
     match workflow.executor_config.slurm {
         Some(slurm) => FileToken {
-            api_url: slurm.api_url,
+            addresses: slurm.api_url.into_iter().collect(),
             token_cmd: slurm.token_cmd,
         },
         None => FileToken::default(),
@@ -868,7 +876,7 @@ mod tests {
 
     fn file(api_url: Option<&str>, token_cmd: Option<&str>) -> FileToken {
         FileToken {
-            api_url: api_url.map(Into::into),
+            addresses: api_url.map(Into::into).into_iter().collect(),
             token_cmd: token_cmd.map(Into::into),
         }
     }
@@ -918,6 +926,38 @@ mod tests {
         assert_eq!(
             credential(Some("http://a:6820"), &bare, false),
             Credential::Environment
+        );
+    }
+
+    /// The same server written with and without its trailing `/` is the same
+    /// server: the REST client drops it before asking (#70).
+    #[test]
+    fn a_trailing_slash_does_not_make_another_server() {
+        let named = file(Some("http://a:6820/"), Some("mint"));
+        assert_eq!(
+            credential(Some("http://a:6820"), &named, false),
+            Credential::Command("mint")
+        );
+    }
+
+    /// `ox run --slurm-api` is the operator naming an address for this
+    /// command: the jobs already recorded there are read with the file's own
+    /// token, as the new ones are submitted with it (#70).
+    #[test]
+    fn a_run_reads_the_address_its_own_command_named() {
+        let both = FileToken {
+            addresses: vec!["http://a:6820".into(), "http://b:6820".into()],
+            token_cmd: Some("mint".into()),
+        };
+        for address in ["http://a:6820", "http://b:6820"] {
+            assert_eq!(
+                credential(Some(address), &both, false),
+                Credential::Command("mint")
+            );
+        }
+        assert_eq!(
+            credential(Some("http://c:6820"), &both, false),
+            Credential::Refused
         );
     }
 }

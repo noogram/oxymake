@@ -80,6 +80,16 @@ async fn tokens_cancelling(server: &MockServer, job_id: u32) -> Vec<String> {
 
 /// Which tokens, not how many times each: a command may ask twice.
 async fn requests(server: &MockServer, job_id: u32, verb: &str) -> Vec<String> {
+    raw(server, job_id, verb)
+        .await
+        .into_iter()
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
+/// Every token offered on `verb /job/{job_id}`, one entry per request.
+async fn raw(server: &MockServer, job_id: u32, verb: &str) -> Vec<String> {
     let asked = format!("/{API}/job/{job_id}");
     server
         .received_requests()
@@ -95,9 +105,19 @@ async fn requests(server: &MockServer, job_id: u32, verb: &str) -> Vec<String> {
                 .unwrap_or("")
                 .to_string()
         })
-        .collect::<std::collections::BTreeSet<String>>()
-        .into_iter()
         .collect()
+}
+
+/// How many jobs `server` was asked to accept.
+async fn submissions(server: &MockServer) -> usize {
+    let submit = format!("/{API}/job/submit");
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == submit)
+        .count()
 }
 
 /// Run `ox` in `project`, with `SLURM_JWT` set only when `jwt` says so.
@@ -257,4 +277,57 @@ fn in_flight(project: &Path) -> Vec<String> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+/// `ox run --slurm-api` is the operator naming an address for this command.
+/// The jobs it left there are read with the file's own token — it was sent
+/// there to submit them — while `ox status`, which has no such option, still
+/// refuses that address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_reads_the_jobs_it_submitted_to_the_address_it_was_given() {
+    let elsewhere = server(43).await;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    // The file names an address nothing listens on: only `--slurm-api` sends
+    // this run to the server that answers.
+    fs::write(
+        project.join("ours.toml"),
+        workflow("ours", "http://127.0.0.1:1"),
+    )
+    .unwrap();
+    let run = [
+        "run",
+        "-f",
+        "ours.toml",
+        "--executor",
+        "slurm",
+        "--slurm-api",
+    ];
+
+    let first = ox(project, &[&run[..], &[&elsewhere.uri()]].concat(), None);
+    assert!(first.status.success(), "{}", printed(&first));
+    assert_eq!(submissions(&elsewhere).await, 1, "{}", printed(&first));
+
+    // The same command again: it reads the job it left there and submits
+    // nothing more.
+    let again = ox(project, &[&run[..], &[&elsewhere.uri()]].concat(), None);
+    let said = printed(&again);
+    assert!(again.status.success(), "{said}");
+    assert_eq!(
+        tokens_asking(&elsewhere, 43).await,
+        vec!["token-ours".to_string()],
+        "the run did not read the jobs it submitted to the address it was given: {said}"
+    );
+    assert_eq!(submissions(&elsewhere).await, 1, "{said}");
+
+    // `ox status` names no address, so the file does: that one is refused.
+    let asked = raw(&elsewhere, 43, "GET").await.len();
+    let status = ox(project, &["status", "-f", "ours.toml"], None);
+    let said = printed(&status);
+    assert_eq!(
+        raw(&elsewhere, 43, "GET").await.len(),
+        asked,
+        "ox status sent the file's token to an address the file does not name: {said}"
+    );
+    assert!(said.contains(&elsewhere.uri()), "{said}");
 }
