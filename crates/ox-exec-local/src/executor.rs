@@ -1530,7 +1530,7 @@ mod tests {
                 Some(EnvSpec::Apptainer {
                     image: "image.sif".into(),
                 }),
-                "apptainer exec 'image.sif' '/bin/bash' -c 'python train.py'",
+                "apptainer exec --bind \"$PWD\" 'image.sif' '/bin/bash' -c 'python train.py'",
             ),
         ] {
             let (cmd, vars) = resolve_environment("python train.py", &environment, shell).unwrap();

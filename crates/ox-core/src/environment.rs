@@ -305,8 +305,12 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
             } else {
                 how.container
             };
+            // The project directory is mounted by name. By itself the runner
+            // mounts the current directory only if its path is in the image or
+            // can be made there, and singularity 3 otherwise starts the command
+            // in the home directory without a word: the outputs land there.
             plain(format!(
-                "{runner} exec {} {} -c {}",
+                "{runner} exec --bind \"$PWD\" {} {} -c {}",
                 quote(image),
                 quote(how.shell),
                 quote(&inner()),
@@ -529,7 +533,7 @@ mod tests {
                 EnvSpec::Apptainer {
                     image: "img.sif".into(),
                 },
-                "apptainer exec 'img.sif' '/bin/bash' -c 'set -euo pipefail\nwork'",
+                "apptainer exec --bind \"$PWD\" 'img.sif' '/bin/bash' -c 'set -euo pipefail\nwork'",
             ),
         ] {
             let wrapped = wrap("work", Some(&env), &offline(SHELL)).unwrap();

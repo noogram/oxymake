@@ -1848,6 +1848,35 @@ shell = "cat in.txt > a.txt"
     );
 }
 
+/// singularity 3 starts a command in the home directory, without a word, when
+/// the current directory is not in the container, and the outputs land there.
+/// The project directory is mounted by name (#73).
+#[test]
+fn a_container_is_given_the_project_directory() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "image.sif" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("image.sif", "");
+    // Sees no directory of the host but those it is told to mount.
+    fake.recording_stub(
+        "apptainer",
+        "shift\ncd /\n\
+         while [ \"$1\" = --bind ]; do cd \"$2\"; shift 2; done\n\
+         shift\nexec \"$@\"\n",
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+}
+
 /// An image named by a URI has to be pulled to a file first: the compute node
 /// has no route to the registry (#73).
 #[test]

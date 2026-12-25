@@ -948,6 +948,21 @@ first.
 apptainer pull pytorch.sif docker://pytorch/pytorch:latest
 ```
 
+The project directory is mounted in the container, and the command starts there.
+Any other directory it reads or writes is named by the rule, in
+`APPTAINER_BIND` — or in `SINGULARITY_BIND` with Singularity 3, which reads no
+other name:
+
+```toml
+env = { SINGULARITY_BIND = "/work/data" }
+```
+
+A site may run an image only from a directory it approves. On Jean Zay,
+`idrcontmgr cp pytorch.sif` copies the image to `$SINGULARITY_ALLOWED_DIR`; the
+rule then gives its absolute path there, because `ox` does not expand a variable
+in the name of an image. From anywhere else the job fails with `singularity
+image is not in an allowed configured path`.
+
 `docker` is refused on SLURM — there is no daemon to talk to on a compute node
 — and the message names `apptainer` as the way out. A `docker` rule is still
 run locally by a rule-level `executor = "local"`, and by `ox run --executor

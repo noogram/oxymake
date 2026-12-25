@@ -771,7 +771,7 @@ mod tests {
                 EnvSpec::Apptainer {
                     image: "image.sif".into(),
                 },
-                "apptainer exec 'image.sif' '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "apptainer exec --bind \"$PWD\" 'image.sif' '/bin/bash' -c 'set -euo pipefail\npython train.py'",
             ),
             (
                 EnvSpec::Nix {

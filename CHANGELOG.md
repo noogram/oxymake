@@ -303,6 +303,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code 2), so a rule with a `conda` environment never ran locally at all.
   It now runs `conda run --no-capture-output -n <name> …`: without that option
   `conda run` holds the command's output until it ends (#73).
+- **A container sees the project directory.** `apptainer exec` mounts the
+  current directory only when its path is in the image or can be made there;
+  singularity 3 otherwise starts the command in the home directory without a
+  word, and the outputs land there. The wrapper now passes `--bind "$PWD"`,
+  locally and on SLURM. Seen on Jean Zay with singularity 3.8.5 (#73).
 - **A SLURM job runs in the environment its rule declares, and its outputs are
   cached.** The job script wrapped nothing but `conda`, so the command ran
   outside the declared environment — or the job tried to install packages from
