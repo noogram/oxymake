@@ -1,5 +1,5 @@
 //! The step of `ox run` that prepares, on the submitting host, the
-//! environments the jobs it is about to submit declare.
+//! environments of the jobs it is about to run.
 //!
 //! A compute node of many sites — Jean Zay among them — has no route to the
 //! network, so nothing in a job script resolves or downloads anything: the
