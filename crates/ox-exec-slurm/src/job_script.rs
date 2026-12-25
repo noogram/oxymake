@@ -752,7 +752,7 @@ mod tests {
                 "exit 1"
             } else {
                 // SIGKILL, as the controller sends it: the script has no say.
-                "kill -KILL \"$PPID\"\nsleep 30"
+                "kill -KILL \"$PPID\""
             };
             std::fs::write(
                 &script,
@@ -815,7 +815,10 @@ mod tests {
     /// A command that waits for the notice, then runs `after`. It writes
     /// `ready` as soon as its trap is in place.
     fn waits_for_the_notice(after: &str) -> String {
-        format!("trap '{after}' USR1\ntouch ready\nsleep 60 &\nwait\n")
+        format!(
+            "trap 'kill $ox_wait 2> /dev/null; {after}' USR1\n\
+             touch ready\nsleep 30 &\nox_wait=$!\nwait\n"
+        )
     }
 
     #[tokio::test]
@@ -878,7 +881,7 @@ mod tests {
     /// stopped by it, and starts again from its last checkpoint.
     #[tokio::test]
     async fn a_command_that_ignores_the_notice_is_stopped_and_requeued() {
-        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        let run = ScriptRun::prepare_resume("touch ready; sleep 20", &["out.txt"], 3).await;
         run.scontrol_stub(false);
 
         assert_eq!(
@@ -896,7 +899,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_task_of_an_array_requeues_itself_and_not_the_array() {
-        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        let run = ScriptRun::prepare_resume("touch ready; sleep 20", &["out.txt"], 3).await;
         run.scontrol_stub(false);
 
         run.run_with_notice(
@@ -946,7 +949,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_requeue_fails_the_job_and_records_it() {
-        let run = ScriptRun::prepare_resume("touch ready; sleep 60", &["out.txt"], 3).await;
+        let run = ScriptRun::prepare_resume("touch ready; sleep 20", &["out.txt"], 3).await;
         run.scontrol_stub(true);
 
         let status = run.run_with_notice(&[("SLURM_JOB_ID", "4242")], true);
