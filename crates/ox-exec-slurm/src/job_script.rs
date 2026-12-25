@@ -1555,6 +1555,68 @@ mod tests {
 
     /// The array's script holds the common options and one line of body:
     /// the task's own `job.sh`, through the link named by its index.
+    /// A rule whose name is long and not ASCII: the job name is cut to the
+    /// 255 bytes SLURM takes, and never inside a character.
+    #[test]
+    fn long_non_ascii_job_name_does_not_panic() {
+        // "a" + 90 × "日" (3 bytes each) → byte 255 of the final job name
+        // falls inside a character.
+        let mut job = test_job("j-utf8", "echo hello");
+        job.rule = RuleName::from(format!("a{}", "日".repeat(90)).as_str());
+        let config = test_config();
+        let staging = PathBuf::from("/scratch/staging/run-001");
+
+        let script = generate(&job, &config, &staging, &[], &test_project_dir()).unwrap();
+
+        let name = job_name_of(&script);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.starts_with("ox_a日"), "{name}");
+    }
+
+    /// The same for the script of an array, whose name is the rule's alone.
+    #[test]
+    fn long_non_ascii_array_name_does_not_panic() {
+        let mut job = test_job("j-utf8", "echo hello");
+        job.rule = RuleName::from(format!("a{}", "日".repeat(90)).as_str());
+        let unit = Unit {
+            rule: job.rule.clone(),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-utf8"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-other"),
+                    index: 1,
+                },
+            ],
+            after: Vec::new(),
+            corresponds_to: None,
+        };
+        let script = array_script(
+            &unit,
+            &job,
+            &test_config(),
+            Path::new("/scratch/staging/run-001/arrays/0"),
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let name = job_name_of(&script);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.starts_with("ox_a日"), "{name}");
+    }
+
+    /// The job name the script declares.
+    fn job_name_of(script: &str) -> &str {
+        script
+            .lines()
+            .find(|line| line.starts_with("#SBATCH --job-name="))
+            .expect("job-name directive present")
+            .trim_start_matches("#SBATCH --job-name=")
+    }
+
     #[test]
     fn an_array_script_runs_the_tasks_own_job_script() {
         let unit = Unit {
