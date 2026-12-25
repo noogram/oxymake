@@ -461,7 +461,7 @@ if [ "$ox_status" -gt 128 ]; then
     [ "$ox_reaped" -eq 127 ] || ox_status=$ox_reaped
 fi
 # A program that was told may outlive the shell that ran it.
-while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
+while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5 || true; done
 
 # --- Record the outputs for ox ---
 trap '' TERM
@@ -1143,17 +1143,19 @@ rule that resumes — every attempt taken, each using its whole time limit:
 ```
 
 During the run, `ox status` shows the job as queued or running, never failed,
-and `ox status --json --units` carries the number of the execution SLURM is on
-as `attempt` — the job writes it to its staging directory at its first line,
-and exports it to the command as `OX_ATTEMPT`.
+with the last execution that started: `running … attempt 2`, or `queued as SLURM
+job 4242, after attempt 1` while the job waits to run again. `ox status --json
+--units` gives the same number as `attempt`. The job writes it to its staging
+directory at its first line, and gives it to the command as `OX_ATTEMPT`.
 
-After the run, `ox history --json` reports `executions`, and the hours it gives
-add up every one of them: `ox` asks accounting for the duplicates of a job that
-ran more than once, bounded by the job's first start, and sums the elapsed and
-CPU time of the rows it gets. The allocated counts stay those of the last
-execution. `executions` is `null` when accounting did not answer, and a site on
-`slurmrestd` keeps the single reading, because that endpoint reports a job and
-not its executions.
+After the run, `ox history --run-id <run> --json` reports how many `executions`
+the job had, and its times and hours are those of all of them: `ox` asks
+accounting for every execution of a job (`sacct --duplicates`) and adds up the
+elapsed and CPU time. That holds for any job SLURM ran again, after a node
+failure or a preemption as well as after a time limit. The allocated counts and
+the node are those of the last execution that ran. `executions` is `null` when
+neither accounting nor the job itself said, and through `slurmrestd` the hours
+are unknown, because that endpoint reports no allocation.
 
 ## Shared Filesystem Constraint
 

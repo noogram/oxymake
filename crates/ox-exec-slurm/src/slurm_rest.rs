@@ -530,10 +530,12 @@ impl SlurmRestClient {
             peak_memory_bytes: None,
             elapsed: None,
             node: info.nodes.clone().unwrap_or_default(),
+            first_started_at: None,
             started_at: None,
             ended_at: None,
             cpu_time: None,
             allocated: crate::slurm_cli::AllocatedResources::default(),
+            executions: None,
         }
     }
 

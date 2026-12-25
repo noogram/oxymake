@@ -14,9 +14,11 @@ pub async fn sbatch(script_path: &std::path::Path) -> Result<u32, SlurmError> {
 /// argument, which Linux limits to 128 KiB.
 const IDS_PER_QUERY: usize = 1000;
 
-/// Accounting columns, in the order [`parse_sacct`] reads them.
+/// Accounting columns, in the order [`parse_sacct`] reads them. The name is
+/// last because it alone may hold any character, the separator included.
 const SACCT_FIELDS: &str =
-    "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES";
+    "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES,JobName";
+const SACCT_COLUMNS: usize = 11;
 
 fn join_ids(job_ids: &[u32]) -> String {
     job_ids
@@ -26,9 +28,11 @@ fn join_ids(job_ids: &[u32]) -> String {
         .join(",")
 }
 
-/// Query job status via `sacct`. Returns parsed records for each job ID.
+/// Query job status via `sacct`. Returns one record for each job ID.
 ///
-/// Uses `--parsable2` format (pipe-delimited, no trailing delimiter).
+/// Uses `--parsable2` format (pipe-delimited, no trailing delimiter), and
+/// `--duplicates`, without which `sacct` answers with the last execution
+/// alone of a job the scheduler ran more than once (#72).
 pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
     let mut records = Vec::new();
     for ids in job_ids.chunks(IDS_PER_QUERY) {
@@ -36,6 +40,7 @@ pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
             .args([
                 "-j",
                 &join_ids(ids),
+                "--duplicates",
                 "--parsable2",
                 "--noheader",
                 "-o",
@@ -56,48 +61,6 @@ pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
         records.extend(parse_sacct(&String::from_utf8_lossy(&output.stdout)));
     }
     Ok(records)
-}
-
-/// Every execution accounting holds for `job_id`, oldest first.
-///
-/// `sacct` answers with the last execution of a job unless it is asked for
-/// the duplicates, which is what a job requeued after its time limit, a node
-/// failure or a preemption leaves behind: one row per execution, all under
-/// the same id. `since` bounds the answer to what cannot belong to an older
-/// job the controller gave the same id to — the first start of this one.
-///
-/// An empty answer is not an error: accounting may have been turned off, and
-/// the caller then keeps what the single reading gave it.
-pub async fn sacct_executions(
-    job_id: u32,
-    since: Option<u64>,
-) -> Result<Vec<SacctRecord>, SlurmError> {
-    let id = job_id.to_string();
-    let mut args = vec![
-        "-j",
-        &id,
-        "--duplicates",
-        "--parsable2",
-        "--noheader",
-        "-o",
-        SACCT_FIELDS,
-    ];
-    let start = since.map(|seconds| seconds.to_string());
-    if let Some(ref start) = start {
-        args.push("-S");
-        args.push(start);
-    }
-    let output = tokio::process::Command::new("sacct")
-        .args(&args)
-        .env("SLURM_TIME_FORMAT", "%s")
-        .output()
-        .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("sacct not found: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SlurmError::ParseError(format!("sacct failed: {stderr}")));
-    }
-    Ok(parse_sacct(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Current state of each of `job_ids`: from accounting, and from the queue
@@ -158,12 +121,18 @@ pub async fn observe(
 /// Rows of another shape are skipped: array tasks (`12_3`) and heterogeneous
 /// components (`12+0`) are not jobs OxyMake tracks, and must not hide the
 /// others.
+///
+/// A job requeued after its time limit, a node failure or a preemption has
+/// one allocation row per execution, oldest first
+/// (`as_mysql_jobacct_process.c`, SLURM 25.11): [`merge_executions`] makes
+/// one record of them.
 fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
-    let mut records = Vec::new();
-    let mut step_peaks = std::collections::HashMap::<u32, u64>::new();
+    let mut jobs: Vec<Vec<Execution>> = Vec::new();
+    let mut position = std::collections::HashMap::<u32, usize>::new();
+    let mut step_peaks = std::collections::HashMap::<(u32, usize), u64>::new();
 
     for line in stdout.lines() {
-        let fields: Vec<&str> = line.split('|').collect();
+        let fields: Vec<&str> = line.splitn(SACCT_COLUMNS, '|').collect();
         if fields.len() < 6 {
             continue;
         }
@@ -173,8 +142,12 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
         if let Some((allocation, _step)) = fields[0].split_once('.') {
             if let (Ok(job_id), Some(bytes)) = (allocation.parse::<u32>(), parse_max_rss(fields[3]))
             {
+                // The steps of an execution come with its allocation row.
+                let execution = position
+                    .get(&job_id)
+                    .map_or(0, |job| jobs[*job].len().saturating_sub(1));
                 step_peaks
-                    .entry(job_id)
+                    .entry((job_id, execution))
                     .and_modify(|peak| *peak = (*peak).max(bytes))
                     .or_insert(bytes);
             }
@@ -186,13 +159,14 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
         };
         let seconds = |column: usize| fields.get(column).and_then(|value| value.parse().ok());
         let column = |index: usize| fields.get(index).copied().unwrap_or_default();
-        records.push(SacctRecord {
+        let record = SacctRecord {
             job_id,
             state: fields[1].to_string(),
             exit_code: parse_exit_code(fields[2]),
             peak_memory_bytes: parse_max_rss(fields[3]),
             elapsed: parse_elapsed(fields[4]),
             node: fields[5].to_string(),
+            first_started_at: seconds(6),
             started_at: seconds(6),
             ended_at: seconds(7),
             // The allocation row already sums the CPU time of its steps. A
@@ -200,15 +174,81 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             // `MaxRSS` of zero is: a job that ran reports milliseconds.
             cpu_time: parse_elapsed(column(8)).filter(|cpu| !cpu.is_zero()),
             allocated: parse_alloc_tres(column(9)),
+            executions: Some(1),
+        };
+        let job = *position.entry(job_id).or_insert_with(|| {
+            jobs.push(Vec::new());
+            jobs.len() - 1
+        });
+        jobs[job].push(Execution {
+            name: column(10).to_string(),
+            record,
         });
     }
 
-    for record in &mut records {
-        record.peak_memory_bytes = record
-            .peak_memory_bytes
-            .max(step_peaks.get(&record.job_id).copied());
-    }
-    records
+    jobs.into_iter()
+        .filter_map(|mut executions| {
+            for (index, execution) in executions.iter_mut().enumerate() {
+                let record = &mut execution.record;
+                let steps = step_peaks.get(&(record.job_id, index)).copied();
+                record.peak_memory_bytes = record.peak_memory_bytes.max(steps);
+            }
+            merge_executions(executions)
+        })
+        .collect()
+}
+
+/// One allocation row of `sacct`: one execution of a job.
+struct Execution {
+    name: String,
+    record: SacctRecord,
+}
+
+/// One record for a job SLURM ran more than once, from its rows, oldest first
+/// (#72).
+///
+/// Every execution used its hours, so the time held and the CPU time are
+/// sums, and the memory is the highest peak. The state, the exit code and the
+/// end are those of the last row, which is the job as it stands. The node and
+/// the allocated counts come from the last execution that had a node: a job
+/// cancelled while it waited to run again has a last row without either, and
+/// used the hours of the executions before it all the same.
+///
+/// A row with another name is another job: `--duplicates` also lists those a
+/// controller gave the same id to before its numbers started again.
+fn merge_executions(mut rows: Vec<Execution>) -> Option<SacctRecord> {
+    let Execution { name, record: last } = rows.pop()?;
+    let ran: Vec<&SacctRecord> = rows
+        .iter()
+        .filter(|row| row.name == name)
+        .map(|row| &row.record)
+        .chain(std::iter::once(&last))
+        .filter(|record| record.assigned_node().is_some())
+        .collect();
+    let (Some(first), Some(latest)) = (ran.first(), ran.last()) else {
+        return Some(SacctRecord {
+            executions: Some(0),
+            ..last
+        });
+    };
+    let total = |figure: fn(&SacctRecord) -> Option<std::time::Duration>| {
+        ran.iter()
+            .filter_map(|record| figure(record))
+            .reduce(std::time::Duration::saturating_add)
+    };
+    Some(SacctRecord {
+        peak_memory_bytes: ran
+            .iter()
+            .filter_map(|record| record.peak_memory_bytes)
+            .max(),
+        elapsed: total(|record| record.elapsed),
+        node: latest.node.clone(),
+        first_started_at: first.started_at,
+        cpu_time: total(|record| record.cpu_time),
+        allocated: latest.allocated,
+        executions: u32::try_from(ran.len()).ok(),
+        ..last.clone()
+    })
 }
 
 /// Query per-task status for a job array via `sacct`.
@@ -404,24 +444,33 @@ pub struct AllocatedResources {
     pub billing: Option<u64>,
 }
 
-/// A parsed record from `sacct` output.
+/// What SLURM says about one job, over every execution it had.
 #[derive(Debug, Clone)]
 pub struct SacctRecord {
     pub job_id: u32,
     pub state: String,
     pub exit_code: i32,
     pub peak_memory_bytes: Option<u64>,
+    /// How long the job held its allocation, summed over its executions.
     /// Absent when the source does not report it (`squeue`, REST).
     pub elapsed: Option<std::time::Duration>,
+    /// As SLURM prints it; [`SacctRecord::assigned_node`] is a node or nothing.
     pub node: String,
-    /// Start and end, in seconds since the epoch. Absent until they happen,
-    /// and when the source does not report them.
+    /// When the job first started, in seconds since the epoch.
+    pub first_started_at: Option<u64>,
+    /// Start and end of the last execution. Absent until they happen, and
+    /// when the source does not report them.
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
-    /// `TotalCPU`: user + system time over every step of the allocation.
+    /// `TotalCPU`: user + system time over every step of every execution.
     /// Absent when the source does not report it.
     pub cpu_time: Option<std::time::Duration>,
+    /// The counts of the last execution that had an allocation.
     pub allocated: AllocatedResources,
+    /// How many times the scheduler ran the job: 0 for one cancelled before
+    /// it started, more than 1 for one requeued after its time limit, a node
+    /// failure or a preemption. Absent when the source does not report it.
+    pub executions: Option<u32>,
 }
 
 impl SacctRecord {
@@ -435,11 +484,20 @@ impl SacctRecord {
             peak_memory_bytes: None,
             elapsed: None,
             node: String::new(),
+            first_started_at: None,
             started_at: None,
             ended_at: None,
             cpu_time: None,
             allocated: AllocatedResources::default(),
+            executions: None,
         }
+    }
+
+    /// The node the job ran on. What `sacct` prints for a job that never
+    /// reached one, because of a cancellation or of a failed dependency, is
+    /// not a node.
+    pub fn assigned_node(&self) -> Option<&str> {
+        (!self.node.is_empty() && self.node != "None assigned").then_some(self.node.as_str())
     }
 
     /// The record of a job SLURM no longer knows, from what the job wrote.
@@ -454,8 +512,10 @@ impl SacctRecord {
             elapsed: end
                 .started_at
                 .map(|start| std::time::Duration::from_secs(end.ended_at.saturating_sub(start))),
+            first_started_at: end.started_at,
             started_at: end.started_at,
             ended_at: Some(end.ended_at),
+            executions: end.attempt,
             ..Self::from_state(job_id, state.into())
         }
     }
@@ -617,6 +677,80 @@ mod tests {
         assert_eq!(records[0].peak_memory_bytes, Some(1500 * 1024));
         assert_eq!(records[1].job_id, 43);
         assert_eq!(records[1].peak_memory_bytes, Some(2 * 1024 * 1024));
+    }
+
+    /// A job its time limit stopped twice, then cancelled while it waited to
+    /// run again: the hours of both executions, on the node and with the
+    /// counts of the last one that ran, and the state of the job as it stands.
+    #[test]
+    fn the_executions_of_a_job_add_up_to_one_record() {
+        let tres = "billing=1,cpu=24,gres/gpu=1,node=1";
+        let rows = [
+            format!("9|TIMEOUT|0:0||00:02:10|c1|1000|1130|00:10.500|{tres}|ox_train_s01"),
+            "9.batch|CANCELLED|0:15|900K|00:02:10|c1|1000|1130|00:10.500||batch".into(),
+            format!("9|TIMEOUT|0:0||00:02:20|c2|1300|1440|00:20.000|{tres}|ox_train_s01"),
+            "9.batch|CANCELLED|0:15|400K|00:02:20|c2|1300|1440|00:20.000||batch".into(),
+            "9|CANCELLED by 1000|0:0||00:00:00|None assigned|None|1500|00:00:00||ox_train_s01"
+                .into(),
+        ];
+        let records = parse_sacct(&rows.join("\n"));
+        assert_eq!(records.len(), 1, "{records:?}");
+        let job = &records[0];
+        assert_eq!(job.executions, Some(2), "the third never started");
+        assert_eq!(job.state, "CANCELLED by 1000");
+        assert_eq!(job.elapsed, Some(Duration::from_secs(270)));
+        assert_eq!(job.cpu_time, Some(Duration::from_millis(30_500)));
+        assert_eq!(job.peak_memory_bytes, Some(900 * 1024));
+        assert_eq!(job.assigned_node(), Some("c2"));
+        assert_eq!(job.allocated.cpus, Some(24));
+        assert_eq!(job.first_started_at, Some(1000));
+        assert_eq!(job.started_at, None, "the last execution never started");
+        assert_eq!(job.ended_at, Some(1500));
+    }
+
+    /// While SLURM runs the job again, its state is that of the execution in
+    /// progress and not the end of the one before.
+    #[test]
+    fn a_job_running_again_is_not_read_as_its_earlier_execution() {
+        let records = parse_sacct(
+            "9|REQUEUED|0:0||00:02:10|c1|1000|1130|00:10.500||ox_a_a\n\
+             9|RUNNING|0:0||00:00:05|c1|1300|Unknown|00:00:00||ox_a_a",
+        );
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].state, "RUNNING");
+        assert_eq!(records[0].started_at, Some(1300));
+        assert_eq!(records[0].first_started_at, Some(1000));
+        assert_eq!(records[0].ended_at, None);
+        assert_eq!(records[0].executions, Some(2));
+    }
+
+    /// A controller whose numbers started again gave the same id to another
+    /// job before: that one is not an execution of ours. A name may hold the
+    /// separator.
+    #[test]
+    fn a_row_of_another_job_with_the_same_id_is_not_an_execution() {
+        let records = parse_sacct(
+            "9|COMPLETED|0:0||10:00:00|c7|10|36010|01:00:00|cpu=64,node=1|someone_else\n\
+             9.batch|COMPLETED|0:0|8G|10:00:00|c7|10|36010|01:00:00||batch\n\
+             9|COMPLETED|0:0||00:00:04|c1|1000|1004|00:01.000|cpu=2,node=1|ox_a_x|y\n\
+             9.batch|COMPLETED|0:0|2M|00:00:04|c1|1000|1004|00:01.000||batch",
+        );
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].executions, Some(1));
+        assert_eq!(records[0].elapsed, Some(Duration::from_secs(4)));
+        assert_eq!(records[0].allocated.cpus, Some(2));
+        assert_eq!(records[0].peak_memory_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(records[0].first_started_at, Some(1000));
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_started_had_no_execution() {
+        let records = parse_sacct(
+            "9|CANCELLED by 1000|0:0||00:00:00|None assigned|None|1500|00:00:00||ox_a_a",
+        );
+        assert_eq!(records[0].executions, Some(0));
+        assert_eq!(records[0].elapsed, Some(Duration::ZERO));
+        assert_eq!(records[0].assigned_node(), None);
     }
 
     #[test]

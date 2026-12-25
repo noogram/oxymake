@@ -588,8 +588,8 @@ wait "$pid"
 code=$?
 # The job asked for another execution: it has not ended.
 if [ -e "$d/requeued" ]; then
-    rm -f "$d/requeued"
     echo "$(cat "$d/start") $(date +%s)" >> "$d/executions"
+    rm -f "$d/requeued" "$d/start"
     echo PENDING > "$d/state"
     exit 0
 fi
@@ -661,6 +661,7 @@ for id in "${IDS[@]}"; do
     # A site without accounting for allocations leaves both columns empty.
     tres=$(cat "$d/tres" 2> /dev/null || echo "")
     cpu=$(cat "$d/totalcpu" 2> /dev/null || echo "")
+    name=$(sed -n 's/^#SBATCH --job-name=//p' "$d/script" 2> /dev/null | head -1)
     # `--duplicates` asks for every execution of the job, which is what a
     # requeued one leaves in accounting: one row each, the earlier ones
     # TIMEOUT. `run` records a line per execution.
@@ -670,12 +671,14 @@ for id in "${IDS[@]}"; do
                                            $((((past_end - past_start) / 60) % 60)) \
                                            $(((past_end - past_start) % 60))
             )
-            echo "$id|TIMEOUT|0:0||$past|c1|$past_start|$past_end|$cpu|$tres"
+            echo "$id|TIMEOUT|0:0||$past|c1|$past_start|$past_end|$cpu|$tres|$name"
         done < "$d/executions"
+        # An execution that has not started holds nothing yet.
+        [ -e "$d/start" ] || { cpu=00:00:00; tres=; }
     fi
-    echo "$id|$state|$code:0||$elapsed|$node|$start|$end|$cpu|$tres"
+    echo "$id|$state|$code:0||$elapsed|$node|$start|$end|$cpu|$tres|$name"
     if [ -e "$d/maxrss" ]; then
-        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres"
+        echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres|batch"
     fi
 done
 exit 0
@@ -998,6 +1001,14 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
             .find(|unit| unit["rule"] == "a")
             .expect("the resumed rule has no unit");
         assert_eq!(unit["attempt"], execution, "{unit}");
+        let text = String::from_utf8_lossy(&fake.output(&["status"]).stdout).to_string();
+        assert!(
+            text.contains(&format!(
+                "queued as SLURM job {}, after attempt {execution}",
+                jobs["a"]
+            )),
+            "{text}"
+        );
     }
     assert_eq!(fake.restarts(jobs["a"]), 2, "SLURM counted the restarts");
 
@@ -1038,10 +1049,14 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
         .expect("the resumed rule has no row");
     assert_eq!(resumed["executions"], 3, "{resumed}");
     assert_eq!(resumed["cpu_time_ms"], 15_000, "{resumed}");
-    let calls = fake.calls("sacct");
+    let text = fake.output(&["history", "--run-id", &run]);
+    let text = String::from_utf8_lossy(&text.stdout).to_string();
     assert!(
-        calls.iter().any(|call| call.contains("--duplicates")),
-        "accounting was never asked for the executions: {calls:?}"
+        text.contains(&format!(
+            "ran more than once: {} (3 executions)",
+            resumed["job_id"].as_str().unwrap()
+        )),
+        "{text}"
     );
 }
 
@@ -1121,7 +1136,8 @@ fn a_job_completing_after_its_time_limit_is_not_settled_as_failed() {
 }
 
 /// `ox cancel` between two executions cancels the submission, and the job does
-/// not come back.
+/// not come back. The execution it had used its hours: the row a cancellation
+/// leaves is completed with them, although the one it cancelled held nothing.
 #[test]
 fn a_job_cancelled_between_two_executions_does_not_run_again() {
     let fake = Fake::new(&workflow(None, RESUMED));
@@ -1137,7 +1153,8 @@ fn a_job_cancelled_between_two_executions_does_not_run_again() {
         fake.job_log(jobs["a"])
     );
 
-    let output = fake.output(&["cancel"]);
+    fake.allocation(jobs["a"], "billing=4,cpu=4,mem=8G", "00:00:05");
+    let output = fake.output(&["cancel", "a"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         fake.state(jobs["a"]).starts_with("CANCELLED"),
@@ -1145,6 +1162,18 @@ fn a_job_cancelled_between_two_executions_does_not_run_again() {
         fake.state(jobs["a"])
     );
     assert!(!fake.at("a.txt").exists());
+
+    let run = fake.run_of("a");
+    fake.output(&["status"]);
+    let detail = fake.output(&["history", "--run-id", &run, "--json"]);
+    let row = events(&detail.stdout)
+        .into_iter()
+        .find(|row| row["rule_name"] == "a")
+        .expect("the cancelled rule has no row");
+    assert_eq!(row["executions"], 1, "{row}");
+    assert_eq!(row["cpu_time_ms"], 5_000, "{row}");
+    assert_eq!(row["node"], "c1", "{row}");
+    assert!(row["cpu_hours"].as_f64().unwrap_or_default() > 0.0, "{row}");
 }
 
 // --------------------------------------------------------------------------

@@ -264,6 +264,10 @@ fn show_run_detail(
                 exit_styled
             );
         }
+        if let Some(line) = again_line(&jobs) {
+            println!();
+            println!("  {line}");
+        }
         if let Some(line) = used_line(&db.run_usage(run_id)?) {
             println!();
             println!("  {line}");
@@ -271,6 +275,19 @@ fn show_run_detail(
     }
 
     Ok(())
+}
+
+/// The jobs the scheduler ran more than once, whose times above are sums:
+/// `ran more than once: train-s01 (3 executions)` (#72).
+fn again_line(jobs: &[ox_state::db::JobHistoryEntry]) -> Option<String> {
+    let again: Vec<String> = jobs
+        .iter()
+        .filter_map(|job| {
+            let executions = job.executions.filter(|executions| *executions > 1)?;
+            Some(format!("{} ({executions} executions)", job.job_id))
+        })
+        .collect();
+    (!again.is_empty()).then(|| format!("ran more than once: {}", again.join(", ")))
 }
 
 // ---------------------------------------------------------------------------

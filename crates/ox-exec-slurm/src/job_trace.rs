@@ -43,9 +43,12 @@ pub struct JobTrace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobEnd {
     pub exit_code: i32,
-    /// Seconds since the epoch, on the compute node's clock.
+    /// Seconds since the epoch, on the compute node's clock. The start is the
+    /// first one of a job SLURM ran more than once.
     pub started_at: Option<u64>,
     pub ended_at: u64,
+    /// Which execution ended, when the job recorded it ([`JobTrace::attempt`]).
+    pub attempt: Option<u32>,
 }
 
 /// Why the files of a job cannot be taken for what the job read or wrote.
@@ -111,6 +114,7 @@ impl JobTrace {
                 .read(STARTED)
                 .and_then(|started| started.lines().next()?.parse().ok()),
             ended_at: ended_at.parse().ok()?,
+            attempt: self.attempt(),
         })
     }
 
