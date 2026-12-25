@@ -1232,7 +1232,7 @@ async fn record_earlier_outputs(
     for job in completed.iter().filter_map(|id| graph.get_job(id)) {
         let outputs = output_file_paths(job);
         let outputs: Vec<&Path> = outputs.iter().map(|p| p.as_path()).collect();
-        if outputs.is_empty() || !slurm_records::is_cacheable(job) {
+        if outputs.is_empty() {
             continue;
         }
         let recorded = job_cache_key_with_components(job, Some(&mut *store)).is_some_and(|key| {

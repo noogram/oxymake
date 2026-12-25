@@ -18,7 +18,6 @@ use ox_core::model::{ConcreteJob, Event, JobId};
 use ox_core::output_visibility::OUTPUT_VISIBILITY_WAIT;
 use ox_core::traits::cache::CacheCheck;
 use ox_core::traits::executor::{DagSubmission, JobStatus};
-use ox_exec_slurm::job_script::unapplied_environment;
 use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::slurm_cli::SacctRecord;
 use ox_exec_slurm::{SlurmConfig, SlurmError, SlurmExecutor, status_parser};
@@ -651,12 +650,6 @@ fn check_files(job: &ConcreteJob, trace: &JobTrace) -> Result<(), TraceMismatch>
     trace.check_outputs(job)
 }
 
-/// Whether the outputs of a job that SLURM ran may be cached: its script must
-/// have applied the environment that its cache key covers.
-pub(super) fn is_cacheable(job: &ConcreteJob) -> bool {
-    unapplied_environment(job).is_none()
-}
-
 /// Check that `live`, the jobs of `graph` that SLURM still has, can be left
 /// to finish while the jobs outside `skip_jobs` are submitted. The jobs they
 /// read from must not run under them: one that SLURM `completed` is skipped
@@ -858,7 +851,6 @@ impl<'a> Follower<'a> {
                 let id = JobId::from(job.submission.job_id.as_str());
                 Some((self.graph.get_job(&id)?, job.trace.as_ref()?))
             })
-            .filter(|(job, _)| is_cacheable(job))
             .collect();
         // This host may see the files of a job a moment after its node.
         let start = Instant::now();
