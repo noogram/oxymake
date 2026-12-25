@@ -661,9 +661,8 @@ echo "$pid" > "$d/pid"
 # clock of its own.
 if [ -e "$d/warn" ] && grep -q -- '--signal=B:USR1@' "$d/script" "$d/args"; then
     rm -f "$d/warn"
-    # The fake has no clock, so the notice is the limit: `scontrol show job`
-    # answers `Reason=TimeLimit` from here until the job is requeued or ends.
-    : > "$d/at_limit"
+    # `scontrol show job` puts the end of the job 30 s away from here on.
+    : > "$d/near_end"
     (sleep 1; kill -USR1 "$pid" 2> /dev/null || true) &
 fi
 wait "$pid"
@@ -671,12 +670,11 @@ code=$?
 # The job asked for another execution: it has not ended.
 if [ -e "$d/requeued" ]; then
     echo "$(cat "$d/start") $(date +%s)" >> "$d/executions"
-    rm -f "$d/requeued" "$d/start" "$d/at_limit"
+    rm -f "$d/requeued" "$d/start" "$d/near_end"
     echo PENDING > "$d/state"
     exit 0
 fi
 echo "$code" > "$d/exit"
-rm -f "$d/at_limit"
 date +%s > "$d/end"
 if [ "$code" -eq 0 ]; then echo COMPLETED > "$d/state"; else echo FAILED > "$d/state"; fi
 
@@ -932,13 +930,12 @@ case "$1 $2" in
     "show job")
         d="$F/jobs/$3"
         [ -d "$d" ] || { echo "scontrol: error: Invalid job id specified" >&2; exit 1; }
+        end=$(( $(date +%s) + $([ -e "$d/near_end" ] && echo 30 || echo 3600) ))
+        # GNU `date` reads an epoch after `-d @`, BSD `date` after `-r`.
+        end=$(date -d "@$end" +%FT%T 2> /dev/null || date -r "$end" +%FT%T)
         echo "JobId=$3 JobName=ox UserId=ox(1000)"
-        if [ -e "$d/at_limit" ]; then
-            echo "   JobState=RUNNING Reason=TimeLimit Dependency=(null)"
-        else
-            echo "   JobState=$(cat "$d/state" 2> /dev/null || echo RUNNING) Reason=None Dependency=(null)"
-        fi
-        echo "   StartTime=Unknown EndTime=Unknown Deadline=N/A"
+        echo "   JobState=$(cat "$d/state") Reason=None Dependency=(null)"
+        echo "   StartTime=Unknown EndTime=$end Deadline=N/A"
         exit 0
         ;;
 esac

@@ -2741,8 +2741,7 @@ mod tests {
     const AT_THE_LIMIT: &str = "JobId=4242 JobName=trial\n   \
          JobState=COMPLETING Reason=TimeLimit Dependency=(null)\n   \
          StartTime=x EndTime=END Deadline=N/A\n";
-    /// The same job, ending for another reason: `scancel`, or a limit lowered
-    /// under it.
+    /// The same job, stopped by `scancel`.
     const CANCELLED: &str = "JobId=4242 JobName=trial\n   \
          JobState=COMPLETING Reason=None Dependency=(null)\n   \
          StartTime=x EndTime=END Deadline=N/A\n";

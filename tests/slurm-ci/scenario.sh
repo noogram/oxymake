@@ -131,6 +131,11 @@ job_named() {
 # The controller has dropped the job. squeue names the id it does not find: any
 # other failure of squeue proves nothing.
 forgotten() { squeue -h -t all -j "$1" 2>&1 | grep -q 'Invalid job id'; }
+# Whether SLURM tracks the processes of a job by cgroup: it then sends SIGTERM to the
+# batch shell and to the tasks of `srun` alone, and to every process otherwise.
+cgroup_tracked() {
+    [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" = proctrack/cgroup ]
+}
 queue_empty() { [ "$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l)" -eq 0 ]; }
 
 # Poll, never sleep for a fixed time.
@@ -1069,14 +1074,10 @@ fi
 # stops `tee` with the rest and `srun` kills its tasks: nothing to assert there.
 # =================================================================================
 say "scancel: a program behind a pipe and one started by srun save before the job ends"
-stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
-if [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" != proctrack/cgroup ]; then
-    for name in $stop_names; do skip "$name" "SLURM tells every process on this cluster"; done
-else
-    STOPDIR=$WORK/stop
-    project "$STOPDIR"
-    # It prints before it saves: with its reader gone, it fails.
-    cat > "$STOPDIR/save.py" <<'PY'
+# It prints before it saves, so a reader stopped with it loses that line, and it
+# writes how many SIGTERM it was given.
+saving_program() {
+    cat > "$1/save.py" <<'PY'
 import signal, sys, time
 
 output, told = sys.argv[1], []
@@ -1088,6 +1089,14 @@ print('saving', flush=True)
 with open(output + '.saved', 'w') as saved:
     saved.write('%d\n' % len(told))
 PY
+}
+stop_names="cancel-program-behind-a-pipe-saves cancel-program-under-srun-saves"
+if ! cgroup_tracked; then
+    for name in $stop_names; do skip "$name" "SLURM tells every process on this cluster"; done
+else
+    STOPDIR=$WORK/stop
+    project "$STOPDIR"
+    saving_program "$STOPDIR"
     cat >> "$STOPDIR/Oxymakefile.toml" <<'TOML'
 [rule.piped]
 output = ["piped.txt"]
@@ -1285,6 +1294,31 @@ else
 fi
 (cd "$CANARRDIR" && "$OX" cancel --all > cancel-all.log 2>&1) || true
 until_true 180 queue_empty || echo "   the queue was not empty after 180 s"
+
+# --- submitted now, read in 7f: a time limit lowered while the job runs ----------
+# Its second execution comes two minutes after the first, as that of the array
+# below does: the two wait together. `SLURM_JOB_END_TIME` in the job's environment
+# still names the end the first limit gave, so only the controller knows that the
+# limit is what stops the job (#72).
+LOWDIR=$WORK/lowered
+project "$LOWDIR"
+resuming_programs "$LOWDIR"
+cat >> "$LOWDIR/Oxymakefile.toml" <<'TOML'
+[rule.lowered]
+output = ["lowered.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 work.py {output}
+"""
+TOML
+low_before=$(next_id)
+(cd "$LOWDIR" && "$OX" run lowered.txt --executor slurm > run.log 2>&1)
+low_job=$(job_named "$low_before" lowered || true)
+if [ -n "$low_job" ] && until_true 300 test -s "$LOWDIR/lowered.txt.attempts"; then
+    scontrol update "JobId=$low_job" TimeLimit=1 > "$LOWDIR/update.log" 2>&1 ||
+        echo "   scontrol update failed: $(tr '\n' ' ' < "$LOWDIR/update.log")"
+fi
 
 # --- resume inside an array ------------------------------------------------------
 # One task of every array has SLURM_JOB_ID equal to the array's own number — the
@@ -1487,26 +1521,6 @@ fi
 # job runs still resumes it, and a SIGUSR1 sent by hand is not the notice (#72).
 # =================================================================================
 say "nested scripts: a program saves, a lowered limit resumes, a hand-sent notice does not"
-# It prints before it saves, so a reader stopped with it loses that line, and it
-# writes how many SIGTERM it was given.
-saving_program() {
-    cat > "$1/save.py" <<'PY'
-import signal, sys, time
-
-output, told = sys.argv[1], []
-signal.signal(signal.SIGTERM, lambda *_: told.append(time.time()))
-open(output + '.ready', 'w').close()
-while not told or time.time() < told[0] + 2:
-    time.sleep(0.1)
-print('saving', flush=True)
-with open(output + '.saved', 'w') as saved:
-    saved.write('%d\n' % len(told))
-PY
-}
-cgroup_tracked() {
-    [ "$(scontrol show config 2> /dev/null | sed -n 's/^ProctrackType *= *//p')" = proctrack/cgroup ]
-}
-
 # --- a cancelled job whose command is `bash train.sh` ----------------------------
 NESTDIR=$WORK/nested
 project "$NESTDIR"
@@ -1534,8 +1548,10 @@ if ! until_true 180 test -e "$NESTDIR/nested.txt.ready"; then
 fi
 (cd "$NESTDIR" && "$OX" cancel > cancel.log 2>&1) || true
 nest_job=$(job_named "$nest_before" nested || true)
-# Accounting says CANCELLED before the processes of the job have ended.
-until_true 30 test -s "$NESTDIR/nested.txt.saved" || true
+# Accounting says CANCELLED before the processes of the job have ended; the queue
+# says COMPLETING until they have.
+has_left() { [ "$(squeue -h -t all -j "$1" -o '%T' 2> /dev/null)" != COMPLETING ]; }
+until_true 60 has_left "$nest_job" || echo "   job $nest_job was still completing after 60 s"
 nest_saved=$(cat "$NESTDIR/nested.txt.saved" 2> /dev/null || echo none)
 nest_state=$(state_of "${nest_job:-}" || echo unknown)
 if [ "$nest_saved" = 1 ]; then
@@ -1568,34 +1584,12 @@ else
     fi
 fi
 
-# --- a time limit lowered while the job runs -------------------------------------
-# `SLURM_JOB_END_TIME` in the job's environment still names the end the first
-# limit gave: only the controller knows that the limit is what stops the job.
-LOWDIR=$WORK/lowered
-project "$LOWDIR"
-resuming_programs "$LOWDIR"
-cat >> "$LOWDIR/Oxymakefile.toml" <<'TOML'
-[rule.lowered]
-output = ["lowered.txt"]
-resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
-resume = { attempts = 3, notice = "30s" }
-shell = """
-cd . && python3 work.py {output}
-"""
-TOML
-low_before=$(next_id)
-(cd "$LOWDIR" && "$OX" run lowered.txt --executor slurm > run.log 2>&1)
-low_job=$(job_named "$low_before" lowered || true)
+# --- the job whose limit was lowered, submitted in 7e ----------------------------
 if [ -z "$low_job" ]; then
     ko lowered-limit-still-resumes "nothing was submitted: $(tail -3 "$LOWDIR/run.log" | tr '\n' ' ')"
-elif ! until_true 300 test -s "$LOWDIR/lowered.txt.attempts"; then
-    ko lowered-limit-still-resumes "job $low_job never ran (state $(state_of "$low_job" || echo unknown))"
 else
-    scontrol update "JobId=$low_job" TimeLimit=1 > "$LOWDIR/update.log" 2>&1 ||
-        echo "   scontrol update failed: $(tr '\n' ' ' < "$LOWDIR/update.log")"
-    # Two executions of a minute each, and the wait between them.
     until_true 420 resumed_to_its_end "$low_job" ||
-        echo "   job $low_job had not ended after 420 s (state $(state_of "$low_job" || echo unknown))"
+        echo "   job $low_job had not ended after 420 s"
     low_attempts=$(attempts_of "$LOWDIR/lowered.txt")
     case "$low_attempts" in
         "1 2"*) ok lowered-limit-still-resumes ;;

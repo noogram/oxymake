@@ -1101,7 +1101,8 @@ before the time limit. What the job script does with it:
   this order, about a second later:
   1. **the programs that handle it first** — `python train.py` under `bash
      train.sh`, wherever it stands — and it waits for each of them, so the
-     program has the whole of `KillWait` to write its checkpoint;
+     program has the whole of `KillWait` to write its checkpoint. If none
+     handles it, every program is told, and stops;
   2. **the shells above them are held** (`SIGSTOP`) while those programs save.
      A held shell starts nothing, so **the next command of the script does not
      run** and a `trap … EXIT` that copies results back or deletes a scratch
@@ -1114,6 +1115,7 @@ before the time limit. What the job script does with it:
   4. **what is left is told last**: a monitor in the background, `nvidia-smi`
      in a loop, anything that neither saves nor reads. It is stopped once the
      rest has ended, rather than hold the node until `SIGKILL`.
+
   `srun` is waited for and never told: SLURM signals its tasks itself, and
   telling `srun` would kill them at once.
 - **Where SLURM tells every process itself**, the script passes nothing on —
@@ -1240,20 +1242,18 @@ Four more things to know:
   from its last checkpoint. It has `KillWait` seconds after `SIGTERM` to write
   one, 30 unless the site changed it, and what it computed since the last one is
   lost: make `notice` longer than a checkpoint takes to write.
-- **A cancelled job is not resumed, and a job whose limit was lowered is.**
-  `scancel` sends the same SIGTERM as the time limit, so the script asks the
-  controller why the job is stopping — `scontrol show job`, whose
-  `Reason=TimeLimit` is the answer it acts on. A cancelled job records its end
-  like any other. A job whose limit was lowered with `scontrol update` while it
-  ran takes another execution, although `SLURM_JOB_END_TIME` in its environment
-  still names the end its first limit gave. Only when the controller does not
-  answer at all does the script fall back on comparing the job's end time with
-  the clock.
+- **A cancelled job is not resumed.** `scancel` sends the same SIGTERM as the
+  time limit, so the script asks the controller why the job is stopping: only
+  `Reason=TimeLimit` in the answer of `scontrol show job` leads to another
+  execution, and a job stopped for any other reason records its end like any
+  other. A limit changed with `scontrol update` while the job runs is followed.
+  If the controller does not answer, the script compares the clock with the end
+  time SLURM gave the job when it started, which it does from 23.02 on.
 - **A SIGUSR1 sent by hand is a request for a checkpoint, not the notice.**
   `scancel --batch --signal=USR1` hours before the limit reaches the program as
-  the notice does, but the job is not resumed on it: the script asks the
-  controller, which still reports the job as running with its end time far
-  away. An ordinary failure after such a signal is a failure.
+  the notice does, but the job is not resumed on it: a SIGUSR1 counts as the
+  notice only when the controller puts the end of the job less than `notice`
+  plus 90 seconds away. An ordinary failure after such a signal is a failure.
 
 Two things `resume` does not do: it is not retries of an ordinary failure (one
 before the notice fails at once, as always), and it chooses no checkpoint
