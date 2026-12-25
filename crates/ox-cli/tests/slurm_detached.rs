@@ -530,13 +530,15 @@ if [ -e "$F/hold" ]; then
 fi
 for argument do script="$argument"; done
 # A mixed run submits several jobs at once: one allocation at a time, or two
-# jobs would take the same ID.
-while ! mkdir "$F/next_id.lock" 2> /dev/null; do sleep 0.01; done
+# jobs would take the same ID. `set -C` creates the file with O_EXCL; `mkdir`
+# is no lock here, that of Ubuntu 26.04 (uutils 0.8) can succeed for two
+# callers at once.
+while ! (set -C; : > "$F/next_id.lock") 2> /dev/null; do sleep 0.01; done
 id=$(cat "$F/next_id")
 echo $((id + 1)) > "$F/next_id"
 d="$F/jobs/$id"
 mkdir -p "$d"
-rmdir "$F/next_id.lock"
+rm "$F/next_id.lock"
 cp "$script" "$d/script"
 printf '%s\n' "$@" > "$d/args"
 echo PENDING > "$d/state"
