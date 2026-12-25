@@ -201,7 +201,9 @@ pub(crate) fn structural(
             "extra_flags",
             "omit_flags",
             "poll_interval",
+            "job_array",
         ],
+        "job_array" => &["enabled", "max_concurrent"],
         "log" => &["stdout", "stderr"],
         "environment" => &["uv", "conda", "docker", "nix", "apptainer"],
         "input" => &["path", "name", "format"],
@@ -259,6 +261,18 @@ pub(crate) fn structural(
             format!("{location}.{key}")
         };
         if !allowed.contains(&key.as_str()) {
+            // A key the guide once documented and the executor never read is
+            // refused by the name of what replaces it, not as an unknown one.
+            if kind == "slurm"
+                && let Some((_, replacement)) = crate::parse::REPLACED_SLURM_KEYS
+                    .iter()
+                    .find(|(name, _)| *name == key)
+            {
+                return Err(error(
+                    path,
+                    format!("`{at}` is not read; use `executor.slurm.{replacement}` instead"),
+                ));
+            }
             return Err(error(
                 path,
                 format!("unknown structural key `{at}` under schema 2"),
@@ -289,6 +303,7 @@ pub(crate) fn structural(
             ("root" | "rule", "environment")
             | ("root", "executor")
             | ("executor", "slurm")
+            | ("slurm", "job_array")
             | ("rule", "log" | "error_strategy" | "when") => structural(child, path, &at, key)?,
             ("rule", "input" | "output") => {
                 if let Some(items) = child.as_array() {

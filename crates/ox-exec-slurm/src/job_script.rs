@@ -7,7 +7,7 @@ use ox_core::model::{ConcreteJob, ExecutionBlock, Resume};
 
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
-use crate::job_array::{ArrayTaskParams, JobArraySpec};
+use crate::job_array::Unit;
 use crate::job_options::{self, JobOptions};
 use crate::job_trace;
 
@@ -407,159 +407,63 @@ fn resolve_command(job: &ConcreteJob) -> Result<String, SlurmError> {
     }
 }
 
-/// Generate a job array sbatch script and the associated params file.
+/// The script of one job array: the options its tasks share, and one line
+/// that runs the task's own `job.sh`.
 ///
-/// The params file is a JSON-lines file (one JSON object per line) mapping
-/// `SLURM_ARRAY_TASK_ID` to the wildcard values and command for each task.
-/// The script reads the appropriate line at runtime.
+/// Every task already has its directory, its `job.sh` with the definition of
+/// what it computes, its `started`, its `ended` and its log; `job.sh` sets
+/// the rule's variables, enters its environment and checks its declared
+/// outputs. The array's script repeats none of it: it only chooses a task.
 ///
-/// Returns `(script_content, params_content)`.
-pub fn generate_array(
-    spec: &JobArraySpec,
+/// `array_dir/<index>` is a link to the task's own directory, so SLURM
+/// writes the log there itself, under the name `ox logs` reads, with its own
+/// messages — the time limit, the memory. The output is not redirected in
+/// the script, which would send those messages elsewhere.
+pub fn array_script(
+    unit: &Unit,
+    template: &ConcreteJob,
     config: &SlurmConfig,
-    staging_dir: &Path,
+    array_dir: &Path,
     excluded_nodes: &[String],
-    project_dir: &Path,
     max_concurrent: Option<usize>,
-) -> Result<(String, String), SlurmError> {
-    if spec.is_empty() {
-        return Err(SlurmError::SubmitFailed("empty job array".into()));
-    }
-
-    // Use the first job as a template for shared properties (resources, env, etc.).
-    let template = &spec.jobs[0];
-    // A task of an array runs through `eval`, with neither the relay that
-    // carries the notice to the program nor the tail that requeues the task,
-    // and `scontrol requeue` of an array's own ID requeues every task of it.
-    // Issue #75 is where the two meet.
-    if template.resume.is_some() {
-        return Err(SlurmError::SubmitFailed(format!(
-            "rule '{}' declares `resume`, which a job array does not carry yet (#75); \
-             set job_array.enabled = false for this run",
-            spec.rule
-        )));
-    }
-
-    let mut script = String::with_capacity(4096);
-
-    // Shebang
+) -> Result<String, SlurmError> {
+    let mut script = String::with_capacity(1024);
     script.push_str("#!/bin/bash\n");
 
-    // --- SBATCH directives ---
-    let job_name = format!("ox_array_{}", spec.rule);
-    let job_name = truncate_to_char_boundary(&job_name, 255);
-    write_directive(&mut script, "--job-name", job_name);
+    // The array takes the rule's name; each task is told apart by its index.
+    let job_name = format!("ox_{}", unit.rule);
+    write_directive(
+        &mut script,
+        "--job-name",
+        truncate_to_char_boundary(&job_name, 255),
+    );
+    write_directive(&mut script, "--array", &unit.array_flag(max_concurrent));
+    // `%A` is the array, `%a` the task: `<array dir>/<index>` is the link to
+    // the task's directory, and `slurm-<array>_<index>.log` is `log_name`.
+    let log_path = array_dir.join("%a").join(log_name("%A_%a"));
+    write_directive(&mut script, "--output", &log_path.display().to_string());
 
-    // Array directive
-    let array_val = spec.array_flag(max_concurrent);
-    write_directive(&mut script, "--array", &array_val);
-
-    // Output/error use %A (array parent ID) and %a (task index)
-    let out_path = staging_dir.join("slurm-%A_%a.out");
-    let err_path = staging_dir.join("slurm-%A_%a.err");
-    write_directive(&mut script, "--output", &out_path.display().to_string());
-    write_directive(&mut script, "--error", &err_path.display().to_string());
-
-    // The same option list as a single job, from the template (#70).
+    // The same option list as a single job, from any task of the array:
+    // `plan` grouped them because `job_options::compute` gives them all the
+    // same one.
     for flag in options(template, config)?.as_flags() {
         script.push_str(&format!("#SBATCH {flag}\n"));
     }
-
-    // Excluded nodes
     if !excluded_nodes.is_empty() {
         write_directive(&mut script, "--exclude", &excluded_nodes.join(","));
     }
 
     script.push('\n');
-
-    // --- Environment setup ---
-    // Every task of an array shares the template's environment; its prelude
-    // runs once, in the shell that runs each task's command.
-    script.push_str("# --- Environment setup ---\n");
-    script.push_str("set -euo pipefail\n");
-    script.push_str(&wrap("true", template)?.prelude);
-    script.push('\n');
-
-    // --- Working directory ---
-    script.push_str("# --- Working directory ---\n");
-    script.push_str(&format!("cd \"{}\"\n\n", project_dir.display()));
-
-    // --- Array dispatch ---
-    // The params file lives next to the script. Each line is a JSON object
-    // keyed by `index`. We use `sed` to extract the line matching our task ID.
-    script.push_str("# --- Array task dispatch ---\n");
-    script.push_str("PARAMS_FILE=\"$(dirname \"$0\")/array_params.jsonl\"\n");
-    script.push_str("TASK_LINE=$(sed -n \"$((SLURM_ARRAY_TASK_ID + 1))p\" \"$PARAMS_FILE\")\n");
-    script.push_str("if [ -z \"$TASK_LINE\" ]; then\n");
-    script
-        .push_str("  echo \"ERROR: no params for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID\" >&2\n");
-    script.push_str("  exit 1\n");
-    script.push_str("fi\n\n");
-
-    // Values are quoted by Python's shlex.quote before eval; emitting raw
-    // JSON values here would permit command substitution in the job shell.
-    script.push_str("# Export declared environment variables safely\n");
-    script.push_str("eval \"$(printf '%s' \"$TASK_LINE\" | python3 -c 'import sys,json,shlex; d=json.load(sys.stdin); print(\"\\n\".join(\"export \"+k+\"=\"+shlex.quote(v) for k,v in d[\"env\"].items()))')\"\n\n");
-
-    // Export wildcards as environment variables (OX_WC_<name>=<value>)
-    script.push_str("# Export wildcard values as environment variables\n");
-    script.push_str("export OX_JOB_ID=$(echo \"$TASK_LINE\" | ");
-    // Use python for reliable JSON parsing (available on virtually all HPC systems)
-    script.push_str("python3 -c 'import sys,json; print(json.load(sys.stdin)[\"job_id\"])')\n");
-
-    // Extract and export each wildcard
-    if let Some(first_job) = spec.jobs.first() {
-        for wc_name in first_job.wildcards.keys() {
-            script.push_str(&format!(
-                "export OX_WC_{name}=$(echo \"$TASK_LINE\" | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"wildcards\"][\"{name}\"])')\n",
-                name = wc_name,
-            ));
-        }
-    }
-    script.push('\n');
-
-    // --- Create output directories ---
-    // Collect all unique output dirs across all tasks in the array.
-    {
-        use std::collections::BTreeSet;
-        let mut all_dirs = BTreeSet::new();
-        for job in &spec.jobs {
-            for dir in collect_output_dirs(job) {
-                all_dirs.insert(dir);
-            }
-        }
-        if !all_dirs.is_empty() {
-            script.push_str("# --- Create output directories ---\n");
-            for dir in &all_dirs {
-                script.push_str(&format!("mkdir -p \"{dir}\"\n"));
-            }
-            script.push('\n');
-        }
-    }
-
-    // Extract and execute the command
-    script.push_str("# --- Execute command ---\n");
-    script.push_str("TASK_CMD=$(echo \"$TASK_LINE\" | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"command\"])')\n");
-    script.push_str("eval \"$TASK_CMD\"\n");
-
-    // --- Generate params file (JSON lines) ---
-    let mut params = String::with_capacity(1024);
-    for (index, job) in spec.jobs.iter().enumerate() {
-        let command = wrap(&resolve_command(job)?, job)?.command;
-        let entry = ArrayTaskParams {
-            index,
-            job_id: job.id.as_str().to_string(),
-            wildcards: job.wildcards.clone(),
-            env: job.env.clone(),
-            command,
-        };
-        let line = serde_json::to_string(&entry)
-            .map_err(|e| SlurmError::ParseError(format!("failed to serialize params: {e}")))?;
-        params.push_str(&line);
-        params.push('\n');
-    }
-
-    Ok((script, params))
+    // `exec`, so that the batch shell is the one running `job.sh`: a signal
+    // sent to it alone (`--signal=B:USR1@<notice>`) must reach the relay and
+    // the handlers of the task, not a parent that waits.
+    script.push_str("# The task's own job.sh, through the link named by its index.\n");
+    script.push_str(&format!(
+        "exec bash {}/\"$SLURM_ARRAY_TASK_ID\"/{}\n",
+        shell_quote(&array_dir.display().to_string()),
+        job_trace::SCRIPT,
+    ));
+    Ok(script)
 }
 
 fn write_declared_env(script: &mut String, env: &std::collections::BTreeMap<String, String>) {
@@ -602,6 +506,7 @@ fn wrap(command: &str, job: &ConcreteJob) -> Result<environment::Wrapped, SlurmE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_array::Task;
     use crate::job_trace::{JobTrace, TraceMismatch};
     use ox_core::model::*;
     use std::collections::{BTreeMap, HashMap};
@@ -1738,41 +1643,10 @@ mod tests {
         assert_eq!(wrapped, bare);
     }
 
-    /// Every task of an array runs in the declared environment too (#73).
-    #[test]
-    fn an_array_wraps_every_task() {
-        let mut job = test_job("j-105", "python train.py");
-        job.environment = Some(EnvSpec::Uv {
-            project: Some("pyproject.toml".into()),
-            requirements: None,
-        });
-        let spec = JobArraySpec {
-            rule: job.rule.clone(),
-            jobs: vec![job],
-        };
-        let (script, params) = generate_array(
-            &spec,
-            &test_config(),
-            &PathBuf::from("/scratch/staging"),
-            &[],
-            &test_project_dir(),
-            None,
-        )
-        .unwrap();
-        assert!(params.contains("uv run --no-sync --offline"), "{params}");
-        assert!(!script.contains("module load"), "{script}");
-    }
-
-    fn test_wildcard_job(id: &str, sample: &str) -> ConcreteJob {
-        let mut job = test_job(id, &format!("process --sample={sample}"));
-        job.rule = RuleName::from("align");
-        job.wildcards.insert("sample".into(), sample.into());
-        job
-    }
-
-    /// H25: job names longer than 255 bytes must be truncated on a UTF-8
-    /// character boundary — a raw byte slice panics when byte 255 falls
-    /// inside a multi-byte character (rule names are user input).
+    /// The array's script holds the common options and one line of body:
+    /// the task's own `job.sh`, through the link named by its index.
+    /// A rule whose name is long and not ASCII: the job name is cut to the
+    /// 255 bytes SLURM takes, and never inside a character.
     #[test]
     fn long_non_ascii_job_name_does_not_panic() {
         // "a" + 90 × "日" (3 bytes each) → byte 255 of the final job name
@@ -1784,157 +1658,199 @@ mod tests {
 
         let script = generate(&job, &config, &staging, &[], &test_project_dir()).unwrap();
 
-        let name_line = script
-            .lines()
-            .find(|l| l.starts_with("#SBATCH --job-name="))
-            .expect("job-name directive present");
-        let name = name_line.trim_start_matches("#SBATCH --job-name=");
-        assert!(
-            name.len() <= 255,
-            "job name must fit SLURM's 255-byte limit"
-        );
-        assert!(name.starts_with("ox_a日"));
+        let name = job_name_of(&script);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.starts_with("ox_a日"), "{name}");
     }
 
-    /// H25 (array variant): same guarantee for `generate_array`.
+    /// The same for the script of an array, whose name is the rule's alone.
     #[test]
-    fn long_non_ascii_array_job_name_does_not_panic() {
-        let mut j1 = test_wildcard_job("j-1", "A");
-        let rule = RuleName::from(format!("a{}", "日".repeat(90)).as_str());
-        j1.rule = rule.clone();
-        let spec = JobArraySpec {
-            rule,
-            jobs: vec![j1],
-        };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-
-        let (script, _) =
-            generate_array(&spec, &config, &staging, &[], &test_project_dir(), None).unwrap();
-        let name_line = script
-            .lines()
-            .find(|l| l.starts_with("#SBATCH --job-name="))
-            .expect("job-name directive present");
-        assert!(name_line.trim_start_matches("#SBATCH --job-name=").len() <= 255);
-    }
-
-    #[test]
-    fn generates_array_script() {
-        let spec = JobArraySpec {
-            rule: RuleName::from("align"),
-            jobs: vec![
-                test_wildcard_job("j-1", "A"),
-                test_wildcard_job("j-2", "B"),
-                test_wildcard_job("j-3", "C"),
+    fn long_non_ascii_array_name_does_not_panic() {
+        let mut job = test_job("j-utf8", "echo hello");
+        job.rule = RuleName::from(format!("a{}", "日".repeat(90)).as_str());
+        let unit = Unit {
+            rule: job.rule.clone(),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-utf8"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-other"),
+                    index: 1,
+                },
             ],
+            after: Vec::new(),
+            corresponds_to: None,
         };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001/array_align");
+        let script = array_script(
+            &unit,
+            &job,
+            &test_config(),
+            Path::new("/scratch/staging/run-001/arrays/0"),
+            &[],
+            None,
+        )
+        .unwrap();
 
-        let (script, params) =
-            generate_array(&spec, &config, &staging, &[], &test_project_dir(), None).unwrap();
+        let name = job_name_of(&script);
+        assert!(name.len() <= 255, "{name}");
+        assert!(name.starts_with("ox_a日"), "{name}");
+    }
 
-        // Script basics
-        assert!(script.starts_with("#!/bin/bash\n"));
-        assert!(script.contains("#SBATCH --job-name=ox_array_align"));
-        assert!(script.contains("#SBATCH --array=0-2"));
-        assert!(script.contains("#SBATCH --partition=gpu"));
-        assert!(script.contains("#SBATCH --account=lab-01"));
-
-        // Array dispatch mechanism
-        assert!(script.contains("PARAMS_FILE="));
-        assert!(script.contains("SLURM_ARRAY_TASK_ID"));
-        assert!(script.contains("array_params.jsonl"));
-        assert!(script.contains("eval \"$TASK_CMD\""));
-
-        // Wildcard exports
-        assert!(script.contains("OX_WC_sample"));
-
-        // Params file has 3 lines (one per task)
-        let lines: Vec<&str> = params.lines().collect();
-        assert_eq!(lines.len(), 3);
-
-        // Each line is valid JSON with expected fields
-        let entry0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(entry0["index"], 0);
-        assert_eq!(entry0["job_id"], "j-1");
-        assert_eq!(entry0["wildcards"]["sample"], "A");
-        assert!(entry0["env"].is_object());
-        assert!(entry0["command"].as_str().unwrap().contains("--sample=A"));
-
-        let entry2: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(entry2["index"], 2);
-        assert_eq!(entry2["job_id"], "j-3");
-        assert_eq!(entry2["wildcards"]["sample"], "C");
+    /// The job name the script declares.
+    fn job_name_of(script: &str) -> &str {
+        script
+            .lines()
+            .find(|line| line.starts_with("#SBATCH --job-name="))
+            .expect("job-name directive present")
+            .trim_start_matches("#SBATCH --job-name=")
     }
 
     #[test]
-    fn array_script_with_throttle() {
-        let spec = JobArraySpec {
-            rule: RuleName::from("count"),
-            jobs: vec![
-                test_wildcard_job("j-1", "X"),
-                test_wildcard_job("j-2", "Y"),
-                test_wildcard_job("j-3", "Z"),
+    fn an_array_script_runs_the_tasks_own_job_script() {
+        let unit = Unit {
+            rule: RuleName::from("sweep"),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-1"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-2"),
+                    index: 2,
+                },
             ],
+            after: vec![],
+            corresponds_to: None,
         };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001/array_count");
+        let job = test_job("j-1", "python train.py");
+        let config = SlurmConfig::default();
+        let dir = PathBuf::from("/scratch/run-1/arrays/0");
+        let script = array_script(&unit, &job, &config, &dir, &[], Some(3)).unwrap();
 
-        let (script, _) =
-            generate_array(&spec, &config, &staging, &[], &test_project_dir(), Some(2)).unwrap();
-
+        assert!(script.contains("#SBATCH --job-name=ox_sweep\n"), "{script}");
+        // The indexes are named, holes included: SLURM pairs equal indexes.
+        assert!(script.contains("#SBATCH --array=0,2%3\n"), "{script}");
         assert!(
-            script.contains("#SBATCH --array=0-2%2"),
-            "expected throttled array flag, got:\n{script}"
+            script.contains("#SBATCH --output=/scratch/run-1/arrays/0/%a/slurm-%A_%a.log\n"),
+            "{script}"
+        );
+        assert!(
+            script
+                .contains("exec bash '/scratch/run-1/arrays/0'/\"$SLURM_ARRAY_TASK_ID\"/job.sh\n"),
+            "{script}"
+        );
+        // Nothing of the task's own script is repeated here: no environment,
+        // no output check, no redirection that would take SLURM's own
+        // messages away from the task's log.
+        assert!(!script.contains("mkdir -p"), "{script}");
+        assert!(!script.contains("python3"), "{script}");
+        assert!(!script.contains('>'), "{script}");
+    }
+
+    /// The whole path is quoted, so a project directory with a space works.
+    #[test]
+    fn an_array_directory_may_hold_a_space() {
+        let unit = Unit {
+            rule: RuleName::from("sweep"),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-1"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-2"),
+                    index: 1,
+                },
+            ],
+            after: vec![],
+            corresponds_to: None,
+        };
+        let job = test_job("j-1", "echo hi");
+        let dir = PathBuf::from("/scratch/my runs/arrays/0");
+        let script = array_script(&unit, &job, &SlurmConfig::default(), &dir, &[], None).unwrap();
+        assert!(
+            script
+                .contains("exec bash '/scratch/my runs/arrays/0'/\"$SLURM_ARRAY_TASK_ID\"/job.sh"),
+            "{script}"
+        );
+        assert!(
+            script.contains("#SBATCH --output=\"/scratch/my runs/arrays/0/%a/slurm-%A_%a.log\""),
+            "{script}"
         );
     }
 
+    /// A rule that resumes keeps its `--requeue`, its `--open-mode` and its
+    /// `--signal` in the array, which carries the same option list as a
+    /// single job: they are fields of `JobOptions` like the others (#72).
     #[test]
-    fn array_script_uses_percent_a_for_logs() {
-        let spec = JobArraySpec {
-            rule: RuleName::from("align"),
-            jobs: vec![test_wildcard_job("j-1", "A"), test_wildcard_job("j-2", "B")],
+    fn an_array_carries_the_options_a_resuming_rule_needs() {
+        let unit = Unit {
+            rule: RuleName::from("train"),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-1"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-2"),
+                    index: 1,
+                },
+            ],
+            after: vec![],
+            corresponds_to: None,
         };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-
-        let (script, _) =
-            generate_array(&spec, &config, &staging, &[], &test_project_dir(), None).unwrap();
-
-        // Array jobs should use %A (parent ID) and %a (task index) in log paths
-        assert!(
-            script.contains("%A_%a"),
-            "expected array log pattern %%A_%%a, got:\n{script}"
-        );
+        let mut job = test_job("j-1", "python train.py");
+        job.resume = Some(Resume {
+            attempts: 3,
+            notice: Duration::from_secs(60),
+        });
+        job.resources
+            .insert("time".into(), ResourceValue::Str("01:00:00".into()));
+        let script = array_script(
+            &unit,
+            &job,
+            &SlurmConfig::default(),
+            Path::new("/scratch/run-1/arrays/0"),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(script.contains("#SBATCH --requeue\n"), "{script}");
+        assert!(script.contains("#SBATCH --open-mode=append\n"), "{script}");
+        assert!(script.contains("#SBATCH --signal=B:USR1@60\n"), "{script}");
     }
 
+    /// Excluded nodes reach the array as they reach a single job.
     #[test]
-    fn array_script_cds_to_project_dir() {
-        let spec = JobArraySpec {
-            rule: RuleName::from("align"),
-            jobs: vec![test_wildcard_job("j-1", "A")],
+    fn an_array_excludes_the_nodes_that_failed() {
+        let unit = Unit {
+            rule: RuleName::from("sweep"),
+            tasks: vec![
+                Task {
+                    job: JobId::from("j-1"),
+                    index: 0,
+                },
+                Task {
+                    job: JobId::from("j-2"),
+                    index: 1,
+                },
+            ],
+            after: vec![],
+            corresponds_to: None,
         };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-        let project = PathBuf::from("/data/projects/pipeline");
-
-        let (script, _) = generate_array(&spec, &config, &staging, &[], &project, None).unwrap();
-
-        assert!(script.contains("cd \"/data/projects/pipeline\""));
-    }
-
-    #[test]
-    fn array_script_empty_spec_fails() {
-        let spec = JobArraySpec {
-            rule: RuleName::from("empty"),
-            jobs: vec![],
-        };
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging");
-
-        let result = generate_array(&spec, &config, &staging, &[], &test_project_dir(), None);
-        assert!(result.is_err());
+        let job = test_job("j-1", "echo hi");
+        let script = array_script(
+            &unit,
+            &job,
+            &SlurmConfig::default(),
+            Path::new("/scratch/run-1/arrays/0"),
+            &["c3".into()],
+            None,
+        )
+        .unwrap();
+        assert!(script.contains("#SBATCH --exclude=c3\n"), "{script}");
     }
 
     // ----------------------------------------------------------------------

@@ -58,14 +58,17 @@ these keys:
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
 | `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT, for the address this file names |
 | `poll_interval` | `30` | Seconds, 1 to 86 400: the shortest time between two questions one `ox` process asks SLURM. It grows to four times that while no job changes state |
+| `job_array.enabled` | `true` | Whether a sweep of one rule is submitted as one job array |
+| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1 |
 
 `--partition`, `--account`, `--qos` and `--slurm-api` on `ox run` override the
 file. In `staging_dir`, a leading `~` and each `$NAME` or `${NAME}` is replaced
 from the environment, and a name that is not set is an error reported before
 anything is submitted; a relative path is taken relative to the project
-directory. `mode`, `max_submit`, `poll_interval_min`, `poll_interval_max` and
-`[executor.slurm.job_array]` are **not read** — format 1 ignores them in
-silence, format 2 rejects the unknown ones. See
+directory. `mode` is parsed and dropped. `max_submit`, `poll_interval_min` and
+`poll_interval_max` are **not read**, and each says what replaces it —
+`job_array.max_concurrent` for the first, `poll_interval` for the two others:
+format 1 warns, format 2 refuses the key by the name of its replacement. See
 [OxyMake × SLURM](../concepts/slurm-integration.md#configuration).
 
 ## User Global Config

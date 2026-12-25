@@ -522,7 +522,7 @@ impl SlurmRestClient {
             .unwrap_or(-1);
 
         SacctRecord {
-            job_id: info.job_id,
+            job_id: crate::submission::SubmissionId::of_job(info.job_id),
             state,
             exit_code,
             // The job endpoint reports neither usage nor, as parsed here,
@@ -780,7 +780,7 @@ mod tests {
             array_task_id: None,
         };
         let record = SlurmRestClient::job_info_to_sacct_record(&info);
-        assert_eq!(record.job_id, 42);
+        assert_eq!(record.job_id.as_str(), "42");
         assert_eq!(record.state, "COMPLETED");
         assert_eq!(record.exit_code, 0);
         assert_eq!(record.node, "node01");
