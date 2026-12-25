@@ -961,21 +961,6 @@ impl Executor for SlurmExecutor {
             total_jobs
         ));
 
-        let mut warned = HashSet::new();
-        for job_id in &topo_order {
-            if let Some(job) = graph.get_job(job_id)
-                && !skip_jobs.contains(job_id)
-                && !context.in_flight.contains_key(job_id)
-                && let Some(kind) = job_script::unapplied_environment(job)
-                && warned.insert(&job.rule)
-            {
-                self.emit_message(format!(
-                    "Warning: rule '{}' declares a {kind} environment that SLURM job scripts do not apply: its command runs in the environment of the job, and its outputs are not cached",
-                    job.rule
-                ));
-            }
-        }
-
         // Create staging directory for this run.
         let run_staging = self.config.staging_dir.join(&ctx.run_id);
         tokio::fs::create_dir_all(&run_staging).await?;

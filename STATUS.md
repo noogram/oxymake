@@ -571,6 +571,15 @@ Run-label support adds unstable Rust surfaces
 `ox_report_json::reporter::JsonReporter::with_metadata`. Existing `begin_run`
 callers and legacy database rows default to empty labels.
 
+The `ox_core::environment` module is an **unstable** Rust surface: `wrap`,
+`preparation`, `tool_variables`, `Wrap`, `Wrapped`, `Preparation`,
+`PrepareStep`, `Refused`, `label`, `conda_env_name`, `is_conda_file` and
+`container_command`. It is the
+one answer to what command runs a rule inside the environment it declares, and
+to what a host must prepare first; the local and SLURM backends both ask it. It
+replaces `ox_exec_slurm::job_script::unapplied_environment`, which is gone
+(#73).
+
 `ox_core::job_graph::JobGraph::priority_topological_order` is an **unstable**
 Rust API for priority-aware, insertion-stable topological ordering. Ray's DAG
 driver uses it for submission; existing `topological_order` callers are unchanged.

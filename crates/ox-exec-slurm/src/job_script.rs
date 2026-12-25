@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use ox_core::model::{ConcreteJob, EnvSpec, ExecutionBlock};
+use ox_core::environment::{self, Wrap};
+use ox_core::model::{ConcreteJob, ExecutionBlock};
 
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
@@ -63,9 +64,10 @@ pub fn generate(
     script.push('\n');
 
     // --- Environment setup ---
+    let wrapped = wrap(&resolve_command(job)?, job)?;
     script.push_str("# --- Environment setup ---\n");
     script.push_str("set -euo pipefail\n");
-    generate_env_setup(&mut script, &job.environment);
+    script.push_str(&wrapped.prelude);
     write_declared_env(&mut script, &job.env);
     script.push('\n');
 
@@ -95,7 +97,7 @@ pub fn generate(
     script.push('\n');
 
     script.push_str("# --- Execute command ---\n");
-    script.push_str(&run_command(&resolve_command(job)?));
+    script.push_str(&run_command(&wrapped.command));
     script.push('\n');
 
     script.push_str("# --- Record the outputs for ox ---\n");
@@ -264,9 +266,11 @@ pub fn generate_array(
     script.push('\n');
 
     // --- Environment setup ---
+    // Every task of an array shares the template's environment; its prelude
+    // runs once, in the shell that runs each task's command.
     script.push_str("# --- Environment setup ---\n");
     script.push_str("set -euo pipefail\n");
-    generate_env_setup(&mut script, &template.environment);
+    script.push_str(&wrap("true", template)?.prelude);
     script.push('\n');
 
     // --- Working directory ---
@@ -334,7 +338,7 @@ pub fn generate_array(
     // --- Generate params file (JSON lines) ---
     let mut params = String::with_capacity(1024);
     for (index, job) in spec.jobs.iter().enumerate() {
-        let command = resolve_command(job)?;
+        let command = wrap(&resolve_command(job)?, job)?.command;
         let entry = ArrayTaskParams {
             index,
             job_id: job.id.as_str().to_string(),
@@ -365,70 +369,27 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Kind of the environment `job` declares when its script does not run the
-/// command inside it. What such a job produces does not depend on the declared
-/// environment, so it must not be cached under it.
-pub fn unapplied_environment(job: &ConcreteJob) -> Option<&'static str> {
-    match &job.environment {
-        None | Some(EnvSpec::System | EnvSpec::Conda { .. }) => None,
-        // The script installs a requirements file, but creates and activates
-        // no environment to install it into, so the command does not run in
-        // the one the rule declares (#73).
-        Some(EnvSpec::Uv {
-            requirements: Some(_),
-            ..
-        }) => Some("uv requirements"),
-        Some(EnvSpec::Uv { .. }) => Some("uv project"),
-        Some(EnvSpec::Docker { .. }) => Some("docker"),
-        Some(EnvSpec::Apptainer { .. }) => Some("apptainer"),
-        Some(EnvSpec::Nix { .. }) => Some("nix"),
-    }
-}
-
-/// Generate environment setup lines for the sbatch script.
-fn generate_env_setup(script: &mut String, env: &Option<EnvSpec>) {
-    match env {
-        None | Some(EnvSpec::System) => {
-            script.push_str("# No special environment\n");
-        }
-        Some(EnvSpec::Conda { env: env_val }) => {
-            script.push_str("# Conda environment\n");
-            script.push_str("module load conda 2>/dev/null || true\n");
-            script.push_str("eval \"$(conda shell.bash hook)\"\n");
-            script.push_str(&format!("conda activate {env_val}\n"));
-        }
-        Some(EnvSpec::Docker { image }) => {
-            // Docker is typically not available on HPC — warn and use Apptainer.
-            script.push_str("# WARNING: Docker not supported on most HPC clusters.\n");
-            script.push_str(
-                "# Consider using Apptainer (environment = { apptainer = \"image.sif\" }).\n",
-            );
-            script.push_str(&format!(
-                "echo 'WARNING: Docker executor on SLURM — using apptainer exec {image} instead' >&2\n"
-            ));
-            script.push_str(&format!(
-                "OXYMAKE_CONTAINER_CMD=\"apptainer exec {image}\"\n"
-            ));
-        }
-        Some(EnvSpec::Apptainer { image }) => {
-            script.push_str("# Apptainer container\n");
-            script.push_str(&format!(
-                "OXYMAKE_CONTAINER_CMD=\"apptainer exec {image}\"\n"
-            ));
-        }
-        Some(EnvSpec::Uv { requirements, .. }) => {
-            script.push_str("# uv Python environment\n");
-            script.push_str("module load uv 2>/dev/null || true\n");
-            if let Some(req) = requirements {
-                script.push_str(&format!("uv pip install -r {req}\n"));
-            }
-        }
-        Some(EnvSpec::Nix { expr }) => {
-            script.push_str("# Nix environment\n");
-            script.push_str("# Note: nix develop must be available on compute nodes\n");
-            let _ = expr; // Nix wrapping happens at command level
-        }
-    }
+/// The command of `job` inside the environment its rule declares, and the
+/// lines the job's own shell runs first.
+///
+/// The job runs on a compute node, which on many sites — Jean Zay among them
+/// — has no route to the network: the wrapper is told to resolve nothing, and
+/// what the environment needs is made ready before submission by the step of
+/// `ox run` that prepares environments (#73).
+///
+/// # Errors
+///
+/// [`SlurmError::SubmitFailed`] for an environment no job script can enter.
+/// `ox run` refuses the same environments before the first `sbatch`; this is
+/// the backstop, so that no script can be written for one.
+fn wrap(command: &str, job: &ConcreteJob) -> Result<environment::Wrapped, SlurmError> {
+    let shell = job
+        .shell_executable
+        .as_deref()
+        .unwrap_or(ox_core::model::DEFAULT_SHELL);
+    environment::wrap(command, job.environment.as_ref(), &Wrap::offline(shell)).map_err(|refused| {
+        SlurmError::SubmitFailed(format!("rule '{}' declares {refused}", job.rule))
+    })
 }
 
 #[cfg(test)]
@@ -712,39 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn environments_the_script_does_not_apply_are_named() {
-        let mut job = test_job("j-011", "python train.py");
-        assert_eq!(unapplied_environment(&job), None);
-        for (environment, expected) in [
-            (EnvSpec::System, None),
-            (EnvSpec::Conda { env: "ml".into() }, None),
-            (
-                EnvSpec::Uv {
-                    project: None,
-                    requirements: Some("requirements.txt".into()),
-                },
-                Some("uv requirements"),
-            ),
-            (
-                EnvSpec::Uv {
-                    project: None,
-                    requirements: None,
-                },
-                Some("uv project"),
-            ),
-            (
-                EnvSpec::Apptainer {
-                    image: "image.sif".into(),
-                },
-                Some("apptainer"),
-            ),
-        ] {
-            job.environment = Some(environment);
-            assert_eq!(unapplied_environment(&job), expected);
-        }
-    }
-
-    #[test]
     fn excluded_nodes_in_script() {
         let job = test_job("j-002", "hostname");
         let config = test_config();
@@ -816,55 +744,234 @@ mod tests {
         );
     }
 
+    /// The script of every environment a compute node can enter holds the
+    /// wrapped command, and no step that resolves or downloads anything (#73).
     #[test]
-    fn conda_env_setup() {
-        let mut job = test_job("j-003", "python train.py");
+    fn each_environment_wraps_the_command_without_installing() {
+        let mut job = test_job("j-100", "python train.py");
+        for (environment, expected) in [
+            (
+                EnvSpec::Uv {
+                    project: Some("pyproject.toml".into()),
+                    requirements: None,
+                },
+                "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+            ),
+            (
+                EnvSpec::Uv {
+                    project: None,
+                    requirements: Some("requirements.txt".into()),
+                },
+                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+            ),
+            (
+                EnvSpec::Apptainer {
+                    image: "image.sif".into(),
+                },
+                "apptainer exec 'image.sif' '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+            ),
+            (
+                EnvSpec::Nix {
+                    expr: ".#default".into(),
+                },
+                "nix develop --offline '.#default' -c '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+            ),
+        ] {
+            job.environment = Some(environment.clone());
+            let script = generate(
+                &job,
+                &test_config(),
+                &PathBuf::from("/scratch/staging"),
+                &[],
+                &test_project_dir(),
+            )
+            .unwrap();
+            assert!(script.contains(expected), "{environment:?}: {script}");
+            for installs in [
+                "uv pip install",
+                "uv sync",
+                "uv run --with-requirements",
+                "conda env create",
+                "conda env update",
+                "module load",
+            ] {
+                assert!(!script.contains(installs), "{installs}: {script}");
+            }
+        }
+    }
+
+    /// conda is entered in the command's own shell: no `conda run` stands
+    /// between SLURM's signals and the program. `conda activate` sources the
+    /// activation scripts of the packages, some of which read variables that
+    /// are not set, so `set -u` is off around it (#73).
+    #[test]
+    fn conda_is_activated_in_the_command_shell() {
+        let mut job = test_job("j-101", "python train.py");
+        job.environment = Some(EnvSpec::Conda { env: "ml".into() });
+        let script = generate(
+            &job,
+            &test_config(),
+            &PathBuf::from("/scratch/staging"),
+            &[],
+            &test_project_dir(),
+        )
+        .unwrap();
+        assert!(
+            script.contains(
+                "set +u\neval \"$(conda shell.bash hook)\"\nconda activate 'ml'\nset -u\n"
+            ),
+            "{script}"
+        );
+        assert!(!script.contains("conda run"), "{script}");
+        // The site's own `conda` is loaded before `ox run`, not here.
+        assert!(!script.contains("module load"), "{script}");
+        assert!(script.contains("\npython train.py\n"), "{script}");
+    }
+
+    /// A conda YAML file names the environment the preparation made from it;
+    /// activating the file name itself fails (#73).
+    #[test]
+    fn a_conda_file_activates_the_environment_it_describes() {
+        let mut job = test_job("j-102", "python train.py");
         job.environment = Some(EnvSpec::Conda {
-            env: "ml-env".into(),
+            env: "configs/ml-env.yaml".into(),
         });
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-
-        let script = generate(&job, &config, &staging, &[], &test_project_dir()).unwrap();
-        assert!(script.contains("module load conda"));
-        assert!(script.contains("conda activate ml-env"));
+        let script = generate(
+            &job,
+            &test_config(),
+            &PathBuf::from("/scratch/staging"),
+            &[],
+            &test_project_dir(),
+        )
+        .unwrap();
+        assert!(script.contains("conda activate 'ml-env'"), "{script}");
+        assert!(
+            !script.contains("conda activate 'configs/ml-env.yaml'"),
+            "{script}"
+        );
     }
 
+    /// An environment no job script can enter has no script at all: the run
+    /// stops before `sbatch` rather than produce outputs under a cache key
+    /// that names an environment the job never entered (#73).
     #[test]
-    fn uv_env_setup_installs_requirements() {
-        // Regression (#9): `uv sync` has no `-r` flag; installing a
-        // requirements file is `uv pip install -r <file>`.
-        let mut job = test_job("j-009", "python train.py");
+    fn a_refused_environment_has_no_script() {
+        let mut job = test_job("j-103", "python train.py");
+        for (environment, named) in [
+            (
+                EnvSpec::Docker {
+                    image: "python:3.12".into(),
+                },
+                "apptainer",
+            ),
+            (
+                EnvSpec::Apptainer {
+                    image: "docker://python:3.12".into(),
+                },
+                "docker://python:3.12",
+            ),
+        ] {
+            job.environment = Some(environment.clone());
+            let error = generate(
+                &job,
+                &test_config(),
+                &PathBuf::from("/scratch/staging"),
+                &[],
+                &test_project_dir(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(named), "{environment:?}: {error}");
+            assert!(error.contains("test_rule"), "{environment:?}: {error}");
+        }
+    }
+
+    /// Wrapping must not change what the command means: quotes, a newline, a
+    /// `$VARIABLE` and a line that fails give the same output and the same
+    /// exit code with and without a wrapper around the command (#73).
+    #[test]
+    fn a_wrapped_command_gives_the_same_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A `uv` that runs what follows `--`, as `uv run` does.
+        let uv = dir.path().join("uv");
+        std::fs::write(
+            &uv,
+            "#!/bin/bash\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift || true\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let command =
+            "printf '%s\\n' \"a'b\" \"$OX_PROBE\"\nfalse || printf 'after\\n'\nprintf 'end\\n'";
+        let mut job = test_job("j-104", command);
+        job.env.insert("OX_PROBE".into(), "a b$c".into());
+        let run = |job: &ConcreteJob| {
+            let script = generate(
+                job,
+                &test_config(),
+                &PathBuf::from("/scratch/staging"),
+                &[],
+                dir.path(),
+            )
+            .unwrap();
+            // The record steps need a job directory on a compute node, so run
+            // the command section on its own, with the options the script sets.
+            let body = script
+                .split_once("# --- Execute command ---\n")
+                .expect("the script runs a command")
+                .1
+                .split_once("# --- Record the outputs for ox ---")
+                .expect("the script records its outputs")
+                .0
+                .to_string();
+            let path = std::env::var("PATH").unwrap_or_default();
+            let output = std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(format!("set -euo pipefail\n{body}exit \"$ox_status\"\n"))
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .env("OX_PROBE", "a b$c")
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&output.stdout).to_string(),
+                output.status.code(),
+            )
+        };
+
+        let bare = run(&job);
         job.environment = Some(EnvSpec::Uv {
-            project: None,
-            requirements: Some("requirements.txt".into()),
+            project: Some("pyproject.toml".into()),
+            requirements: None,
         });
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-
-        let script = generate(&job, &config, &staging, &[], &test_project_dir()).unwrap();
-        assert!(
-            script.contains("uv pip install -r requirements.txt\n"),
-            "expected `uv pip install -r`, got:\n{script}"
-        );
-        assert!(
-            !script.contains("uv sync -r"),
-            "stale `uv sync -r` in:\n{script}"
-        );
+        let wrapped = run(&job);
+        assert_eq!(bare, ("a'b\na b$c\nafter\nend\n".to_string(), Some(0)));
+        assert_eq!(wrapped, bare);
     }
 
+    /// Every task of an array runs in the declared environment too (#73).
     #[test]
-    fn docker_warns_about_hpc() {
-        let mut job = test_job("j-004", "python train.py");
-        job.environment = Some(EnvSpec::Docker {
-            image: "python:3.12".into(),
+    fn an_array_wraps_every_task() {
+        let mut job = test_job("j-105", "python train.py");
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("pyproject.toml".into()),
+            requirements: None,
         });
-        let config = test_config();
-        let staging = PathBuf::from("/scratch/staging/run-001");
-
-        let script = generate(&job, &config, &staging, &[], &test_project_dir()).unwrap();
-        assert!(script.contains("WARNING"));
-        assert!(script.contains("apptainer"));
+        let spec = JobArraySpec {
+            rule: job.rule.clone(),
+            jobs: vec![job],
+        };
+        let (script, params) = generate_array(
+            &spec,
+            &test_config(),
+            &PathBuf::from("/scratch/staging"),
+            &[],
+            &test_project_dir(),
+            None,
+        )
+        .unwrap();
+        assert!(params.contains("uv run --no-sync --offline"), "{params}");
+        assert!(!script.contains("module load"), "{script}");
     }
 
     fn test_wildcard_job(id: &str, sample: &str) -> ConcreteJob {

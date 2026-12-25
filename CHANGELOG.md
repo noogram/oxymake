@@ -59,7 +59,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
 
+- **A SLURM job script no longer loads a module for the tool of an
+  environment.** `module load conda || true` and `module load uv || true` are
+  gone from the generated script. A site that provides `conda`, `uv`,
+  `apptainer` or `nix` through a module system must now load it in the shell
+  that runs `ox run`: `sbatch` propagates that environment to the job by
+  default (`--export=ALL`), and `ox run` needs the tool on its own `PATH`
+  anyway, to prepare the environment before submitting. With `slurmrestd`,
+  which carries an explicit environment rather than the submitter's, name what
+  the module sets in the rule's `env` table (#73).
+- **A `conda` environment described by a YAML file is created once by
+  `ox run`, not by every job.** The local wrapper used to run `conda env
+  create … --yes || conda env update … --prune` in front of each command, and
+  `--yes` *removes* an environment that is already there and builds it again —
+  under the jobs still running in it. `ox run` now prepares a `conda` file
+  once, before the first job, with `conda env update -f <file> -n <name>
+  --prune` alone, local runs included; the command itself is the same
+  `conda run --no-capture-output -n <name> …` as for a named environment. Not
+  for an executor that builds the environment on its own workers — Ray and
+  Kubernetes are given the file. A library caller that dispatches jobs without
+  `ox run` must create the environment itself (#73).
+- **`docker` and an image named by a URI are refused on SLURM.** A job that
+  declared `docker = "…"` used to be submitted, write `WARNING: Docker executor
+  on SLURM — using apptainer exec <image> instead` in its own log, and then run
+  outside the image: the script set a variable nothing read. `ox run --executor
+  slurm` now stops before the first `sbatch` and names the rule. An `apptainer` value that is a URI (`docker://…`) is refused
+  the same way: pull the image to a file first. Both remain legal for the
+  local executor and for a rule with `executor = "local"` (#73).
+
 ### Added
+
+- **`ox run --executor slurm` prepares the environment a rule declares, before
+  the first submission.** Compute nodes on many sites, Jean Zay among them,
+  have no internet access, while the submitting host has one and shares the
+  project and the home directory with them. So the resolving and downloading
+  happens there, once per distinct environment of the jobs about to be
+  submitted — `uv run -- true` for a project, `uv run --with-requirements F --
+  true` for a requirements file, `conda env update --prune` for a `conda`
+  file, `conda run -n NAME -- true` for a `conda` name, `nix develop EXPR -c
+  true`, the existence of what an `apptainer` image names — and the job script
+  then runs the command inside the environment with nothing left to resolve
+  (`uv run --no-sync --offline`, `uv run --no-sync --offline
+  --with-requirements`, `nix develop --offline`, `apptainer exec`, or
+  `singularity exec` on a site that has only that name). The variables the rule
+  declares that a tool of the environment may read — `PATH`, `HOME`, and names
+  beginning with `UV_`, `CONDA_`, `NIX_`, `APPTAINER_`, `SINGULARITY_` or
+  `XDG_` — are given to the preparation too, so that a `UV_CACHE_DIR` naming a
+  directory the nodes can read is the cache the job then reads from; two jobs
+  share one preparation when their environment and those variables agree. A failure stops the
+  run before the first `sbatch` and names the rule, the environment and the
+  command; `ox run` prints one line per environment it prepares. A run whose
+  jobs are all cache hits prepares nothing (#73).
 
 - **A project on a shared filesystem is supported.** `state.db` and `cache.db`
   read the kind of filesystem they are on and take SQLite's rollback journal
@@ -149,8 +199,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A job that SLURM completed is recorded in the cache, so the next run skips it
   instead of recomputing it. The entry is written only when the job's
   definition is still the one submitted, its inputs have not changed since it
-  started, its outputs are still those it left, and its script applied the
-  declared environment. `ox run --follow` records it as the job ends; a
+  started, its outputs are still those it left. `ox run --follow` records it as the job
+  ends; a
   detached run's jobs are recorded by the next `ox run`. `ox status` never
   writes to the cache (#67).
 - `ox run --executor slurm` adopts the jobs an earlier run left with SLURM
@@ -233,12 +283,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `ox_exec_slurm::job_script::unapplied_environment` is gone: there is no
+  longer an environment a job script does not apply. What command enters an
+  environment is answered by the new unstable `ox_core::environment` module,
+  which both backends ask (#73).
 - `SlurmExecutor::poll_status_with_record` is folded into `poll_status`, its
   only caller. `meta.json` no longer carries `job_mapping`: submission IDs live
   in `state.db`, which is what every command reads (#67).
 
 ### Fixed
 
+- **A `uv` project in a sub-directory is entered.** `environment = { uv =
+  "env/pyproject.toml" }` left the command outside the project on both
+  executors: uv looks for a project from the working directory upwards and
+  found none, so the interpreter was the one on `PATH`. When the declared path
+  has a parent directory, `--project <parent>` is passed — to the command, to
+  the preparation and to a warm worker alike — and the working directory is
+  unchanged. A declared project file must exist on the submitting host of a
+  SLURM run, as a requirements file must — a local run still leaves that to uv
+  (#73).
+- **`conda run` is given an option it has.** The local executor ran
+  `conda run --no-banner …`, which conda refuses (`unrecognized arguments`,
+  exit code 2), so a rule with a `conda` environment never ran locally at all.
+  It now runs `conda run --no-capture-output -n <name> …`: without that option
+  `conda run` holds the command's output until it ends (#73).
+- **A SLURM job runs in the environment its rule declares, and its outputs are
+  cached.** The job script wrapped nothing but `conda`, so the command ran
+  outside the declared environment — or the job tried to install packages from
+  a node with no network. The script now enters the environment, and these jobs
+  are cached like any other. A `conda` value naming
+  a YAML file used to be activated as if it were an environment name, which
+  fails; the environment the file describes is now created before submission
+  and activated by its own name (#73).
 - `ox status` reads SLURM whatever `staging_dir` is set to, and shows a job as
   running or as queued with its SLURM job ID. It used to leave every job of a
   detached run `pending` for ever, whatever the cluster said (#68).
@@ -277,14 +353,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrote on the compute node cannot be found. `ox status` still settles such a
   job correctly, but the first `ox run --executor slurm` after the upgrade
   submits it once more instead of taking its outputs into the cache (#68).
-- A rule whose environment the SLURM backend does not apply is no longer
-  silent: `ox run` warns once per rule, and such a job is never recorded in the
-  cache, since its command did not run in the environment the cache key
-  describes. Those jobs are therefore submitted again on every run. Every
-  environment but `conda` is in this state: `docker`, `apptainer`, `nix`, and
-  `uv` whether it names a project or a requirements file — the job script
-  installs the requirements without creating or activating an environment to
-  install them into (#67, #73).
 - `token_cmd` output of the form `SLURM_JWT=<token>`, which is what the
   documented `scontrol token lifespan=3600` prints, is read as the token. It
   used to be sent verbatim, making a malformed `X-SLURM-USER-TOKEN` header on

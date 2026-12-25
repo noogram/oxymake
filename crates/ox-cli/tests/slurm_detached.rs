@@ -112,6 +112,41 @@ impl Fake {
         );
     }
 
+    /// The same, recording every call in the file `calls` reads, so a test
+    /// can see what `ox` asked of `uv`, `conda` or `apptainer`.
+    fn recording_stub(&self, name: &str, body: &str) {
+        let calls = shell_quote(&self.at("slurm/calls").display().to_string());
+        self.stub(name, &format!("echo \"{name} $*\" >> {calls}\n{body}"));
+    }
+
+    /// A `uv` that records its call, and the cache directory it was given,
+    /// then runs what follows `--`, as `uv run` does.
+    fn uv_stub(&self) {
+        let calls = shell_quote(&self.at("slurm/calls").display().to_string());
+        self.stub(
+            "uv",
+            &format!(
+                "echo \"uv $* [cache=${{UV_CACHE_DIR:-unset}}]\" >> {calls}\n\
+                 while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+                 shift || true\nexec \"$@\"\n"
+            ),
+        );
+    }
+
+    /// A `conda` that records its call, answers `shell.bash hook` and
+    /// `env update`, and for `conda run` executes what follows `--`.
+    fn conda_stub(&self) {
+        self.recording_stub(
+            "conda",
+            "case \"$1\" in\n\
+             shell.bash) printf 'conda() { :; }\\n'; exit 0 ;;\n\
+             env) exit 0 ;;\n\
+             esac\n\
+             while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+             shift || true\nexec \"$@\"\n",
+        );
+    }
+
     /// Start `ox` without waiting for it, its output kept in `<name>.log`.
     /// Two `ox` processes have to overlap to show what a lock is for.
     fn spawn(&self, args: &[&str], name: &str) -> Child {
@@ -1748,10 +1783,10 @@ fn a_forgotten_job_without_its_record_has_failed() {
     assert_eq!(fake.calls("sbatch").len(), 2, "{}", stderr(&output));
 }
 
-/// Rule 2: the SLURM script does not enter a declared container, so what the
-/// job produced is not what the cache key describes.
+/// Rule 2: an environment no job script can enter stops the run before the
+/// first `sbatch`, by name, instead of running the command outside it (#73).
 #[test]
-fn a_job_whose_environment_the_script_ignores_is_not_cached() {
+fn a_docker_environment_never_reaches_slurm() {
     let fake = Fake::new(&workflow(
         None,
         r#"[rule.a]
@@ -1766,35 +1801,293 @@ shell = "cat in.txt > plain.txt"
 "#,
     ));
     fake.write("in.txt", "seed");
-    fake.flag("auto_run", true);
-    // Executor messages are behind -vv.
-    let output = fake.output(&[
-        "run",
-        "a.txt",
-        "plain.txt",
-        "--executor",
-        "slurm",
-        "--follow",
-        "-vv",
-    ]);
-    assert!(output.status.success(), "{}", stderr(&output));
+    let output = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.contains("'a'"), "the rule was not named: {said}");
+    assert!(said.contains("apptainer"), "no way out was named: {said}");
     assert!(
-        stderr(&output).contains("docker"),
-        "the unapplied environment was not named: {}",
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// An image that is not there is an error at submission, not a job that waits
+/// in the queue to fail on the compute node (#73).
+#[test]
+fn a_missing_image_stops_the_run_by_name() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "images/tools.sif" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.contains("'a'"), "the rule was not named: {said}");
+    assert!(
+        said.contains("images/tools.sif"),
+        "the image was not named: {said}"
+    );
+    assert!(
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// An image named by a URI has to be pulled to a file first: the compute node
+/// has no route to the registry (#73).
+#[test]
+fn an_image_uri_is_refused_before_submission() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "docker://python:3.12" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("docker://python:3.12"),
+        "{}",
         stderr(&output)
     );
-    fake.flag("auto_run", false);
+    assert!(
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
 
-    let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
+/// Two rules that declare one environment prepare it once, and the scripts
+/// resolve nothing on the compute node (#73).
+#[test]
+fn two_rules_with_one_environment_prepare_it_once() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    let output = fake.output(&["run", "a.txt", "b.txt", "--executor", "slurm"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let prepared: Vec<String> = fake
+        .calls("uv")
+        .into_iter()
+        .filter(|call| !call.contains("--offline"))
+        .collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    assert!(prepared[0].contains("--with-requirements"), "{prepared:?}");
+    assert_eq!(fake.calls("sbatch").len(), 2, "{:?}", fake.calls("sbatch"));
+    for job in ["a", "b"] {
+        let script = fs::read_to_string(fake.job_dir(job).join("job.sh")).unwrap();
+        assert!(
+            script.contains("uv run --no-sync --offline --with-requirements"),
+            "{job}: {script}"
+        );
+        assert!(!script.contains("uv pip install"), "{job}: {script}");
+    }
+}
+
+/// A conda environment described by a file is created once, by `ox run`,
+/// before the first job — on a local run too, since several jobs updating one
+/// environment at the same time destroy it (#73).
+#[test]
+fn a_local_run_creates_the_conda_environment_once() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > a.txt"
+[rule.b]
+input = ["in.txt"]
+output = ["b.txt"]
+environment = { conda = "ml-env.yaml" }
+shell = "cat in.txt > b.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("ml-env.yaml", "name: whatever\n");
+    fake.conda_stub();
+    let output = fake.output(&["run", "a.txt", "b.txt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let calls = fake.calls("conda");
+    let updates: Vec<&String> = calls
+        .iter()
+        .filter(|call| call.contains("env update"))
+        .collect();
+    assert_eq!(updates.len(), 1, "{calls:?}");
+    assert!(updates[0].contains("-n ml-env --prune"), "{calls:?}");
+    // Before the first job, and never the creation that removes it.
+    assert!(calls[0].contains("env update"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call.contains("env create")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("run --no-capture-output -n ml-env"))
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+    assert_eq!(fs::read_to_string(fake.at("b.txt")).unwrap(), "seed");
+}
+
+/// The preparation runs with the variables the rule declares that a tool may
+/// read: a `UV_CACHE_DIR` naming a directory the nodes can read has to be the
+/// cache the preparation fills, or the job looks elsewhere and, offline, finds
+/// nothing (#73).
+#[test]
+fn the_preparation_is_given_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+env = { UV_CACHE_DIR = "/work/uv-cache", SEED = "17" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let prepared: Vec<String> = fake
+        .calls("uv")
+        .into_iter()
+        .filter(|call| !call.contains("--offline"))
+        .collect();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    assert!(
+        prepared[0].contains("[cache=/work/uv-cache]"),
+        "{prepared:?}"
+    );
+}
+
+/// `conda activate` sources the activation scripts of the installed packages,
+/// and some of them read variables that nothing set. The script turns `set -u`
+/// off around the activation; with it on, the job dies there (#73).
+#[test]
+fn the_script_survives_an_activation_that_reads_an_unset_variable() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+shell = "printf '%s' \"$CONDA_DEFAULT_ENV\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    // `conda shell.bash hook` prints the function the script then calls, as
+    // conda does; activating reads a variable nothing set, as a package's own
+    // activation script does.
+    fake.recording_stub(
+        "conda",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_DEFAULT_ENV=\"$2${NOT_SET_ANYWHERE}\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    // The activation ran: the command saw what it exported.
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "ml");
+
+    // And `set +u` is what carried it: without that line the script dies on
+    // the activation instead of running the command.
+    let script = fs::read_to_string(fake.job_dir("a").join("job.sh")).unwrap();
+    assert!(script.contains("set +u\n"), "{script}");
+    let strict = script.replace("set +u\n", "");
+    fs::write(fake.at("a.txt"), "untouched").unwrap();
+    let broken = StdCommand::new("/bin/bash")
+        .arg("-c")
+        .arg(&strict)
+        .current_dir(&fake.root)
+        .env("PATH", &fake.path)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&broken.stderr);
+    assert!(!broken.status.success(), "{said}");
+    // It died on the activation, not on something else.
+    assert!(said.contains("NOT_SET_ANYWHERE"), "{said}");
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "untouched");
+}
+
+/// A run whose jobs are all cached prepares nothing: the environments are
+/// prepared for the jobs about to be submitted, not for the whole workflow
+/// (#73).
+#[test]
+fn a_fully_cached_run_prepares_nothing() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
+    fake.flag("auto_run", true);
+    let first = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
+    fake.flag("auto_run", false);
+    let before = fake.calls("uv").len();
+
+    // The job SLURM ran is a cache hit now that the script entered the
+    // environment the cache key names, so nothing is submitted and nothing
+    // is prepared.
+    let submitted = fake.calls("sbatch").len();
+    let again = fake.output(&["run", "a.txt", "--executor", "slurm", "--json"]);
     assert!(again.status.success(), "{}", stderr(&again));
-    // The rule without an environment is cached; the one whose container the
-    // script never entered is not.
-    let submitted = summary(&again.stdout);
-    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
-    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
-    let calls = fake.calls("sbatch");
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[2].contains("/a/job.sh"), "{calls:?}");
+    assert!(reported_cached(&again.stdout, "a"), "{}", stderr(&again));
+    assert_eq!(
+        fake.calls("sbatch").len(),
+        submitted,
+        "{:?}",
+        fake.calls("sbatch")
+    );
+    assert_eq!(fake.calls("uv").len(), before, "{:?}", fake.calls("uv"));
 }
 
 /// Rule 9: a site limit refuses a submission half-way. The jobs SLURM already
@@ -1930,12 +2223,11 @@ fn accounting_reaches_job_history_without_a_live_process() {
 // Environments, counts and the behaviours nothing kept from regressing
 // --------------------------------------------------------------------------
 
-/// A `uv` environment with a requirements file is installed by the job script
-/// without a virtual environment to install it into, so the rule's command
-/// does not run in the environment the cache key names. The job may well
-/// succeed; its outputs are still not cached (#67, #73).
+/// A `uv` environment with a requirements file is prepared on the submitting
+/// host and entered by the job script, so what the job produced is what its
+/// cache key describes (#67, #73).
 #[test]
-fn a_uv_requirements_environment_is_not_cached() {
+fn a_uv_requirements_environment_is_cached() {
     let fake = Fake::new(&workflow(
         None,
         r#"[rule.a]
@@ -1950,12 +2242,9 @@ shell = "cat in.txt > plain.txt"
 "#,
     ));
     fake.write("in.txt", "seed");
-    fake.write("requirements.txt", "numpy\n");
-    // The install the script runs must succeed: this test is about caching a
-    // job that completed, not about a job that died installing.
-    fake.stub("uv", "exit 0");
+    fake.write("requirements.txt", "iniconfig\n");
+    fake.uv_stub();
     fake.flag("auto_run", true);
-    // Executor messages are behind -vv.
     let output = fake.output(&[
         "run",
         "a.txt",
@@ -1963,22 +2252,56 @@ shell = "cat in.txt > plain.txt"
         "--executor",
         "slurm",
         "--follow",
-        "-vv",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fake.statuses()["a"], "completed", "{:?}", fake.statuses());
     assert!(
-        stderr(&output).contains("uv requirements"),
-        "the unapplied environment was not named: {}",
+        stderr(&output).contains("uv"),
+        "the environment it prepared was not named: {}",
         stderr(&output)
     );
     fake.flag("auto_run", false);
 
+    let submitted = fake.calls("sbatch").len();
     let again = fake.output(&["run", "a.txt", "plain.txt", "--executor", "slurm", "--json"]);
     assert!(again.status.success(), "{}", stderr(&again));
-    let submitted = summary(&again.stdout);
-    assert_eq!(submitted["cached_jobs"], 1, "{submitted}");
-    assert_eq!(submitted["submitted_jobs"], 1, "{submitted}");
+    for job in ["a", "plain"] {
+        assert!(reported_cached(&again.stdout, job), "{}", stderr(&again));
+    }
+    assert_eq!(
+        fake.calls("sbatch").len(),
+        submitted,
+        "{:?}",
+        fake.calls("sbatch")
+    );
+}
+
+/// Every line `--json` writes to stdout parses, including a run that prepares
+/// an environment first (#73).
+#[test]
+fn preparing_an_environment_leaves_json_parseable() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { uv = "requirements.txt" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("requirements.txt", "iniconfig\n");
+    // A preparation that writes to its own stdout, as `conda env create` does.
+    fake.recording_stub(
+        "uv",
+        "echo 'Resolved 3 packages'\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift || true\nexec \"$@\"\n",
+    );
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line}"));
+    }
 }
 
 /// A run that adopts a job SLURM already has reports the jobs it submitted

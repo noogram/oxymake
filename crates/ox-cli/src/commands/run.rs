@@ -21,8 +21,8 @@ use ox_core::event::EventBus;
 use ox_core::hashing::{hash_kv_map, update_field, update_opt_field};
 use ox_core::job_graph::JobGraph;
 use ox_core::model::{
-    ConcreteJob, ContentHash, Event, ExecutionBlock, GateId, JobId, OutputRef, ResourceValue,
-    RunReason,
+    ConcreteJob, ContentHash, EnvSpec, Event, ExecutionBlock, GateId, JobId, OutputRef,
+    ResourceValue, RunReason,
 };
 use ox_core::resolver::ResolveRequest;
 use ox_core::resource::{TOKEN_SCALE, TokenAmount, normalize_resources};
@@ -37,6 +37,7 @@ use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
 
 use super::common;
+use super::environments;
 use super::remote_follow::{self, FollowPolicy, FollowRequest, FollowStop};
 use super::slurm_records::{self, EarlierJobs};
 use super::submit_lock;
@@ -631,10 +632,45 @@ fn job_spec_parts(job: &ConcreteJob) -> (String, Option<String>, Option<String>,
 /// Identity of what a job computes, the content of its inputs aside. A job
 /// submitted earlier with the same definition computes the same thing from the
 /// same inputs.
+/// Whether this host prepares the environment of `job` before the run.
+///
+/// A job that goes to SLURM runs on a compute node, and the nodes of many
+/// sites have no route to the network, so its script resolves and downloads
+/// nothing and the work is done here first. A conda environment described by
+/// a YAML file is prepared here as well for a job that runs *on this host*,
+/// because several jobs creating or updating one environment at the same time
+/// destroy it — but only then: Ray and Kubernetes hand the file to their own
+/// workers, which build the environment themselves, and this host may have no
+/// conda at all. Every other environment of a job that stays here is prepared
+/// by the local executor's own wrapper, as before (#73).
+fn prepared_here(job: &ConcreteJob, executor: &str) -> bool {
+    let own = job.executor.as_deref();
+    if executor == "slurm" && own != Some("local") {
+        return true;
+    }
+    let runs_here = own == Some("local") || (executor == "local" && own.is_none());
+    runs_here
+        && matches!(
+            &job.environment,
+            Some(EnvSpec::Conda { env }) if ox_core::environment::is_conda_file(env)
+        )
+}
+
 pub(super) fn job_definition(job: &ConcreteJob) -> String {
     let (_, _, _, job_spec_hash) = job_spec_parts(job);
     let mut hasher = blake3::Hasher::new();
     update_field(&mut hasher, "spec", job_spec_hash.as_bytes());
+    // Up to #73 a job with one of these environments ran outside it, and was
+    // deliberately not cached. Its script now enters it, so its definition has
+    // to say so: the record such a job left behind no longer matches, and the
+    // job runs again instead of being cached under a key that names an
+    // environment it never entered. Every other job's definition is unchanged.
+    if matches!(
+        job.environment,
+        Some(EnvSpec::Uv { .. } | EnvSpec::Nix { .. } | EnvSpec::Apptainer { .. })
+    ) {
+        update_field(&mut hasher, "environment", b"entered");
+    }
     let mut inputs = input_file_paths(job);
     inputs.extend(job.param_files.iter().cloned());
     if let ExecutionBlock::Script { path, .. } = &job.execution {
@@ -1232,7 +1268,7 @@ async fn record_earlier_outputs(
     for job in completed.iter().filter_map(|id| graph.get_job(id)) {
         let outputs = output_file_paths(job);
         let outputs: Vec<&Path> = outputs.iter().map(|p| p.as_path()).collect();
-        if outputs.is_empty() || !slurm_records::is_cacheable(job) {
+        if outputs.is_empty() {
             continue;
         }
         let recorded = job_cache_key_with_components(job, Some(&mut *store)).is_some_and(|key| {
@@ -2088,7 +2124,6 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             paths.push(path.clone());
                         }
                         if let Some(environment) = &job.environment {
-                            use ox_core::model::EnvSpec;
                             match environment {
                                 EnvSpec::Uv {
                                     project,
@@ -2399,6 +2434,19 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             workflow.gates.len(),
             args.executor
         );
+    }
+
+    // The environments made ready here, before the first job (#73).
+    {
+        let to_prepare: Vec<&ConcreteJob> = job_graph
+            .topological_order()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !skip_jobs.contains(*id) && !live.contains_key(*id))
+            .filter_map(|id| job_graph.get_job(id))
+            .filter(|job| prepared_here(job, &args.executor))
+            .collect();
+        environments::prepare(&to_prepare, &project_dir)?;
     }
 
     let memory_budget_bytes =
@@ -3746,6 +3794,100 @@ mod cache_key_tests {
             clean_outputs: Default::default(),
             platform_scope: Default::default(),
             reproducibility: Default::default(),
+        }
+    }
+
+    /// A conda file is prepared here for a job that runs here, and a SLURM job
+    /// whatever its environment — but nothing for an executor that builds the
+    /// environment on its own workers (#73).
+    #[test]
+    fn only_what_this_host_runs_or_submits_is_prepared_here() {
+        let mut job = make_job(ExecutionBlock::Shell {
+            command: "true".into(),
+        });
+        job.environment = Some(EnvSpec::Conda {
+            env: "ml-env.yaml".into(),
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        assert!(!prepared_here(&job, "k8s"));
+        // A conda environment that already exists is entered by the command.
+        job.environment = Some(EnvSpec::Conda { env: "ml".into() });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(!prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        // A uv project goes to SLURM prepared, and nowhere else.
+        job.environment = Some(EnvSpec::Uv {
+            project: Some("pyproject.toml".into()),
+            requirements: None,
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(!prepared_here(&job, "local"));
+        assert!(!prepared_here(&job, "ray"));
+        // A rule kept on this host by its own override is not submitted.
+        job.executor = Some("local".into());
+        assert!(!prepared_here(&job, "slurm"));
+        job.environment = Some(EnvSpec::Conda {
+            env: "ml-env.yaml".into(),
+        });
+        assert!(prepared_here(&job, "slurm"));
+        assert!(prepared_here(&job, "ray"));
+    }
+
+    /// Up to #73 a `uv`, `nix` or `apptainer` job ran outside the environment
+    /// its rule declared and was deliberately not cached. Its script enters it
+    /// now, so its definition says so: the record such a job left behind under
+    /// the previous version no longer matches, and the job runs again instead
+    /// of being cached under a key that names an environment it never entered.
+    /// Every other job's definition is the one it had.
+    #[test]
+    fn only_a_job_that_now_enters_its_environment_has_a_new_definition() {
+        let mut job = make_job(ExecutionBlock::Shell {
+            command: "true".into(),
+        });
+        // The definition as it was computed before this change.
+        let before = |job: &ConcreteJob| {
+            let (_, _, _, job_spec_hash) = job_spec_parts(job);
+            let mut hasher = blake3::Hasher::new();
+            update_field(&mut hasher, "spec", job_spec_hash.as_bytes());
+            let mut inputs = input_file_paths(job);
+            inputs.extend(job.param_files.iter().cloned());
+            if let ExecutionBlock::Script { path, .. } = &job.execution {
+                inputs.push(path.clone());
+            }
+            for (field, paths) in [("input", inputs), ("output", output_file_paths(job))] {
+                for path in paths {
+                    update_field(&mut hasher, field, path.to_string_lossy().as_bytes());
+                }
+            }
+            hasher.finalize().to_hex().to_string()
+        };
+        for environment in [
+            None,
+            Some(EnvSpec::System),
+            Some(EnvSpec::Conda { env: "ml".into() }),
+            Some(EnvSpec::Docker {
+                image: "alpine".into(),
+            }),
+        ] {
+            job.environment = environment.clone();
+            assert_eq!(job_definition(&job), before(&job), "{environment:?}");
+        }
+        for environment in [
+            EnvSpec::Uv {
+                project: Some("pyproject.toml".into()),
+                requirements: None,
+            },
+            EnvSpec::Nix {
+                expr: ".#default".into(),
+            },
+            EnvSpec::Apptainer {
+                image: "img.sif".into(),
+            },
+        ] {
+            job.environment = Some(environment.clone());
+            assert_ne!(job_definition(&job), before(&job), "{environment:?}");
         }
     }
 

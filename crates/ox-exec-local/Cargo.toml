@@ -12,6 +12,7 @@ description = "Local process executor — runs jobs as child processes on the ho
 ox-core = { path = "../ox-core" }
 ox-codec-core = { path = "../ox-codec-core" }
 ox-state = { path = "../ox-state" }
+blake3.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "io-util", "rt", "macros", "time", "signal"] }
 thiserror.workspace = true
 libc.workspace = true
