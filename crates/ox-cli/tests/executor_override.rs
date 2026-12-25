@@ -485,6 +485,8 @@ fn mixed_budget_serializes_local_demands_with_multiple_job_slots() {
     fs::write(
         dir.path().join("Oxymakefile.toml"),
         r#"
+[executor.slurm]
+poll_interval = 1
 [rule.a]
 output = ["a.txt"]
 executor = "local"

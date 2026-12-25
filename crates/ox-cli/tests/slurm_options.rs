@@ -26,6 +26,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 fn two_rules(staging: &Path, rest: Option<&str>, extra: &str) -> String {
     let mut toml = String::from("format_version = \"2\"\nox_version = \">=0.7.0\"\n\n");
     toml.push_str("[executor.slurm]\n");
+    toml.push_str("poll_interval = 1\n");
     toml.push_str("partition = \"debug\"\n");
     toml.push_str("account = \"site@cpu\"\n");
     if !extra.contains("extra_flags") {
