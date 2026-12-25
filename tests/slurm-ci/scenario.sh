@@ -810,96 +810,80 @@ else
     told_once "$UVSIGDIR" signal-uv "$uv_sig_job"
 fi
 
-say "resume: a job of one minute that needs two executions, and its dependent"
-# The program finishes nothing on its first execution: it waits for the notice,
-# writes a checkpoint and exits 0 without its declared output. `resume` is what
-# decides there, so SLURM runs the job again; the second execution finds the
-# checkpoint and writes the output at once.
-RESDIR=$WORK/resume
-project "$RESDIR"
-cat > "$RESDIR/step.py" <<'PY'
+# =================================================================================
+# 7c. A rule that resumes after its time limit: one submission, two executions,
+# the hours of both, and a dependent released once (#72).
+# =================================================================================
+say "resume: two jobs that need two executions, and one cancelled after its notice"
+# Each program keeps its own files beside its output: <output>.attempts has one
+# line per execution, <output>.state is its checkpoint. An execution that finds
+# the checkpoint writes the output at once.
+#   pause.py  ends when it is told, with exit code 0 and without its output:
+#             the missing output is what says that the work is unfinished
+#   work.py   saves when it is told and works on until SLURM stops it at the
+#             limit, as a program that trains and writes checkpoints does
+resuming_programs() {
+    cat > "$1/pause.py" <<'PY'
 import os, signal, sys, time
 
-attempt = int(os.environ.get('OX_ATTEMPT', '0'))
-open('attempts.txt', 'a').write('%d\n' % attempt)
-if os.path.exists('state.txt'):
-    open(sys.argv[1], 'w').write('done at attempt %d\n' % attempt)
+output = sys.argv[1]
+attempt = os.environ.get('OX_ATTEMPT', 'none')
+with open(output + '.attempts', 'a') as record:
+    record.write(attempt + '\n')
+if os.path.exists(output + '.state'):
+    with open(output, 'w') as result:
+        result.write('done at attempt ' + attempt + '\n')
     sys.exit(0)
 
-seen = 0
+told = False
 
 
-def got(*_):
-    global seen
-    seen = 1
+def notice(*_):
+    global told
+    told = True
 
 
-signal.signal(signal.SIGUSR1, got)
-end = time.time() + 120
-while time.time() < end and not seen:
+signal.signal(signal.SIGUSR1, notice)
+while not told:
     time.sleep(0.2)
-open('state.txt', 'w').write('checkpoint\n')
-sys.exit(0)
+with open(output + '.state', 'w') as state:
+    state.write('checkpoint\n')
 PY
-cat >> "$RESDIR/Oxymakefile.toml" <<'TOML'
-[rule.long]
-output = ["done.txt"]
-resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
-resume = { attempts = 3, notice = "30s" }
-shell = """
-cd . && python3 step.py {output}
-"""
-
-[rule.after]
-input = ["done.txt"]
-output = ["after.txt"]
-shell = "cp {input} {output}"
-TOML
-# A program that saves what it has when told and keeps working until SLURM
-# stops it at the limit: the case a checkpointing trainer is in.
-working_program() {
     cat > "$1/work.py" <<'PY'
 import os, signal, sys, time
 
-attempt = int(os.environ.get('OX_ATTEMPT', '0'))
-open('attempts.txt', 'a').write('%d\n' % attempt)
-if os.path.exists('state.txt'):
-    open(sys.argv[1], 'w').write('done at attempt %d\n' % attempt)
+output = sys.argv[1]
+attempt = os.environ.get('OX_ATTEMPT', 'none')
+with open(output + '.attempts', 'a') as record:
+    record.write(attempt + '\n')
+if os.path.exists(output + '.state'):
+    with open(output, 'w') as result:
+        result.write('done at attempt ' + attempt + '\n')
     sys.exit(0)
 
 
-def got(*_):
-    open('state.txt', 'w').write('checkpoint\n')
+def notice(*_):
+    with open(output + '.state', 'w') as state:
+        state.write('checkpoint\n')
 
 
-signal.signal(signal.SIGUSR1, got)
+signal.signal(signal.SIGUSR1, notice)
 while True:
     time.sleep(1)
 PY
 }
+# The executions one output took, as `OX_ATTEMPT` named them: "1 2".
+attempts_of() { paste -sd' ' "$1.attempts" 2> /dev/null; }
+# A job its time limit stopped is TIMEOUT in accounting before its script has
+# asked for the next execution, so TIMEOUT is no end for a job that resumes.
+resumed_to_its_end() { is_state "$1" COMPLETED || is_state "$1" FAILED; }
 
-cat >> "$RESDIR/Oxymakefile.toml" <<'TOML'
-
-[rule.keeps]
-output = ["kept.txt"]
-resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
-resume = { attempts = 3, notice = "30s" }
-shell = """
-cd . && python3 work.py {output}
-"""
-
-[rule.kept_after]
-input = ["kept.txt"]
-output = ["kept-after.txt"]
-shell = "cp {input} {output}"
-TOML
-working_program "$RESDIR"
-
-# `ox cancel` is a project-wide gesture, so the cancelled job has a project of
-# its own, submitted at the same time as the others.
+# The node has two CPUs. The job to cancel goes first, because it has to be
+# cancelled between its notice and its limit: `ox cancel` takes every job of a
+# project, so this one has a project of its own.
 CANDIR=$WORK/resume-cancel
 project "$CANDIR"
-working_program "$CANDIR"
+resuming_programs "$CANDIR"
 cat >> "$CANDIR/Oxymakefile.toml" <<'TOML'
 [rule.stopped]
 output = ["stopped.txt"]
@@ -909,121 +893,127 @@ shell = """
 cd . && python3 work.py {output}
 """
 TOML
+RESDIR=$WORK/resume
+project "$RESDIR"
+resuming_programs "$RESDIR"
+cat >> "$RESDIR/Oxymakefile.toml" <<'TOML'
+[rule.pauses]
+output = ["paused.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 pause.py {output}
+"""
 
-res_before=$(next_id)
-(cd "$RESDIR" && "$OX" run --executor slurm > run.log 2>&1)
+[rule.after_pauses]
+input = ["paused.txt"]
+output = ["paused-after.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:01:00" }
+shell = "cp {input} {output}"
+
+[rule.works]
+output = ["worked.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:02:00" }
+resume = { attempts = 3, notice = "30s" }
+shell = """
+cd . && python3 work.py {output}
+"""
+
+[rule.after_works]
+input = ["worked.txt"]
+output = ["worked-after.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:01:00" }
+shell = "cp {input} {output}"
+TOML
+
 can_before=$(next_id)
 (cd "$CANDIR" && "$OX" run --executor slurm > run.log 2>&1)
-res_job=$(job_named "$res_before" long || true)
-res_dep=$(job_named "$res_before" after || true)
-keeps_job=$(job_named "$res_before" keeps || true)
-keeps_dep=$(job_named "$res_before" kept_after || true)
 can_job=$(job_named "$can_before" stopped || true)
+res_before=$(next_id)
+(cd "$RESDIR" && "$OX" run --executor slurm > run.log 2>&1)
 
-if [ -z "$res_job" ]; then
-    for name in resume-two-executions resume-one-job resume-dependent-ran; do
-        ko "$name" "nothing was submitted: $(tail -3 "$RESDIR/run.log" | tr '\n' ' ')"
-    done
+# A job cancelled once its program was told stays cancelled: the script gets the
+# same SIGTERM as at the time limit, and must not take one for the other.
+cancelled_at=
+if [ -z "$can_job" ]; then
+    echo "   nothing was submitted: $(tail -3 "$CANDIR/run.log" | tr '\n' ' ')"
+elif until_true 300 test -s "$CANDIR/stopped.txt.state"; then
+    (cd "$CANDIR" && "$OX" cancel > cancel.log 2>&1) || true
+    cancelled_at=$(date +%s)
 else
-    # Two executions of up to a minute, plus the queue: 600 s is generous.
-    until_true 600 is_over "$res_job" || echo "   job $res_job had not ended after 600 s"
-    [ -n "$res_dep" ] && { until_true 300 is_over "$res_dep" || true; }
-    attempts=$(tr -d ' \n' < "$RESDIR/attempts.txt" 2> /dev/null || true)
-    case "$attempts" in
-        12) ok resume-two-executions ;;
-        *) ko resume-two-executions "the program recorded attempts '${attempts:-none}', not '12' (state $(state_of "$res_job" || echo unknown))" ;;
-    esac
-    # One submission, however many executions it took.
-    submitted=0
+    echo "   job $can_job was never told (state $(state_of "$can_job" || echo unknown))"
+fi
+
+# <step name> <rule> <output>: one submission, executions 1 then 2, the hours of
+# both, and the dependent that read the output.
+resumed() {
+    local job after id submitted=0 rows held got attempts
+    job=$(job_named "$res_before" "$2" || true)
+    after=$(job_named "$res_before" "after_$2" || true)
+    if [ -z "$job" ]; then
+        for id in two-executions one-submission hours-add-up dependent-ran; do
+            ko "$1-$id" "nothing was submitted: $(tail -3 "$RESDIR/run.log" | tr '\n' ' ')"
+        done
+        return
+    fi
+    until_true 600 resumed_to_its_end "$job" ||
+        echo "   job $job had not ended after 600 s (state $(state_of "$job" || echo unknown))"
+    [ -n "$after" ] && { until_true 120 is_over "$after" || true; }
+    attempts=$(attempts_of "$RESDIR/$3")
+    if [ "$attempts" = "1 2" ]; then
+        ok "$1-two-executions"
+    else
+        ko "$1-two-executions" "the program ran as attempts '$attempts' (state $(state_of "$job" || echo unknown))"
+    fi
     for id in $(added "$res_before"); do
         case "$(field_of "$id" JobName %j)" in
-            ox_long_*) submitted=$((submitted + 1)) ;;
+            "ox_$2_"*) submitted=$((submitted + 1)) ;;
         esac
     done
     if [ "$submitted" = 1 ]; then
-        ok resume-one-job
+        ok "$1-one-submission"
     else
-        ko resume-one-job "the rule was submitted $submitted times"
+        ko "$1-one-submission" "the rule was submitted $submitted times"
     fi
-    # The hours of a resumed job are the hours of all its executions: ox must
-    # agree with the sum of the `sacct --duplicates` rows, not with the last
-    # one alone (#72).
-    raw_sum=$(sacct -X -n -P --duplicates -j "$res_job" -o CPUTimeRAW 2> /dev/null \
-        | awk '{ total += $1 } END { print total + 0 }')
-    rows=$(sacct -X -n -P --duplicates -j "$res_job" -o JobID 2> /dev/null | wc -l | tr -d ' ')
-    got=$(cpu_hours_of "$RESDIR" "$(jqr "$(cd "$RESDIR" && "$OX" status --json --units)" \
-        '.units[]? | select(.rule == "long") | .job_id' | head -1)")
-    if [ "$rows" -lt 2 ]; then
-        ko resume-hours-add-up "accounting holds $rows row(s) for job $res_job, not several"
-    elif [ -z "$got" ] || [ -z "$raw_sum" ]; then
-        ko resume-hours-add-up "ox says '$got' CPU hours, accounting '$raw_sum'"
-    elif awk -v raw="$raw_sum" -v got="$got" \
+    # Accounting has one row per execution: their sum is what the job used, and
+    # the last row alone is not.
+    rows=$(sacct -X -n -P --duplicates -j "$job" -o State,CPUTimeRAW 2> /dev/null)
+    held=$(awk -F'|' '{ total += $2 } END { print total + 0 }' <<< "$rows")
+    got=$(cpu_hours_of "$RESDIR" \
+        "$(jqr "$(status_json "$RESDIR")" '.units[]? | select(.rule == "'"$2"'") | .job_id' | head -1)")
+    echo "   job $job in accounting: $(tr '\n' ' ' <<< "$rows")"
+    if [ "$(grep -c . <<< "$rows")" -lt 2 ]; then
+        ko "$1-hours-add-up" "accounting holds one execution of job $job, not two: $rows"
+    elif [ -z "$got" ]; then
+        ko "$1-hours-add-up" "ox has no hours for job $job, accounting has $held s"
+    elif awk -v raw="$held" -v got="$got" \
         'BEGIN { d = got * 3600 - raw; exit !(d < 1 && d > -1) }'; then
-        ok resume-hours-add-up
+        ok "$1-hours-add-up"
     else
-        ko resume-hours-add-up "ox says $got CPU hours for the resumed job, the $rows rows of accounting sum to $raw_sum"
+        ko "$1-hours-add-up" "ox says $got CPU hours, the executions sum to $held s"
     fi
-    if [ -s "$RESDIR/after.txt" ]; then
-        ok resume-dependent-ran
+    if [ -s "$RESDIR/${3%.txt}-after.txt" ]; then
+        ok "$1-dependent-ran"
     else
-        ko resume-dependent-ran "the dependent produced nothing (job ${res_dep:-none}, state $(state_of "${res_dep:-0}" || echo unknown))"
+        ko "$1-dependent-ran" "it produced nothing (job ${after:-none}, state $(state_of "${after:-}" || echo unknown))"
     fi
-fi
+}
+resumed resume-after-the-notice pauses paused.txt
+resumed resume-after-the-limit works worked.txt
 
-# A program stopped at the limit, which keeps what it saved and is resumed.
-if [ -z "$keeps_job" ]; then
-    for name in resume-stopped-two-executions resume-stopped-one-job resume-stopped-dependent-ran; do
-        ko "$name" "nothing was submitted: $(tail -3 "$RESDIR/run.log" | tr '\n' ' ')"
-    done
+# SLURM starts a requeued job about two minutes later: look at the cancelled one
+# once that time has gone.
+if [ -z "$cancelled_at" ]; then
+    ko resume-cancelled-stays-cancelled "no job was cancelled between its notice and its limit"
 else
-    until_true 600 is_over "$keeps_job" || echo "   job $keeps_job had not ended after 600 s"
-    [ -n "$keeps_dep" ] && { until_true 300 is_over "$keeps_dep" || true; }
-    kept=$(tr -d ' \n' < "$RESDIR/attempts.txt" 2> /dev/null || true)
-    case "$kept" in
-        12) ok resume-stopped-two-executions ;;
-        *) ko resume-stopped-two-executions "the program recorded attempts '${kept:-none}', not '12' (state $(state_of "$keeps_job" || echo unknown))" ;;
-    esac
-    stopped_ids=0
-    for id in $(added "$res_before"); do
-        case "$(field_of "$id" JobName %j)" in
-            ox_keeps_*) stopped_ids=$((stopped_ids + 1)) ;;
-        esac
-    done
-    if [ "$stopped_ids" = 1 ]; then
-        ok resume-stopped-one-job
-    else
-        ko resume-stopped-one-job "the rule was submitted $stopped_ids times"
-    fi
-    if [ -s "$RESDIR/kept-after.txt" ]; then
-        ok resume-stopped-dependent-ran
-    else
-        ko resume-stopped-dependent-ran "the dependent produced nothing (job ${keeps_dep:-none}, state $(state_of "${keeps_dep:-0}" || echo unknown))"
-    fi
-fi
-
-# A job cancelled once its program has been told stays cancelled: the script
-# must not undo `ox cancel` by asking for another execution.
-say "resume: a job cancelled after the notice is not resumed"
-if [ -z "$can_job" ]; then
-    ko resume-cancelled-stays-cancelled "nothing was submitted: $(tail -3 "$CANDIR/run.log" | tr '\n' ' ')"
-    ko resume-cancelled-one-execution "nothing was submitted"
-elif until_true 420 test -s "$CANDIR/state.txt"; then
-    (cd "$CANDIR" && "$OX" cancel > cancel.log 2>&1) || true
-    # A requeued job starts about two minutes later: look again after that.
-    sleep 180
-    if is_state "$can_job" CANCELLED; then
+    while [ $(($(date +%s) - cancelled_at)) -lt 180 ]; do sleep 5; done
+    attempts=$(attempts_of "$CANDIR/stopped.txt")
+    if is_state "$can_job" CANCELLED && [ "$attempts" = 1 ]; then
         ok resume-cancelled-stays-cancelled
     else
-        ko resume-cancelled-stays-cancelled "the job is $(state_of "$can_job" || echo unknown)"
+        ko resume-cancelled-stays-cancelled \
+            "the job is $(state_of "$can_job" || echo unknown) after attempts '$attempts': $(tail -3 "$CANDIR/cancel.log" 2> /dev/null | tr '\n' ' ')"
     fi
-    runs=$(tr -d ' \n' < "$CANDIR/attempts.txt" 2> /dev/null || true)
-    case "$runs" in
-        1) ok resume-cancelled-one-execution ;;
-        *) ko resume-cancelled-one-execution "the program recorded attempts '${runs:-none}', not '1'" ;;
-    esac
-else
-    ko resume-cancelled-stays-cancelled "the program was never told (state $(state_of "$can_job" || echo unknown))"
-    ko resume-cancelled-one-execution "the program was never told"
 fi
 
 # =================================================================================
