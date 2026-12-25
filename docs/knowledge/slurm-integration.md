@@ -119,9 +119,11 @@ scheduler's semaphore-based concurrency control.
 
 ### 1. State.db Locality (ADR-004)
 
-`.oxymake/state.db` uses SQLite WAL mode, which does NOT work on network
-filesystems. The scheduling process (`ox run`) must run on a node with
-local disk. Compute nodes never access `state.db`.
+`.oxymake/state.db` uses SQLite WAL mode on a local disk and a rollback
+journal on a network filesystem, where the log has no shared memory between
+hosts. It therefore lives beside the project, wherever that is, as long as
+the mount's file locks reach every host that opens it. Compute nodes never
+access `state.db`.
 
 ### 2. Shared Filesystem Required
 

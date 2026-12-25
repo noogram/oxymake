@@ -327,5 +327,5 @@ gcloud compute instances start oxymake-slurm-login0 --zone us-central1-a
 | Jobs stuck in PENDING | No nodes available / auto-scale starting | Wait for nodes to boot; check `sinfo -N` |
 | `sbatch: command not found` | Not on login/controller node | SSH to the login node first |
 | Permission denied on `/mnt/shared` | Filestore not mounted | Check `mount \| grep shared`; re-run `sudo mount` |
-| state.db lock error | The NFS mount serves no file lock | The message names the mount option to ask for: mount without `nolock` and without `local_lock` |
+| `database is locked` after 30 s | The NFS lock service is not answering | SQLite turns `ENOLCK` into `SQLITE_BUSY`, so this is what a refused lock looks like on NFS, and the "serves no lock" message is never shown for a database. Have the site check `lockd` and `statd`, or mount with NFS version 4, which carries its own locks |
 | Nodes not auto-scaling | Partition misconfigured | Check `scontrol show partition batch` |

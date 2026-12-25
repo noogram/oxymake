@@ -8,7 +8,8 @@
 //! - **axum** serves a static HTML page and JSON API endpoints
 //! - **htmx** provides dynamic updates without custom JavaScript
 //! - **SSE** (Server-Sent Events) streams live state changes to the browser
-//! - **state.db** is the sole data source (read-only SQLite via WAL mode)
+//! - **state.db** is the sole data source (read-only SQLite; WAL mode or,
+//!   on a network filesystem, a rollback journal — ADR-004)
 //!
 //! ## Endpoints
 //!

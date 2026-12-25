@@ -34,14 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says so once and carries on in WAL rather than refuse. `ox run` prints one
   line when the rollback journal is in use; the reading commands print
   nothing. Measured between two login nodes on Lustre mounted with `flock`;
-  nothing was measured on NFS or GPFS (#71).
-- **A mount that serves no file lock now says which option to ask for.**
-  SQLite answers with an I/O error on such a mount (Lustre without `flock`,
-  some FUSE mounts); `ox` turns it into a message naming the filesystem, the
-  path and the mount option. A mount whose locks stop at the node
-  (`localflock`, `nolock`, `local_lock`) warns once: use one login node. The
-  SLURM submission lock, which takes `flock` where SQLite takes `fcntl`, gives
-  the same message and the same warning (#71).
+  nothing was measured on NFS or GPFS (#71). **Upgrade every host of a shared
+  project together:** 0.9.2 and earlier switch the database back to WAL every
+  time they open it, so one old `ox` left on a login node undoes the
+  conversion for everyone.
+- **A mount that serves no file lock now says what to ask the site for.**
+  SQLite answers a refused lock call with one of four extended codes
+  (`SQLITE_IOERR_LOCK`, `_RDLOCK`, `_UNLOCK`, `_CHECKRESERVEDLOCK`), and only
+  those: `ox` turns them into a message naming the filesystem, the path and
+  what to ask for — the `flock` mount option on Lustre, the lock service
+  (`lockd`, `statd`) or NFS version 4 on NFS. A full quota or a server that
+  went away stays the error it is. The databases then fail to open, so a
+  SLURM run stops and a local run goes on without cache or history. A mount
+  whose locks stop at the node (`localflock`, `nolock`, `local_lock`) warns
+  once: use one login node. The SLURM submission lock, which takes `flock`
+  where SQLite takes `fcntl`, gives the same message and the same warning
+  (#71).
 - `OX_SQLITE_JOURNAL=wal|rollback` forces the journal of both databases, for a
   filesystem OxyMake does not recognise or to keep the write-ahead log on one
   it does. Any other value is an error. Unstable; see

@@ -123,9 +123,12 @@ CIFS/SMB, BeeGFS, CephFS, AFS, PanFS, 9p), where the log's shared memory does
 not exist between hosts. `OX_SQLITE_JOURNAL=wal|rollback` forces the choice;
 see [`docs/format/env-vars.md`](https://github.com/noogram/oxymake/blob/main/docs/format/env-vars.md).
 What a shared filesystem has to provide is file locks that reach every host
-opening the database: a mount that serves none is refused with the mount option to ask
-for, and one whose locks stop at the node (`localflock`, `nolock`,
-`local_lock`) is usable from one node only.
+opening the database. A mount that serves none makes both databases fail to
+open, with a message naming the filesystem and what to ask the site for; `ox
+run --executor slurm` stops there, while a local `ox run` warns and carries on
+without cache and without history, as it does for any database it cannot open.
+A mount whose locks stop at the node (`localflock`, `nolock`, `local_lock`) is
+usable from one node only.
 
 ## Next Steps
 

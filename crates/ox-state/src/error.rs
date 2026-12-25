@@ -26,8 +26,9 @@ pub enum StateError {
     ///
     /// state.db is a regenerable cache, not the source of truth — the
     /// message must teach the user the escape hatch instead of leaving
-    /// them with a raw SQLite error. WAL on NFS (the announced HPC
-    /// cluster target) is a known corruption vector.
+    /// them with a raw SQLite error. A partial write on a network
+    /// filesystem is one way to get here; WAL is no longer used on one
+    /// (ADR-004).
     #[error(
         "state database at {path} is corrupt — it is a regenerable cache, \
          run `ox clean --state` to start fresh (underlying error: {source})"

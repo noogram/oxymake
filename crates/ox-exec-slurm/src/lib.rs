@@ -17,11 +17,13 @@
 //!   (primary) with `squeue` fallback (CLI only).
 //! - **Cancellation**: `scancel` (CLI) or `DELETE /slurm/v0.0.40/job/{id}` (REST).
 //!
-//! ## State.db constraint (ADR-004)
+//! ## State.db locality (ADR-004)
 //!
-//! The scheduling process must run on a node with local disk — SQLite WAL
-//! does not work on NFS/Lustre/GPFS. Compute nodes access workflow data
-//! via shared filesystems but never touch `state.db`.
+//! `state.db` lives beside the project, on a local disk or on a shared
+//! filesystem whose file locks reach every host that opens it; it takes a
+//! rollback journal there, since SQLite's WAL does not work on
+//! NFS/Lustre/GPFS. Compute nodes access workflow data via shared
+//! filesystems but never touch `state.db`.
 
 pub mod error;
 pub mod executor;

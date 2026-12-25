@@ -858,16 +858,17 @@ shell = "apptainer exec /shared/images/pytorch-24.01.sif python infer.py"
 ## Shared Filesystem Constraint
 
 Job scripts, inputs and outputs must live on a filesystem visible to both the
-submitting node and the compute nodes — while `state.db` must **not**:
+submitting node and the compute nodes. `state.db` lives in `.oxymake/` beside
+the project, wherever that is — a local disk or the shared filesystem itself:
 
 ```mermaid
 flowchart LR
     subgraph "Login / Submit Node"
         OX["ox run<br/>--executor slurm"]
-        WS["workspace/<br/><i>Local disk only</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
     end
 
     subgraph "Shared Filesystem<br/>(NFS / Lustre / GPFS)"
+        WS["workspace/<br/><i>rollback journal here</i><br/>.oxymake/state.db<br/>+ inputs + outputs"]
         STAGE["staging_dir/<br/><i>scripts, logs, records</i>"]
     end
 
@@ -890,9 +891,11 @@ flowchart LR
 **Critical constraint**: `state.db` needs file locks that reach every host
 that opens it. It uses SQLite's write-ahead log on a local disk and a rollback
 journal on a network filesystem (NFS, Lustre, GPFS), where the log's shared
-memory does not exist between hosts. A mount that serves no lock at all is
-refused with the mount option to ask for. Compute nodes never access
-`state.db` — they only read sbatch scripts and read/write data files.
+memory does not exist between hosts. A mount that serves no lock at all makes
+the databases fail to open, with a message naming the filesystem and what to
+ask the site for: a SLURM run stops there, a local run warns and carries on
+without cache or history. Compute nodes never access `state.db` — they only
+read sbatch scripts and read/write data files.
 
 **This concerns the whole workspace, not just the database.** `.oxymake/` is
 created in the working directory and cannot be relocated — there is no flag,
@@ -1089,7 +1092,7 @@ procedure.
 | **Two `ox run --executor slurm` at once** | The second waits for the first to finish submitting, then adopts its jobs. A SLURM run and a *local* run started together do not see each other. |
 | **SLURM unreachable with jobs in flight** | Every executor refuses, so nothing writes the outputs twice. Run again when SLURM answers; `ox clean --state-only --force` forgets the jobs for good. |
 | **Expecting `ox plan` to know the queue** | `ox plan` and `ox run --dry-run` never ask SLURM. Use `ox status`. |
-| **state.db on a shared filesystem** | Supported: the databases take a rollback journal there, and `ox run` says so. A mount with no file locks is refused, naming the option to ask for; one whose locks stop at the node warns — use a single login node ([#71](https://github.com/noogram/oxymake/issues/71)). |
+| **state.db on a shared filesystem** | Supported: the databases take a rollback journal there, and `ox run` says so. A mount with no file locks makes them fail to open, naming what to ask the site for — a SLURM run stops, a local run goes on without cache or history; one whose locks stop at the node warns, so use a single login node ([#71](https://github.com/noogram/oxymake/issues/71)). |
 | **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
 | **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
 | **Containers and interpreters on HPC** | Every environment but `conda` is **not applied** — `docker`, `apptainer`, `nix`, and `uv` whether it names a project or a requirements file — and such jobs are never cached. Put the `apptainer exec …` or `uv run …` invocation in the rule command. |

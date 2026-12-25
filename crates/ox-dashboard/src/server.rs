@@ -14,8 +14,10 @@ use crate::api;
 /// Shared state for all dashboard handlers.
 ///
 /// Holds the path to `state.db` so each request can open a read-only
-/// connection.  The database uses WAL mode, allowing concurrent reads
-/// while the OxyMake engine writes.
+/// connection.  On a local disk the database uses WAL mode, allowing
+/// concurrent reads while the OxyMake engine writes; on a network filesystem
+/// it uses a rollback journal, where a reader blocks a writer, so each
+/// request's read has to be short (ADR-004).
 pub struct DashboardState {
     /// Path to the `.oxymake/state.db` SQLite database.
     pub db_path: PathBuf,

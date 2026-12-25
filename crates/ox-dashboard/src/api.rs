@@ -2,7 +2,7 @@
 //!
 //! Each handler opens a read-only connection to `state.db`, queries the
 //! relevant data, and returns either JSON or HTML.  The database is opened
-//! per-request (SQLite connections are cheap in WAL mode) to avoid holding
+//! per-request (SQLite connections are cheap) to avoid holding
 //! locks across requests.
 
 use std::convert::Infallible;

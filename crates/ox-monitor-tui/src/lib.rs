@@ -2,7 +2,8 @@
 //!
 //! Provides a ratatui-based TUI that displays live pipeline progress,
 //! running jobs, and event logs.  Data comes from the SQLite state.db
-//! (read-only, WAL mode) written by the OxyMake engine, or from NDJSON
+//! (read-only; WAL mode, or a rollback journal on a network filesystem)
+//! written by the OxyMake engine, or from NDJSON
 //! events piped from `ox run --json`.
 //!
 //! # Architecture
