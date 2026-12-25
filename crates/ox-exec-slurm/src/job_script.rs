@@ -144,9 +144,14 @@ const SIGNAL_RELAY: &str = include_str!("signal_relay.sh");
 /// - TERM, at the time limit and on `scancel`, reaches every process of the
 ///   job on some sites, and this shell alone on those that track processes by
 ///   cgroup (`SignalChildrenProcesses=no`, the default). There the relay
-///   passes it on, to the same programs and to the shells above them, so that
-///   a program can save its work before SLURM's SIGKILL. Either way the script
-///   waits for the running program to end, and `trap 'exit 143' TERM` in the
+///   passes it on in this order: the programs that handle it first; the shells
+///   above them are held with SIGSTOP meanwhile, so that no `trap … EXIT` of a
+///   script runs and no next command starts while a program still writes, and
+///   are given SIGTERM and SIGCONT once the programs have ended; what reads a
+///   program's output (`| tee log`) is left to end by itself, and a monitor in
+///   the background is stopped last. Where every process was told, the script
+///   waits instead for all that is left in its process group. Either way it
+///   waits for the running program, and `trap 'exit 143' TERM` in the
 ///   command's own shell keeps the next commands of the rule from starting.
 ///
 /// Nothing is recorded while a program the relay signalled is still alive: a
@@ -161,11 +166,10 @@ fn run_command(command: &str, resume: Option<Resume>) -> String {
     script.push_str(command);
     script.push_str(TAIL);
     if resume.is_some() {
-        // The same relay, and what a rule that resumes does with each.
-        script.push_str(
-            "trap 'ox_notice=1; ox_signal USR1' USR1\n\
-             trap '((ox_terms++)) || { ox_terminate; ox_limit; }' TERM\n",
-        );
+        // The same relay, and what a rule that resumes does with the notice.
+        // SIGTERM keeps the relay's own trap: `ox_terminate` asks for the next
+        // execution itself, before it waits for the program (`ox_limit`).
+        script.push_str("trap 'ox_notice=1; ox_signal USR1' USR1\n");
     }
     script.push_str(WAIT);
     script
@@ -203,7 +207,7 @@ fi
 # A program that was told may outlive the shell that ran it. A SIGTERM kills this
 # `sleep` too, and `set -e` would leave with nothing recorded and the program
 # still writing.
-while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5 || true; done
+while ox_working ${ox_told:-}; do sleep 0.5 || true; done
 "#;
 
 /// The number of this execution, exported for the command, and the refusal
@@ -2495,9 +2499,665 @@ mod tests {
         // The command's own shell keeps the rule's next command from starting.
         assert!(script.contains("trap 'exit 143' TERM\ntrain\n"), "{script}");
         // And nothing is recorded while a program it told is alive.
-        assert!(
-            script.contains("while [ -n \"${ox_told:-}\" ] && kill -0 $ox_told"),
-            "{script}"
+        assert!(script.contains("while ox_working ${ox_told:-}"), "{script}");
+    }
+
+    // ----------------------------------------------------------------------
+    // A rule whose command runs a script (#72): the order at SIGTERM, and
+    // what the script waits for.
+    // ----------------------------------------------------------------------
+
+    /// A program that saves when it is told: it writes `ready`, says it has
+    /// started, takes 2.5 s to write `ckpt`, says it has finished and exits
+    /// 0. A second signal is counted and changes nothing, so a program told
+    /// twice does not write its checkpoint twice.
+    const SAVES: &str = "import signal, sys, time\n\
+         told = []\n\
+         def save(*_):\n\
+         \x20   told.append(1)\n\
+         \x20   if len(told) > 1: return\n\
+         \x20   print('start', flush=True); end = time.time() + 2.5\n\
+         \x20   while time.time() < end: time.sleep(0.1)\n\
+         \x20   open('ckpt', 'a').write('saved %d\\n' % len(told)); print('end', flush=True)\n\
+         \x20   sys.exit(0)\n\
+         signal.signal(signal.SIGTERM, save); open('ready', 'w').close()\n\
+         while True: time.sleep(0.5)\n";
+
+    /// What a saving program prints, once something has read all of it.
+    const PRINTED: &str = "start\nend\n";
+
+    /// Reads all of its input, waits, then writes it back: a reader stopped
+    /// with the program it reads loses the last line.
+    const READS: &str =
+        "import sys, time\nread = sys.stdin.read(); time.sleep(1.5); sys.stdout.write(read)\n";
+
+    /// The next command of the rule, or of the script it runs: it must not
+    /// run once the job is being stopped.
+    const NEXT: &str = "\necho next > next\n";
+
+    /// What a saving program leaves behind, told once.
+    const SAVED: &[(&str, &str)] = &[("ckpt", "saved 1\n")];
+
+    /// Who the scheduler tells.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum To {
+        /// This shell alone, as a site that tracks processes by cgroup does.
+        Script,
+        /// Every process of the job, as the other sites do.
+        All,
+    }
+
+    /// One thing the scheduler does, and how long to wait after it.
+    enum Step {
+        /// A signal, by name, to the script alone or to every process.
+        Signal(&'static str, To, u64),
+    }
+
+    /// One case: a command, what the scheduler does to it, and what must be
+    /// on disk once the script has ended.
+    struct Nested {
+        name: String,
+        command: String,
+        /// Written beside the command, `inner.sh` among them.
+        files: Vec<(&'static str, String)>,
+        steps: Vec<Step>,
+        status: i32,
+        /// Whether the job recorded its end.
+        ended: bool,
+        /// Each file the case asserts, `None` for one that must not exist.
+        holds: Vec<(&'static str, Option<String>)>,
+        /// How long the script may take after the last step.
+        within: Duration,
+        /// A program of the job may still be running when the script ends.
+        leftovers: bool,
+    }
+
+    /// A case whose command is `bash inner.sh`, told once, which must leave
+    /// `holds` behind and no `next`.
+    fn nested(
+        name: impl Into<String>,
+        inner: &str,
+        to: To,
+        holds: &[(&'static str, &'static str)],
+    ) -> Nested {
+        Nested {
+            name: name.into(),
+            command: "bash inner.sh".into(),
+            files: vec![("inner.sh", inner.into())],
+            steps: vec![Step::Signal("TERM", to, 0)],
+            status: 143,
+            ended: true,
+            holds: std::iter::once(("next", None))
+                .chain(
+                    holds
+                        .iter()
+                        .map(|(name, body)| (*name, Some((*body).into()))),
+                )
+                .collect(),
+            within: Duration::from_secs(8),
+            leftovers: false,
+        }
+    }
+
+    impl Nested {
+        fn command(mut self, command: &str) -> Self {
+            self.command = command.into();
+            self
+        }
+
+        fn file(mut self, name: &'static str, body: &str) -> Self {
+            self.files.push((name, body.into()));
+            self
+        }
+
+        fn steps(mut self, steps: Vec<Step>) -> Self {
+            self.steps = steps;
+            self
+        }
+
+        fn within(mut self, seconds: u64) -> Self {
+            self.within = Duration::from_secs(seconds);
+            self
+        }
+
+        fn leftovers(mut self) -> Self {
+            self.leftovers = true;
+            self
+        }
+
+        /// Whether this case can be asserted on a host without `/proc`.
+        /// Where SLURM tells every process itself the script walks none of
+        /// them; every other case needs `/proc`, so Linux runs it and this
+        /// host does not. A case that stands `uv` in front of the command
+        /// needs Linux as well: the stand-in is a copy of `bash`, and macOS
+        /// kills a system binary copied out of its signature on sight.
+        fn everywhere(&self) -> bool {
+            !self.command.contains("uv run")
+                && self.steps.iter().all(|step| match step {
+                    Step::Signal(_, to, _) => *to == To::All,
+                })
+        }
+    }
+
+    /// The process group of the test runner itself. Nothing may ever be
+    /// signalled there: this host runs other work beside this suite.
+    fn own_group() -> u32 {
+        let listing = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps gives this process its group");
+        String::from_utf8_lossy(&listing.stdout)
+            .trim()
+            .parse()
+            .expect("a process group is a number")
+    }
+
+    /// Signal the process group `group`, which must be the one a child was
+    /// spawned into with `process_group(0)` — its own pid. A group of 1 or
+    /// less is every process one is allowed to signal, and the runner's own
+    /// group holds this suite and whatever started it.
+    fn signal_group(signal: &str, group: u32) {
+        assert!(group > 1, "refusing to signal process group {group}");
+        assert_ne!(group, own_group(), "refusing to signal the runner's group");
+        let _ = std::process::Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(format!("-{group}"))
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// What SLURM does when a batch script ends: whatever is left of the job
+    /// is killed. A failing assertion must not leave a held shell or a
+    /// `sleep 1000` of its own behind either, so this runs on the way out.
+    struct KillsTheGroup(u32);
+
+    impl Drop for KillsTheGroup {
+        fn drop(&mut self) {
+            signal_group("KILL", self.0);
+        }
+    }
+
+    /// The commands still running in the process group, the script excluded.
+    /// The witness of the relay ends by itself within 30 s, and SLURM stops
+    /// the wait of a requeued job together with the job.
+    fn group_left(group: u32) -> Vec<String> {
+        let listing = std::process::Command::new("ps")
+            .args(["-A", "-ww", "-o", "pgid=,pid=,command="])
+            .output()
+            .expect("ps lists the processes");
+        String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pgid: u32 = fields.next()?.parse().ok()?;
+                let pid: u32 = fields.next()?.parse().ok()?;
+                let command = line
+                    .split_whitespace()
+                    .skip(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (pgid == group && pid != group).then_some(command)
+            })
+            .filter(|command| command != "sleep 30" && command != "sleep 300")
+            .collect()
+    }
+
+    /// Run one case and say what went wrong, so that one failure does not
+    /// hide the others.
+    fn run_nested(case: &Nested) -> Result<(), String> {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().canonicalize().unwrap();
+        let bin = dir.join("bin");
+        let write = |name: &str, body: &str| std::fs::write(dir.join(name), body).unwrap();
+        write("save.py", SAVES);
+        write("reader.py", READS);
+        write("list", "a\nb\nc\n");
+        write_fake_uv(&bin, &dir);
+        write_fake_srun(&bin);
+        // After the fake `uv`, which writes a `run` of its own.
+        for (name, body) in &case.files {
+            write(name, body);
+        }
+
+        let job = test_job(&case.name.replace(' ', "-"), &case.command);
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(staging.join(job.id.as_str())).unwrap();
+        let script = generate(&job, &test_config(), &staging, &[], &dir).unwrap();
+        std::fs::write(dir.join("job.sh"), &script).unwrap();
+
+        let log = std::fs::File::create(dir.join("job.log")).unwrap();
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg(dir.join("job.sh"))
+            .current_dir(&dir)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("SLURM_JOB_ID", "4242")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        // SLURM gives the batch script a process group of its own, and the
+        // tests kill what is left of it as SLURM does.
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("{}: the script did not start: {e}", case.name))?;
+        let group = child.id();
+        let guard = KillsTheGroup(group);
+
+        // `ready` says the program has its handler in place: a signal sent to
+        // a program that is still starting proves nothing.
+        let ready = Instant::now() + Duration::from_secs(30);
+        while !dir.join("ready").exists()
+            && child.try_wait().unwrap().is_none()
+            && Instant::now() < ready
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        for step in &case.steps {
+            match step {
+                Step::Signal(signal, To::All, pause) => {
+                    kill_processes(signal, &process_tree(group));
+                    std::thread::sleep(Duration::from_millis(*pause));
+                }
+                Step::Signal(signal, To::Script, pause) => {
+                    kill_processes(signal, &[group]);
+                    std::thread::sleep(Duration::from_millis(*pause));
+                }
+            }
+        }
+
+        let signalled = Instant::now();
+        let deadline = signalled + Duration::from_secs(40);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => break None,
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let took = signalled.elapsed();
+
+        let mut wrong = Vec::new();
+        match status {
+            None => wrong.push("the script never ended".to_string()),
+            Some(status) if status.code() != Some(case.status) => {
+                wrong.push(format!("ended {:?}, not {}", status.code(), case.status));
+            }
+            Some(_) => {}
+        }
+        if took > case.within {
+            wrong.push(format!(
+                "took {:.1} s, {} s at most",
+                took.as_secs_f32(),
+                case.within.as_secs()
+            ));
+        }
+        let ended = JobTrace::new(staging.join(job.id.as_str())).end().is_some();
+        if ended != case.ended {
+            wrong.push(format!("recorded its end: {ended}, not {}", case.ended));
+        }
+        for (name, body) in &case.holds {
+            let found = std::fs::read_to_string(dir.join(name)).ok();
+            if found.as_deref() != body.as_deref() {
+                wrong.push(format!("{name} holds {found:?}, not {body:?}"));
+            }
+        }
+
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(300));
+        let left = group_left(group);
+        if !left.is_empty() && !case.leftovers {
+            wrong.push(format!("left {left:?} running"));
+        }
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        let log = std::fs::read_to_string(dir.join("job.log")).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(12).collect();
+        Err(format!(
+            "{}: {} [log: {}]",
+            case.name,
+            wrong.join("; "),
+            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+        ))
+    }
+
+    /// Run the cases a dozen at a time, so that a loaded host still starts
+    /// every program before its signal, and the whole set still takes less
+    /// than a minute.
+    fn run_nested_cases(cases: Vec<Nested>) {
+        let chosen: Vec<&Nested> = cases
+            .iter()
+            .filter(|case| cfg!(target_os = "linux") || case.everywhere())
+            .collect();
+        let mut wrong = Vec::new();
+        for group in chosen.chunks(12) {
+            let failures: Vec<Option<String>> = std::thread::scope(|scope| {
+                let running: Vec<_> = group
+                    .iter()
+                    .map(|case| scope.spawn(move || run_nested(case).err()))
+                    .collect();
+                running.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            wrong.extend(failures.into_iter().flatten());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The cases of the review of #72: a command that runs a script, stopped
+    /// by SIGTERM, on both kinds of site.
+    fn nested_cases() -> Vec<Nested> {
+        let mut cases = Vec::new();
+        for to in [To::Script, To::All] {
+            let site = match to {
+                To::Script => "the script alone",
+                To::All => "every process",
+            };
+            let named = |what: &str| format!("{what}, {site} told");
+            cases.extend([
+                // Finding 1: the inner shell dies at once, the job script
+                // ends, and SLURM kills the program that was saving.
+                nested(
+                    named("a nested script"),
+                    &format!("python3 save.py{NEXT}"),
+                    to,
+                    SAVED,
+                ),
+                nested(
+                    named("a nested sh script"),
+                    &format!("python3 save.py{NEXT}"),
+                    to,
+                    SAVED,
+                )
+                .command("sh inner.sh"),
+                nested(
+                    named("two levels of script"),
+                    &format!("bash deeper.sh{NEXT}"),
+                    to,
+                    SAVED,
+                )
+                .file("deeper.sh", &format!("python3 save.py{NEXT}")),
+                nested(named("a sub-shell"), "", to, SAVED)
+                    .command(&format!("(cd . && python3 save.py){NEXT}")),
+                nested(
+                    named("a script inside uv"),
+                    &format!("python3 save.py{NEXT}"),
+                    to,
+                    SAVED,
+                )
+                .command(
+                    "uv run --no-sync --offline -- '/bin/bash' -c \
+                         'set -euo pipefail\ntrap \"exit 143\" TERM\nbash inner.sh'",
+                ),
+                nested(
+                    named("two programs and a wait"),
+                    &format!("python3 save.py & python3 save.py &\nwait{NEXT}"),
+                    to,
+                    &[("ckpt", "saved 1\nsaved 1\n")],
+                ),
+                nested(
+                    named("a loop of programs"),
+                    &format!("for i in 1 2 3; do python3 save.py; done{NEXT}"),
+                    to,
+                    SAVED,
+                ),
+                nested(
+                    named("a loop behind a pipe"),
+                    &format!(
+                        "cat list | while read -r x; do python3 save.py < /dev/null; done{NEXT}"
+                    ),
+                    to,
+                    SAVED,
+                ),
+                // Finding 2: what stands beside the program must not be
+                // killed under it, and must not hold the node either.
+                nested(
+                    named("a monitor in the background"),
+                    &format!("sleep 1000 > monitor.log &\npython3 save.py{NEXT}"),
+                    to,
+                    SAVED,
+                )
+                .within(6)
+                .leftovers(),
+                // Finding 3: with no program told, the script's own traps
+                // run, and nothing of the rule follows.
+                nested(
+                    named("an EXIT trap with no program told"),
+                    &format!("trap 'echo copy > back' EXIT\ntouch ready\nsleep 60{NEXT}"),
+                    to,
+                    &[("back", "copy\n")],
+                )
+                .within(4),
+                nested(
+                    named("a TERM trap with no program told"),
+                    &format!("trap 'echo copy > back; exit 1' TERM\ntouch ready\nsleep 60{NEXT}"),
+                    to,
+                    &[("back", "copy\n")],
+                )
+                .within(4),
+            ]);
+        }
+        // `srun` is never told: SLURM signals its tasks itself, and telling it
+        // would kill them at once. Where SLURM tells every process, it reaches
+        // the task as well, so there is nothing to assert there.
+        cases.push(
+            nested(
+                "a nested srun, the script alone told",
+                &format!("srun step.sh{NEXT}"),
+                To::Script,
+                &[("ckpt", "finished\n")],
+            )
+            .file(
+                "step.sh",
+                "trap 'echo told >> ckpt' TERM\ntouch ready\n\
+                 for i in $(seq 30); do sleep 0.1; done\necho finished >> ckpt\n",
+            ),
         );
+        let saved_and = |also: (&'static str, &'static str)| -> Vec<(&'static str, &'static str)> {
+            SAVED.iter().copied().chain(std::iter::once(also)).collect()
+        };
+        cases.extend([
+            // Finding 2, where SLURM tells the script alone: what reads the
+            // program's output must live until the program has ended.
+            nested(
+                "a reader of the pipe",
+                &format!("python3 save.py | python3 reader.py > copy{NEXT}"),
+                To::Script,
+                &saved_and(("copy", PRINTED)),
+            ),
+            nested(
+                "a reader in the shell",
+                &format!(
+                    "python3 save.py | while read -r l; do sleep 0.5; echo \"$l\"; done > copy{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("copy", PRINTED)),
+            ),
+            nested(
+                "a tee on the script's own output",
+                &format!("exec > >(tee tee.log) 2>&1\npython3 save.py{NEXT}"),
+                To::Script,
+                &saved_and(("tee.log", PRINTED)),
+            )
+            .within(6),
+            nested(
+                "a tee and a monitor",
+                &format!(
+                    "exec > >(tee tee.log) 2>&1\nsleep 1000 > monitor.log &\npython3 save.py{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("tee.log", PRINTED)),
+            )
+            .within(6),
+            nested(
+                "a monitor in a loop",
+                &format!("while true; do date; sleep 100; done > monitor.log &\npython3 save.py{NEXT}"),
+                To::Script,
+                SAVED,
+            )
+            .within(6),
+            // Finding 3: a trap on EXIT that copies the results back, or
+            // deletes the scratch directory, must run once the program has
+            // written its checkpoint, not while it writes it.
+            nested(
+                "an EXIT trap after the program",
+                &format!("trap 'cp ckpt back' EXIT\npython3 save.py{NEXT}"),
+                To::Script,
+                &saved_and(("back", "saved 1\n")),
+            ),
+            nested(
+                "an EXIT trap that stops its monitor",
+                &format!(
+                    "set -e\nsleep 1000 > monitor.log & m=$!\n\
+                     trap 'kill $m; cp ckpt back' EXIT\npython3 save.py{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("back", "saved 1\n")),
+            ),
+            nested(
+                "a TERM trap that passes it on",
+                &format!(
+                    "trap 'kill -TERM $p; wait $p; cp ckpt back; exit 3' TERM\n\
+                     python3 save.py & p=$!\nwait $p{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("back", "saved 1\n")),
+            ),
+            nested(
+                "an EXIT trap of the rule itself",
+                "",
+                To::Script,
+                &saved_and(("back", "saved 1\n")),
+            )
+            .command(&format!("trap 'cp ckpt back' EXIT\npython3 save.py{NEXT}")),
+            // `timeout` puts its program in a process group of its own. Where
+            // SLURM tells the script alone the relay still finds it; where it
+            // tells every process, that program is not waited for, which is a
+            // documented limit and not asserted here.
+            nested(
+                "timeout inside a script",
+                &format!("timeout 100 python3 save.py{NEXT}"),
+                To::Script,
+                SAVED,
+            ),
+            // Finding 6: a SIGUSR1 sent to the whole job must not cost the
+            // script its witness, or the next SIGTERM passes for one every
+            // process received and nobody relays it. The command ignores
+            // SIGUSR1, and an ignored signal stays ignored through `exec`:
+            // its program is not killed by that first signal.
+            nested(
+                "a SIGUSR1 to every process first",
+                &format!("python3 save.py{NEXT}"),
+                To::Script,
+                SAVED,
+            )
+            .command("trap '' USR1\nbash inner.sh")
+            .steps(vec![
+                Step::Signal("USR1", To::All, 1000),
+                Step::Signal("TERM", To::Script, 0),
+            ]),
+            // What the first trial did not try: a shell with nothing under
+            // it, a program that handles nothing, and the shapes that cost a
+            // node when they are held.
+            nested(
+                "a shell with no program",
+                &format!("touch ready\nwhile :; do :; done{NEXT}"),
+                To::Script,
+                &[],
+            )
+            .within(4),
+            nested(
+                "a program that handles nothing",
+                &format!("touch ready\npython3 -c 'import time; time.sleep(60)'{NEXT}"),
+                To::Script,
+                &[],
+            )
+            .within(4),
+            nested(
+                "a pipeline that handles nothing",
+                &format!("touch ready\npython3 -c 'import time; time.sleep(60)' | cat > copy{NEXT}"),
+                To::Script,
+                &[],
+            )
+            .within(4),
+            nested(
+                "a program in the background and a sleep in front",
+                &format!("python3 save.py &\nsleep 1000{NEXT}"),
+                To::Script,
+                SAVED,
+            )
+            .within(6)
+            .leftovers(),
+            nested(
+                "an EXIT trap above uv",
+                &format!(
+                    "trap 'cp ckpt back' EXIT\n\
+                     uv run --no-sync --offline -- /bin/bash -c \
+                     'trap \"exit 143\" TERM\npython3 save.py'{NEXT}"
+                ),
+                To::Script,
+                &saved_and(("back", "saved 1\n")),
+            ),
+            // `uv` has started nothing yet: it is the program to tell.
+            nested("uv with nothing under it", "", To::Script, &[])
+                .command("touch ready\nuv run")
+                .file("run", "trap 'exit 7' TERM\nwhile :; do :; done\n")
+                .within(4),
+            nested("two SIGTERM", &format!("python3 save.py{NEXT}"), To::Script, SAVED).steps(vec![
+                Step::Signal("TERM", To::Script, 700),
+                Step::Signal("TERM", To::Script, 0),
+            ]),
+            nested(
+                "the notice then the cancellation",
+                &format!("python3 warned.py{NEXT}"),
+                To::Script,
+                &saved_and(("warned", "")),
+            )
+            .file(
+                "warned.py",
+                &SAVES.replace(
+                    "signal.signal(signal.SIGTERM, save)",
+                    "signal.signal(signal.SIGUSR1, lambda *_: open('warned', 'w').close())\n\
+                     signal.signal(signal.SIGTERM, save)",
+                ),
+            )
+            .steps(vec![
+                Step::Signal("USR1", To::Script, 1000),
+                Step::Signal("TERM", To::Script, 0),
+            ]),
+            nested(
+                "a monitor that ends on its own",
+                &format!(
+                    "(trap 'echo over >> monitor.log; exit 0' TERM; \
+                     while :; do date >> monitor.log; sleep 1000 & wait $!; done) &\n\
+                     python3 save.py{NEXT}"
+                ),
+                To::Script,
+                SAVED,
+            )
+            .within(6),
+        ]);
+        cases
+    }
+
+    /// A rule whose command runs a script is the common case, and SIGTERM
+    /// reaches it in this order: the programs that handle it, then the
+    /// shells above them, then the rest. The shells are held with SIGSTOP
+    /// while the programs save, so no `trap … EXIT` copies or deletes a file
+    /// a program still writes and no next command starts; what reads a
+    /// program's output ends by itself; a monitor in the background is
+    /// stopped last. Where SLURM told every process itself, the script waits
+    /// for all that is left in its process group (#72).
+    #[test]
+    fn a_nested_script_saves_before_the_job_script_ends() {
+        run_nested_cases(nested_cases());
     }
 }
