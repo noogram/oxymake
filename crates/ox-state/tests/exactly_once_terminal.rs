@@ -142,6 +142,10 @@ fn double_recording_is_caught_as_violation() {
         exit_code: Some(0),
         reproducibility_class: None,
         artifact_provenance_json: None,
+        alloc_cpus: None,
+        alloc_gpus: None,
+        alloc_billing: None,
+        alloc_ms: None,
     };
     db.record_job_history(&entry).unwrap();
     db.record_job_history(&entry).unwrap(); // second record — violates OX-6.

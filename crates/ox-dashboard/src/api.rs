@@ -765,6 +765,10 @@ mod tests {
             exit_code: Some(0),
             reproducibility_class: None,
             artifact_provenance_json: None,
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         })
         .unwrap();
         db.end_run("run-1", 1, 0, 0).unwrap();

@@ -177,6 +177,10 @@ pub struct JobProvenance {
 ///     exit_code: Some(0),
 ///     reproducibility_class: Some("deterministic".into()),
 ///     artifact_provenance_json: None,
+///     alloc_cpus: Some(24),
+///     alloc_gpus: Some(1),
+///     alloc_billing: Some(1),
+///     alloc_ms: Some(42000),
 /// };
 /// assert_eq!(entry.rule_name, "align");
 /// ```
@@ -219,9 +223,59 @@ pub struct JobHistoryEntry {
     pub reproducibility_class: Option<String>,
     /// JSON-encoded `ArtifactProvenance` (defined in `ox_core::model`) for cache correctness auditing.
     pub artifact_provenance_json: Option<String>,
+    /// CPUs the scheduler allocated, in the unit the site counts (threads on
+    /// a site with simultaneous multithreading, cores elsewhere).
+    pub alloc_cpus: Option<u64>,
+    /// GPUs the scheduler allocated, of every type together.
+    pub alloc_gpus: Option<u64>,
+    /// What the site charges the allocation for, in its own unit.
+    pub alloc_billing: Option<u64>,
+    /// How long the allocation was held, in milliseconds. Unlike
+    /// `wall_time_ms`, it is recorded for every job that ended, including one
+    /// its time limit or a cancellation stopped: those used their hours too.
+    pub alloc_ms: Option<u64>,
+}
+
+/// What SLURM says one job's allocation used, for
+/// [`StateDb::record_job_usage`]. Every figure is absent when accounting
+/// does not report it: a figure nobody measured is not a figure of zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobUsage {
+    /// CPUs allocated, in the unit the site counts.
+    pub alloc_cpus: Option<u64>,
+    /// GPUs allocated, of every type together.
+    pub alloc_gpus: Option<u64>,
+    /// What the site charges the allocation for, in its own unit.
+    pub alloc_billing: Option<u64>,
+    /// How long the allocation was held, in milliseconds.
+    pub alloc_ms: Option<u64>,
+    /// User + system CPU time over every step of the allocation.
+    pub cpu_time_ms: Option<u64>,
+    /// The node the allocation was placed on.
+    pub node: Option<String>,
+    /// Start and end of the allocation, in seconds since the epoch.
+    pub started_at: Option<u64>,
+    pub completed_at: Option<u64>,
+}
+
+/// The hours one run used, from [`StateDb::run_usage`]. A total is absent
+/// when no job of the run reports that figure; it is never guessed at zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunUsage {
+    /// Allocated CPUs × the time they were held, in hours.
+    pub cpu_hours: Option<f64>,
+    /// Allocated GPUs × the time they were held, in hours.
+    pub gpu_hours: Option<f64>,
+    /// The site's own billing unit × the time it was held, in hours.
+    pub billing_hours: Option<f64>,
+    /// Started jobs of the run whose allocation was never read.
+    pub hours_unknown: u64,
 }
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Milliseconds in an hour, as a divisor for allocated-resource products.
+const MS_PER_HOUR: f64 = 3_600_000.0;
 
 /// Convert bytes to whole MiB, rounding upward without overflowing.
 fn bytes_to_mib_rounded_up(bytes: u64) -> u64 {
@@ -1846,6 +1900,10 @@ impl StateDb {
                         exit_code,
                         reproducibility_class: prov.reproducibility_class,
                         artifact_provenance_json: prov.artifact_provenance_json,
+                        alloc_cpus: None,
+                        alloc_gpus: None,
+                        alloc_billing: None,
+                        alloc_ms: None,
                     },
                     status,
                     cached,
@@ -1879,7 +1937,8 @@ impl StateDb {
             "SELECT run_id, job_id, rule_name, wildcards, input_hashes, output_hashes,
                     params_hash, env_hash, executor, hostname,
                     started_at, completed_at, wall_time_ms, peak_mem_mb, exit_code,
-                    reproducibility_class, artifact_provenance_json, cpu_time_ms, node
+                    reproducibility_class, artifact_provenance_json, cpu_time_ms, node,
+                    alloc_cpus, alloc_gpus, alloc_billing, alloc_ms
              FROM job_history WHERE run_id = ?1
              ORDER BY id",
         )?;
@@ -1904,6 +1963,10 @@ impl StateDb {
                 artifact_provenance_json: row.get(16)?,
                 cpu_time_ms: row.get(17)?,
                 node: row.get(18)?,
+                alloc_cpus: row.get(19)?,
+                alloc_gpus: row.get(20)?,
+                alloc_billing: row.get(21)?,
+                alloc_ms: row.get(22)?,
             })
         })?;
         let mut entries = Vec::new();
@@ -1911,6 +1974,121 @@ impl StateDb {
             entries.push(row?);
         }
         Ok(entries)
+    }
+
+    /// Record against the history row of `job_id` in `run_id` what SLURM
+    /// says the job's allocation used.
+    ///
+    /// Only figures the row does not have yet are written, so a second
+    /// reading adds what was missing and overwrites nothing. The row's
+    /// state, exit code and cache verdict are never touched: this completes
+    /// an observation, it does not re-decide an outcome. Returns the number
+    /// of rows written — zero when the job has no history row yet, which a
+    /// later finalisation creates.
+    pub fn record_job_usage(
+        &self,
+        run_id: &str,
+        job_id: &str,
+        usage: &JobUsage,
+    ) -> Result<usize, StateError> {
+        Ok(self.conn.execute(
+            "UPDATE job_history SET
+                 alloc_cpus = COALESCE(alloc_cpus, ?3),
+                 alloc_gpus = COALESCE(alloc_gpus, ?4),
+                 alloc_billing = COALESCE(alloc_billing, ?5),
+                 alloc_ms = COALESCE(alloc_ms, ?6),
+                 cpu_time_ms = COALESCE(cpu_time_ms, ?7),
+                 node = COALESCE(node, ?8),
+                 started_at = COALESCE(started_at, ?9),
+                 completed_at = COALESCE(completed_at, ?10)
+             WHERE run_id = ?1 AND job_id = ?2",
+            rusqlite::params![
+                run_id,
+                job_id,
+                usage.alloc_cpus,
+                usage.alloc_gpus,
+                usage.alloc_billing,
+                usage.alloc_ms,
+                usage.cpu_time_ms,
+                usage.node,
+                usage.started_at,
+                usage.completed_at,
+            ],
+        )?)
+    }
+
+    /// Submissions `ox cancel` ended whose accounting was never read.
+    ///
+    /// Such a job is terminal at once, so no later command asks SLURM about
+    /// it again, and the hours it used — it ran until the cancellation — stay
+    /// unknown together with its node. One reading of accounting fills the
+    /// row in and takes it out of this list, because `alloc_ms` is then
+    /// known, zero included for a job that never started.
+    pub fn cancelled_submissions_without_usage(
+        &self,
+        executor: &str,
+    ) -> Result<Vec<RemoteJobSubmission>, StateError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT j.id, j.run_id, d.executor, d.dashboard_address, j.executor_submission_id,
+                    j.status, j.log_path
+             FROM jobs j
+             JOIN dag_submissions d ON j.run_id = d.run_id
+             JOIN job_history h ON h.run_id = j.run_id AND h.job_id = j.id
+             WHERE j.executor_submission_id IS NOT NULL AND d.executor = ?1
+               AND j.status = 'cancelled' AND h.alloc_ms IS NULL",
+        )?;
+        let rows = stmt.query_map([executor], |row| {
+            Ok(RemoteJobSubmission {
+                job_id: row.get(0)?,
+                run_id: row.get(1)?,
+                executor: row.get(2)?,
+                address: row.get(3)?,
+                submission_id: row.get(4)?,
+                status: row.get(5)?,
+                log_path: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StateError::from)
+    }
+
+    /// The hours a run's jobs used on a scheduler that reports allocations.
+    ///
+    /// Jobs served from the cache used nothing in the run that found them
+    /// cached, and are left out. A job adopted by a later run keeps its row
+    /// in the run that recorded its end, so each is counted once.
+    pub fn run_usage(&self, run_id: &str) -> Result<RunUsage, StateError> {
+        let started = "(started_at IS NOT NULL OR node IS NOT NULL                        OR status IN ('completed', 'failed'))";
+        let hours = |column: &str| {
+            format!(
+                "SUM(CASE WHEN {column} IS NOT NULL AND alloc_ms IS NOT NULL                      THEN {column} * alloc_ms END)"
+            )
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {}, {}, {},
+                    COUNT(CASE WHEN {started} AND (alloc_ms IS NULL
+                          OR (alloc_cpus IS NULL AND alloc_gpus IS NULL
+                              AND alloc_billing IS NULL)) THEN 1 END)
+             FROM job_history
+             WHERE run_id = ?1 AND executor = 'slurm' AND NOT COALESCE(cached, 0)",
+            hours("alloc_cpus"),
+            hours("alloc_gpus"),
+            hours("alloc_billing"),
+        ))?;
+        stmt.query_row(rusqlite::params![run_id], |row| {
+            let hours = |index: usize| -> rusqlite::Result<Option<f64>> {
+                Ok(row
+                    .get::<_, Option<f64>>(index)?
+                    .map(|units| units / MS_PER_HOUR))
+            };
+            Ok(RunUsage {
+                cpu_hours: hours(0)?,
+                gpu_hours: hours(1)?,
+                billing_hours: hours(2)?,
+                hours_unknown: row.get(3)?,
+            })
+        })
+        .map_err(StateError::from)
     }
 
     /// Return per-rule duration statistics for a run, ordered by total wall time descending.
@@ -3477,6 +3655,10 @@ mod tests {
             exit_code: Some(0),
             reproducibility_class: Some("deterministic".into()),
             artifact_provenance_json: None,
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
         let entry2 = JobHistoryEntry {
             run_id: "run-1".into(),
@@ -3498,6 +3680,10 @@ mod tests {
             exit_code: Some(1),
             reproducibility_class: None,
             artifact_provenance_json: None,
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
 
         db.record_job_history(&entry1).unwrap();
@@ -3548,6 +3734,10 @@ mod tests {
             exit_code: Some(0),
             reproducibility_class: Some("seed_deterministic".into()),
             artifact_provenance_json: Some(prov_json.into()),
+            alloc_cpus: None,
+            alloc_gpus: None,
+            alloc_billing: None,
+            alloc_ms: None,
         };
         db.record_job_history(&entry).unwrap();
 
@@ -3906,6 +4096,10 @@ mod tests {
                 exit_code: Some(0),
                 reproducibility_class: None,
                 artifact_provenance_json: None,
+                alloc_cpus: None,
+                alloc_gpus: None,
+                alloc_billing: None,
+                alloc_ms: None,
             };
             db.record_job_history(&entry).unwrap();
         }
