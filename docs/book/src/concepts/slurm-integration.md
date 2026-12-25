@@ -421,6 +421,13 @@ messages — the time limit, the memory. The script holds one line of body and
 `exec`s it, so a signal sent to the batch shell alone (`--signal=B:USR1`)
 reaches the task's own handlers. There is no JSON and no Python on the node.
 
+A site that limits how many jobs one may submit at once (`MaxSubmitJobs` and
+its kin) counts every task of an array. An array over that limit is refused
+whole, and refused again at every run, where one submission per job would fill
+what the site allows and leave the rest to the run that follows: when `sbatch`
+refuses an array for such a limit, the message says so and names
+`enabled = false`.
+
 Three limits. `--slurm-api` keeps one submission per job, because the array
 surface of `slurmrestd` is not wired. The tasks of one array share one option
 list, so instances of a rule whose resources differ are submitted separately.

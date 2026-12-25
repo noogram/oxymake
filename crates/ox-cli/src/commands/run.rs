@@ -3180,18 +3180,27 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 .filter_map(|id| job_graph.get_job(id))
                                 .map(|job| (job.id.clone(), job_definition(job)))
                                 .collect(),
-                            on_submitted: Some(Box::new(move |job| {
+                            on_submitted: Some(Box::new(move |jobs| {
                                 let db = recorder.lock().map_err(|e| e.to_string())?;
-                                db.record_submission(
-                                    job.job_id.as_str(),
-                                    job.slurm_job_id.as_str(),
-                                    &job.log_path.to_string_lossy(),
+                                // One `sbatch` is one record: every task of an
+                                // array reaches state.db or none does.
+                                db.record_submissions(
+                                    &jobs
+                                        .iter()
+                                        .map(|job| {
+                                            (
+                                                job.job_id.to_string(),
+                                                job.slurm_job_id.to_string(),
+                                                job.log_path.to_string_lossy().into_owned(),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
                                 )
                                 .map_err(|e| e.to_string())?;
                                 // Counted only now: a job state.db does not
                                 // hold cannot be run again or cancelled, and
                                 // the message below tells the user which it is.
-                                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                accepted.fetch_add(jobs.len(), std::sync::atomic::Ordering::SeqCst);
                                 Ok(())
                             })),
                         })

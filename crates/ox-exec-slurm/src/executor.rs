@@ -125,7 +125,7 @@ pub struct SubmissionContext {
     /// so that a submission cut short does not lose the jobs SLURM already
     /// has. An error stops the submission.
     #[allow(clippy::type_complexity)]
-    pub on_submitted: Option<Box<dyn Fn(&Submission) -> Result<(), String> + Send + Sync>>,
+    pub on_submitted: Option<Box<dyn Fn(&[Submission]) -> Result<(), String> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SubmissionContext {
@@ -222,6 +222,35 @@ fn absent_outcome<T>(end: Option<T>, ran: bool, is_task: bool, cli: bool) -> Abs
         (None, false, true) => Absent::Lost,
         (None, false, false) => Absent::Waiting,
     }
+}
+
+/// What `sbatch` said of an array it refused, and what to do about it.
+///
+/// Every task counts as a job against the limits a site sets on how many one
+/// may submit at once (`MaxSubmitJobs`, `QOSMaxSubmitJobPerUserLimit`,
+/// `AssocMaxSubmitJobLimit`), and an array over the limit is refused whole,
+/// every time — where one submission per job fills what the site allows and
+/// leaves the rest to the run that follows (#68, #75).
+fn submit_refusal(unit: &job_array::Unit, refusal: SlurmError) -> SlurmError {
+    const LIMITS: [&str; 4] = [
+        "MaxSubmitJobs",
+        "QOSMaxSubmitJobPerUser",
+        "AssocMaxSubmitJob",
+        "violates accounting/QOS policy",
+    ];
+    let said = refusal.to_string();
+    if !unit.is_array() || !LIMITS.iter().any(|limit| said.contains(limit)) {
+        return refusal;
+    }
+    SlurmError::SubmitFailed(format!(
+        "{said}. The {} jobs of rule '{}' were submitted as one array, and each task of an array counts \
+         as a job against the limit the site sets on how many may be submitted at once; an array over \
+         that limit is refused whole. Set `[executor.slurm.job_array] enabled = false` to submit this \
+         rule one job at a time instead: as many as the site takes now, the others in the run that \
+         follows",
+        unit.tasks.len(),
+        unit.rule
+    ))
 }
 
 /// Internal tracking info for a submitted SLURM job.
@@ -1066,7 +1095,7 @@ impl Executor for SlurmExecutor {
                         after = remaining;
                         retried = true;
                     }
-                    outcome => break outcome?,
+                    outcome => break outcome.map_err(|refusal| submit_refusal(unit, refusal))?,
                 }
             };
 
@@ -1087,22 +1116,41 @@ impl Executor for SlurmExecutor {
                 vec![submitted.clone()]
             };
 
-            for ((task, slurm_job_id), (_, script_path, job_staging)) in
-                unit.tasks.iter().zip(&identifiers).zip(&scripts)
-            {
-                if let Some(on_submitted) = &context.on_submitted {
-                    on_submitted(&Submission {
+            // One `sbatch` is one record: a thousand tasks written one by one
+            // on a shared file system take long enough that an `ox` stopped
+            // meanwhile would leave tasks `state.db` does not know, which the
+            // next run would submit again beside the ones already queued.
+            if let Some(on_submitted) = &context.on_submitted {
+                let submissions: Vec<Submission> = unit
+                    .tasks
+                    .iter()
+                    .zip(&identifiers)
+                    .zip(&scripts)
+                    .map(|((task, slurm_job_id), (_, _, job_staging))| Submission {
                         job_id: task.job.clone(),
                         slurm_job_id: slurm_job_id.clone(),
                         log_path: job_staging.join(job_script::log_name(slurm_job_id)),
                     })
-                    .map_err(|e| {
-                        SlurmError::SubmitFailed(format!(
-                            "SLURM accepted {} as job {slurm_job_id}, which could not be recorded: {e}; cancel it with 'scancel {slurm_job_id}'",
-                            task.job
-                        ))
-                    })?;
-                }
+                    .collect();
+                on_submitted(&submissions).map_err(|e| {
+                    let what = if unit.is_array() {
+                        format!(
+                            "the {} tasks of rule '{}' as array {submitted}",
+                            unit.tasks.len(),
+                            unit.rule
+                        )
+                    } else {
+                        format!("{} as job {submitted}", unit.tasks[0].job)
+                    };
+                    SlurmError::SubmitFailed(format!(
+                        "SLURM accepted {what}, which could not be recorded: {e}; cancel it with 'scancel {submitted}'"
+                    ))
+                })?;
+            }
+
+            for ((task, slurm_job_id), (_, script_path, _)) in
+                unit.tasks.iter().zip(&identifiers).zip(&scripts)
+            {
                 ox_to_slurm.insert(task.job.clone(), slurm_job_id.clone());
                 job_submissions.insert(task.job.to_string(), slurm_job_id.to_string());
                 self.running_jobs.lock().await.insert(
