@@ -4,10 +4,55 @@
 //! parses its output. In tests, these call mock scripts prepended to `$PATH`.
 
 use crate::error::SlurmError;
+use crate::submission::SubmissionId;
 
-/// Submit a job script via `sbatch --parsable` and return the SLURM job ID.
-pub async fn sbatch(script_path: &std::path::Path) -> Result<u32, SlurmError> {
-    sbatch_with_deps(script_path, &[]).await
+/// What a submission waits for.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Dependencies<'a> {
+    /// Submissions that must complete first, for every task of this one
+    /// (`afterok:`). When one of them fails, SLURM cancels this submission;
+    /// by default it would stay in the queue for ever, with reason
+    /// `DependencyNeverSatisfied`.
+    pub after_ok: &'a [SubmissionId],
+    /// The array whose task of the same index each task of this submission
+    /// waits for (`aftercorr:`). SLURM pairs equal indexes and nothing else.
+    pub corresponding_array: Option<&'a str>,
+}
+
+impl Dependencies<'_> {
+    fn is_empty(&self) -> bool {
+        self.after_ok.is_empty() && self.corresponding_array.is_none()
+    }
+
+    /// The `--dependency` value, or nothing when there is nothing to wait
+    /// for. A comma is the `and` of `sbatch`, so the two kinds combine.
+    fn flag(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut waits = Vec::new();
+        if let Some(array) = self.corresponding_array {
+            waits.push(format!("aftercorr:{array}"));
+        }
+        if !self.after_ok.is_empty() {
+            waits.push(format!(
+                "afterok:{}",
+                self.after_ok
+                    .iter()
+                    .map(SubmissionId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(":")
+            ));
+        }
+        Some(format!("--dependency={}", waits.join(",")))
+    }
+}
+
+/// Submit a job script via `sbatch --parsable` and return what SLURM
+/// numbered it: a job, or the array whose tasks the script's `--array`
+/// directive asks for.
+pub async fn sbatch(script_path: &std::path::Path) -> Result<SubmissionId, SlurmError> {
+    submit(script_path, Dependencies::default()).await
 }
 
 /// Job IDs sent in one accounting or queue query. The list is a single
@@ -20,10 +65,10 @@ const SACCT_FIELDS: &str =
     "JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES,JobName";
 const SACCT_COLUMNS: usize = 11;
 
-fn join_ids(job_ids: &[u32]) -> String {
+fn join_ids(job_ids: &[SubmissionId]) -> String {
     job_ids
         .iter()
-        .map(|id| id.to_string())
+        .map(SubmissionId::as_str)
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -33,10 +78,29 @@ fn join_ids(job_ids: &[u32]) -> String {
 /// Uses `--parsable2` format (pipe-delimited, no trailing delimiter), and
 /// `--duplicates`, without which `sacct` answers with the last execution
 /// alone of a job the scheduler ran more than once (#72).
-pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
+pub async fn sacct(job_ids: &[SubmissionId]) -> Result<Vec<SacctRecord>, SlurmError> {
+    ask_accounting(job_ids, false).await
+}
+
+/// The same, with `--array`: accounting holds one row for a whole range of
+/// tasks that never started (`36_[0-4]`), and that option prints it as one
+/// row per task (`sacct.1`, `_print_expanded_array_job`). Asked of the array,
+/// it is how the tasks of an array cancelled before it started are read.
+async fn sacct_expanded(job_ids: &[SubmissionId]) -> Result<Vec<SacctRecord>, SlurmError> {
+    ask_accounting(job_ids, true).await
+}
+
+async fn ask_accounting(
+    job_ids: &[SubmissionId],
+    expand_arrays: bool,
+) -> Result<Vec<SacctRecord>, SlurmError> {
     let mut records = Vec::new();
     for ids in job_ids.chunks(IDS_PER_QUERY) {
-        let output = tokio::process::Command::new("sacct")
+        let mut command = tokio::process::Command::new("sacct");
+        if expand_arrays {
+            command.arg("--array");
+        }
+        let output = command
             .args([
                 "-j",
                 &join_ids(ids),
@@ -69,13 +133,13 @@ pub async fn sacct(job_ids: &[u32]) -> Result<Vec<SacctRecord>, SlurmError> {
 /// A job absent from the result is in neither. An error means the queue could
 /// not be read, so nothing may be concluded about the absent jobs.
 pub async fn observe(
-    job_ids: &[u32],
-) -> Result<std::collections::HashMap<u32, SacctRecord>, SlurmError> {
-    let mut jobs: std::collections::HashMap<u32, SacctRecord> = sacct(job_ids)
+    job_ids: &[SubmissionId],
+) -> Result<std::collections::HashMap<SubmissionId, SacctRecord>, SlurmError> {
+    let mut jobs: std::collections::HashMap<SubmissionId, SacctRecord> = sacct(job_ids)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|record| (record.job_id, record))
+        .map(|record| (record.job_id.clone(), record))
         .collect();
     // Accounting has the final state of a job from its time limit on, while
     // the script still has until `KillWait` to call `scontrol requeue`, and
@@ -84,18 +148,31 @@ pub async fn observe(
     // the one SLURM is about to start. So the queue is asked about the jobs
     // accounting does not list, and about every job it calls finished
     // otherwise than COMPLETED (#72).
-    let ask: Vec<u32> = job_ids
+    let ask: Vec<SubmissionId> = job_ids
         .iter()
-        .copied()
-        .filter(|id| match jobs.get(id) {
+        .filter(|id| match jobs.get(*id) {
             None => true,
             Some(record) => {
                 crate::status_parser::is_terminal(&record.state)
                     && crate::status_parser::state_name(&record.state) != "COMPLETED"
             }
         })
+        .cloned()
         .collect();
-    for (id, state) in squeue(&ask).await? {
+    let answered = squeue(&ask).await?;
+    // A task of an array that neither answered for: an array cancelled before
+    // its tasks started holds one accounting row for the whole range,
+    // `36_[0-4]|CANCELLED`, and a question about `36_1` never finds it — that
+    // query pairs an array identifier with a task identifier, and the range
+    // row has no task identifier of its own
+    // (`as_mysql_jobacct_process.c`). A question about the array does find
+    // it, and `--array` prints it as one row per task.
+    let missing: Vec<SubmissionId> = ask
+        .iter()
+        .filter(|id| id.task().is_some() && !answered.contains_key(id) && !jobs.contains_key(id))
+        .cloned()
+        .collect();
+    for (id, state) in answered {
         match jobs.get_mut(&id) {
             // `squeue` prints COMPLETING for TIMEOUT|COMPLETING: a job still
             // completing has not finished, whatever accounting already says,
@@ -109,7 +186,19 @@ pub async fn observe(
             // A site without accounting has the queue for its only source:
             // its answer is the job's state, terminal or not.
             None => {
-                jobs.insert(id, SacctRecord::from_state(id, state));
+                jobs.insert(id.clone(), SacctRecord::from_state(id, state));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let arrays: std::collections::BTreeSet<SubmissionId> = missing
+            .iter()
+            .filter_map(|id| SubmissionId::parse(id.task()?.0))
+            .collect();
+        let arrays: Vec<SubmissionId> = arrays.into_iter().collect();
+        for record in sacct_expanded(&arrays).await.unwrap_or_default() {
+            if missing.contains(&record.job_id) {
+                jobs.entry(record.job_id.clone()).or_insert(record);
             }
         }
     }
@@ -118,9 +207,11 @@ pub async fn observe(
 
 /// Preserve allocation state/timing and attach the largest step observation.
 ///
-/// Rows of another shape are skipped: array tasks (`12_3`) and heterogeneous
-/// components (`12+0`) are not jobs OxyMake tracks, and must not hide the
-/// others.
+/// A row of another shape is skipped: a whole range of tasks (`12_[3-5]`,
+/// which accounting holds for the tasks of an array that never started) and a
+/// heterogeneous component (`12+0`) are no submission OxyMake tracks, and
+/// must not hide the others. [`sacct_expanded`] is how the tasks of a range
+/// are read.
 ///
 /// A job requeued after its time limit, a node failure or a preemption has
 /// one allocation row per execution, oldest first
@@ -128,8 +219,8 @@ pub async fn observe(
 /// one record of them.
 fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
     let mut jobs: Vec<Vec<Execution>> = Vec::new();
-    let mut position = std::collections::HashMap::<u32, usize>::new();
-    let mut step_peaks = std::collections::HashMap::<(u32, usize), u64>::new();
+    let mut position = std::collections::HashMap::<SubmissionId, usize>::new();
+    let mut step_peaks = std::collections::HashMap::<(SubmissionId, usize), u64>::new();
 
     for line in stdout.lines() {
         let fields: Vec<&str> = line.splitn(SACCT_COLUMNS, '|').collect();
@@ -140,7 +231,8 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
         // MaxRSS normally lives on steps, while status belongs to the allocation.
         // Collect independently so row order does not affect the observation.
         if let Some((allocation, _step)) = fields[0].split_once('.') {
-            if let (Ok(job_id), Some(bytes)) = (allocation.parse::<u32>(), parse_max_rss(fields[3]))
+            if let (Some(job_id), Some(bytes)) =
+                (SubmissionId::parse(allocation), parse_max_rss(fields[3]))
             {
                 // The steps of an execution come with its allocation row.
                 let execution = position
@@ -154,13 +246,13 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             continue;
         }
 
-        let Ok(job_id) = fields[0].parse::<u32>() else {
+        let Some(job_id) = SubmissionId::parse(fields[0]) else {
             continue;
         };
         let seconds = |column: usize| fields.get(column).and_then(|value| value.parse().ok());
         let column = |index: usize| fields.get(index).copied().unwrap_or_default();
         let record = SacctRecord {
-            job_id,
+            job_id: job_id.clone(),
             state: fields[1].to_string(),
             exit_code: parse_exit_code(fields[2]),
             peak_memory_bytes: parse_max_rss(fields[3]),
@@ -176,7 +268,7 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
             allocated: parse_alloc_tres(column(9)),
             executions: Some(1),
         };
-        let job = *position.entry(job_id).or_insert_with(|| {
+        let job = *position.entry(job_id.clone()).or_insert_with(|| {
             jobs.push(Vec::new());
             jobs.len() - 1
         });
@@ -190,7 +282,7 @@ fn parse_sacct(stdout: &str) -> Vec<SacctRecord> {
         .filter_map(|mut executions| {
             for (index, execution) in executions.iter_mut().enumerate() {
                 let record = &mut execution.record;
-                let steps = step_peaks.get(&(record.job_id, index)).copied();
+                let steps = step_peaks.get(&(record.job_id.clone(), index)).copied();
                 record.peak_memory_bytes = record.peak_memory_bytes.max(steps);
             }
             merge_executions(executions)
@@ -251,68 +343,21 @@ fn merge_executions(mut rows: Vec<Execution>) -> Option<SacctRecord> {
     })
 }
 
-/// Query per-task status for a job array via `sacct`.
-///
-/// Returns a vec of `(task_index, state_string)` for each array task.
-/// Array task IDs in sacct appear as `{parent}_{index}` in the JobID column.
-pub async fn sacct_array(parent_job_id: u32) -> Result<Vec<(usize, String)>, SlurmError> {
-    let output = tokio::process::Command::new("sacct")
-        .args([
-            "-j",
-            &parent_job_id.to_string(),
-            "--parsable2",
-            "--noheader",
-            "-o",
-            "JobID,State",
-        ])
-        .output()
-        .await
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("sacct not found: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(SlurmError::ParseError(format!("sacct failed: {stderr}")));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut results = Vec::new();
-
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('|').collect();
-        if fields.len() < 2 {
-            continue;
-        }
-
-        // Skip job step records (e.g., "12345_0.batch").
-        if fields[0].contains('.') {
-            continue;
-        }
-
-        // Parse array task ID: "12345_3" → task_index = 3
-        if let Some((_parent, task_str)) = fields[0].split_once('_')
-            && let Ok(task_index) = task_str.parse::<usize>()
-        {
-            results.push((task_index, fields[1].to_string()));
-        }
-    }
-
-    Ok(results)
-}
-
 /// Query job states via `squeue`, for the jobs accounting does not list.
 ///
 /// `-t all` includes jobs that ended less than `MinJobAge` ago, the only
-/// source of their final state on a cluster without accounting. A job absent
-/// from the result has left the queue; a controller that does not answer is
-/// an error, not an empty queue.
-pub async fn squeue(job_ids: &[u32]) -> Result<std::collections::HashMap<u32, String>, SlurmError> {
+/// source of their final state on a cluster without accounting. `-r` asks
+/// for one line per task of an array: without it `%i` is the range still
+/// pending (`36_[0-4]`), which is no submission. A job absent from the
+/// result has left the queue; a controller that does not answer is an error,
+/// not an empty queue.
+pub async fn squeue(
+    job_ids: &[SubmissionId],
+) -> Result<std::collections::HashMap<SubmissionId, String>, SlurmError> {
     let mut states = std::collections::HashMap::new();
     for ids in job_ids.chunks(IDS_PER_QUERY) {
         let output = tokio::process::Command::new("squeue")
-            .args(["-j", &join_ids(ids), "-h", "-t", "all", "-o", "%i|%T"])
+            .args(["-j", &join_ids(ids), "-h", "-r", "-t", "all", "-o", "%i|%T"])
             .output()
             .await
             .map_err(|e| SlurmError::ClusterUnreachable(format!("squeue not found: {e}")))?;
@@ -333,33 +378,27 @@ pub async fn squeue(job_ids: &[u32]) -> Result<std::collections::HashMap<u32, St
                 .lines()
                 .filter_map(|line| {
                     let (id, state) = line.trim().split_once('|')?;
-                    Some((id.parse().ok()?, state.to_string()))
+                    Some((SubmissionId::parse(id)?, state.to_string()))
                 }),
         );
     }
     Ok(states)
 }
 
-/// Submit a job script via `sbatch --parsable` with dependency constraints.
+/// Submit a job script via `sbatch --parsable`, with what it waits for.
 ///
-/// `deps` is a list of SLURM job IDs that must complete successfully
-/// (`afterok`) before this job is eligible to run. When one of them fails,
-/// SLURM cancels the job; by default it would stay in the queue for ever,
-/// with reason `DependencyNeverSatisfied`.
-pub async fn sbatch_with_deps(
+/// Returns what SLURM numbered: the job, or the array whose tasks the
+/// script's `--array` directive asks for. The tasks of that array are
+/// `<array>_<index>`, which [`SubmissionId::of_task`] builds.
+pub async fn submit(
     script_path: &std::path::Path,
-    deps: &[u32],
-) -> Result<u32, SlurmError> {
+    deps: Dependencies<'_>,
+) -> Result<SubmissionId, SlurmError> {
     let mut cmd = tokio::process::Command::new("sbatch");
     cmd.arg("--parsable");
 
-    if !deps.is_empty() {
-        let dep_str: String = deps
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(":");
-        cmd.arg(format!("--dependency=afterok:{dep_str}"));
+    if let Some(flag) = deps.flag() {
+        cmd.arg(flag);
         cmd.arg("--kill-on-invalid-dep=yes");
     }
 
@@ -377,17 +416,41 @@ pub async fn sbatch_with_deps(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // sbatch --parsable output: "12345" or "12345;cluster_name"
-    let id_str = stdout.trim().split(';').next().unwrap_or("");
-    id_str
-        .parse::<u32>()
-        .map_err(|_| SlurmError::ParseError(format!("invalid sbatch output: {stdout}")))
+    let id = stdout.trim().split(';').next().unwrap_or("");
+    SubmissionId::parse(id)
+        .ok_or_else(|| SlurmError::ParseError(format!("invalid sbatch output: {stdout}")))
+}
+
+/// The longest array the site takes, from `scontrol show config`.
+///
+/// `MaxArraySize` bounds the index of a task, which must stay below it
+/// (`sbatch(1)`), so it bounds the length of an array numbered from zero.
+/// A controller that cannot be read leaves SLURM's own default, and a
+/// submission too long for the site is refused by `sbatch`, not silently
+/// cut.
+pub async fn max_array_size() -> Option<usize> {
+    let output = tokio::process::Command::new("scontrol")
+        .args(["show", "config"])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "MaxArraySize").then(|| value.trim().parse().ok())?
+        })
+        .filter(|size| *size > 0)
 }
 
 /// Cancel jobs via `scancel`. Jobs that have already ended are not an error.
-pub async fn scancel(job_ids: &[u32]) -> Result<(), SlurmError> {
+pub async fn scancel(job_ids: &[SubmissionId]) -> Result<(), SlurmError> {
     for ids in job_ids.chunks(IDS_PER_QUERY) {
         let output = tokio::process::Command::new("scancel")
-            .args(ids.iter().map(|id| id.to_string()))
+            .args(ids.iter().map(SubmissionId::as_str))
             .output()
             .await
             .map_err(|e| SlurmError::ClusterUnreachable(format!("scancel not found: {e}")))?;
@@ -447,7 +510,7 @@ pub struct AllocatedResources {
 /// What SLURM says about one job, over every execution it had.
 #[derive(Debug, Clone)]
 pub struct SacctRecord {
-    pub job_id: u32,
+    pub job_id: SubmissionId,
     pub state: String,
     pub exit_code: i32,
     pub peak_memory_bytes: Option<u64>,
@@ -475,7 +538,7 @@ pub struct SacctRecord {
 
 impl SacctRecord {
     /// A record for a job whose state alone is known.
-    fn from_state(job_id: u32, state: String) -> Self {
+    pub(crate) fn from_state(job_id: SubmissionId, state: String) -> Self {
         let exit_code = i32::from(crate::status_parser::state_name(&state) != "COMPLETED");
         Self {
             job_id,
@@ -501,7 +564,7 @@ impl SacctRecord {
     }
 
     /// The record of a job SLURM no longer knows, from what the job wrote.
-    pub fn from_end(job_id: u32, end: &crate::job_trace::JobEnd) -> Self {
+    pub fn from_end(job_id: SubmissionId, end: &crate::job_trace::JobEnd) -> Self {
         let state = if end.exit_code == 0 {
             "COMPLETED"
         } else {
@@ -623,6 +686,50 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn id(text: &str) -> SubmissionId {
+        SubmissionId::parse(text).unwrap()
+    }
+
+    /// `--dependency` carries both kinds at once: a comma is the `and` of
+    /// `sbatch` (`_parse_dependency_sep`, SLURM 25.11), and a task is named
+    /// as SLURM prints it.
+    #[test]
+    fn a_submission_waits_for_jobs_tasks_and_a_corresponding_array() {
+        assert_eq!(Dependencies::default().flag(), None);
+        assert_eq!(
+            Dependencies {
+                after_ok: &[id("12"), id("36_1")],
+                corresponding_array: None,
+            }
+            .flag()
+            .as_deref(),
+            Some("--dependency=afterok:12:36_1")
+        );
+        assert_eq!(
+            Dependencies {
+                after_ok: &[],
+                corresponding_array: Some("36"),
+            }
+            .flag()
+            .as_deref(),
+            Some("--dependency=aftercorr:36")
+        );
+        assert_eq!(
+            Dependencies {
+                after_ok: &[id("12")],
+                corresponding_array: Some("36"),
+            }
+            .flag()
+            .as_deref(),
+            Some("--dependency=aftercorr:36,afterok:12")
+        );
+    }
+
+    #[test]
+    fn a_query_names_every_submission_as_slurm_prints_it() {
+        assert_eq!(join_ids(&[id("12"), id("36_1")]), "12,36_1");
+    }
+
     /// Columns as Slurm 25.11 prints them with `SLURM_TIME_FORMAT=%s`.
     #[test]
     fn record_carries_node_start_and_end() {
@@ -641,17 +748,23 @@ mod tests {
         assert_eq!(records[2].started_at, None, "never started");
     }
 
-    /// One foreign row must not hide the state of every other job.
+    /// A task of an array is a submission like any other; the range of an
+    /// array still pending and a heterogeneous component are not, and one
+    /// foreign row must not hide the state of every other job.
     #[test]
-    fn rows_of_arrays_and_heterogeneous_jobs_are_skipped() {
+    fn a_task_is_read_and_every_other_shape_is_skipped() {
         let records = parse_sacct(
             "41_3|COMPLETED|0:0||00:00:01|c1\n\
+             41_3.batch|COMPLETED|0:0|700K|00:00:01|c1\n\
              41_[4-9]|PENDING|0:0||00:00:00|None assigned\n\
              40+0|COMPLETED|0:0||00:00:01|c1\n\
              42|COMPLETED|0:0||00:00:03|c1",
         );
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].job_id, 42);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].job_id.as_str(), "41_3");
+        // The step row of a task carries its peak memory, as for a job.
+        assert_eq!(records[0].peak_memory_bytes, Some(700 * 1024));
+        assert_eq!(records[1].job_id.as_str(), "42");
     }
 
     #[test]
@@ -670,12 +783,12 @@ mod tests {
             2,
             "steps alone must not invent allocation status"
         );
-        assert_eq!(records[0].job_id, 42);
+        assert_eq!(records[0].job_id.as_str(), "42");
         assert_eq!(records[0].state, "RUNNING");
         assert_eq!(records[0].exit_code, 0);
         assert_eq!(records[0].elapsed, Some(Duration::from_secs(3)));
         assert_eq!(records[0].peak_memory_bytes, Some(1500 * 1024));
-        assert_eq!(records[1].job_id, 43);
+        assert_eq!(records[1].job_id.as_str(), "43");
         assert_eq!(records[1].peak_memory_bytes, Some(2 * 1024 * 1024));
     }
 

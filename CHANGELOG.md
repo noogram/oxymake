@@ -79,6 +79,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A sweep of one rule is submitted as one SLURM job array.** Several instances
+  of one rule, submitted in the same run with the same `sbatch` options, now go
+  to SLURM as a single `sbatch --array`, within the site's `MaxArraySize` (read
+  from `scontrol show config`). Jobs join one array when they wait for exactly
+  the same jobs — a training then its evaluations, or nothing at all, which is
+  the plain sweep — or when each waits for a task of its own in one upstream
+  array, which `aftercorr:` pairs task for task, the upstream's indexes and
+  their holes included. The paired arrays have ten tasks at most, the number
+  SLURM follows one by one: beyond it, a task whose upstream failed could start.
+  Everything else keeps one `sbatch` per job, with `afterok:<array>_<index>`
+  where the upstream is a task. Nothing else about a job changes: each task
+  keeps its own directory, `job.sh`, `started`, `ended`, log, `state.db` row and
+  cache entry, so `ox status`, `ox logs` and `ox cancel` work on one task,
+  cancelling one leaves the others, and a later run submits again only the tasks
+  that failed. A rule that declares `resume` may be submitted in an array. Turn
+  arrays off with `[executor.slurm.job_array] enabled = false`, and cap how many
+  tasks of each array run at once with `max_concurrent`. `--slurm-api` keeps one
+  submission per job. A site that limits how many jobs one may submit at once
+  counts every task of an array, and refuses an array over that limit whole: the
+  message `ox` prints then says so, and names the setting that submits the rule
+  one job at a time (#75).
 - **A rule can say how many executions a SLURM job may use, so that work longer
   than one allocation resumes instead of being lost.**
   `resume = { attempts = 10, notice = "5m" }` beside a `time` resource bounds
@@ -301,9 +322,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A submission that a site limit cuts short no longer loses what SLURM already
   accepted: those jobs keep running, the error says how many there were, and
   running the same command again submits only the others (#68).
-- The SLURM guide no longer documents job arrays, `[executor.slurm.job_array]`,
-  `max_submit`, `poll_interval_min` or `poll_interval_max`: `ox run` submits one
-  job per wildcard instance and reads none of those keys (#75).
+- `ox-exec-slurm` (unstable): `JobArraySpec`, `job_script::generate_array`,
+  `slurm_cli::sbatch_with_deps` and `slurm_cli::sacct_array` are gone.
+  `slurm_cli::submit` takes the dependencies of a submission, arrays included;
+  `job_script::array_script` writes an array's script; `job_array` exports
+  `Candidate`, `Task` and `Unit` beside `JobArrayConfig`, whose `enabled` is now
+  true by default and which gained `max_array_size`. The SLURM job identifier of
+  `SacctRecord`, `Submission`, `SlurmError::JobNotFound` and
+  `SlurmError::NodeFail` is a `SubmissionId` rather than a `u32`.
+  `ox-format`'s `SlurmExecutorToml` gained a `job_array` field, and
+  `ox-state`'s `StateDb` a `record_submissions` method, which records the
+  submissions of one `sbatch` in one transaction: `SubmissionContext`'s
+  `on_submitted` is called once per `sbatch` with all of them, rather than once
+  per job (#75).
+- **`[executor.slurm] max_submit`, `poll_interval_min` and `poll_interval_max`
+  now say what replaces them.** They were documented and never read; a workflow
+  in format 1 ignored them in silence and format 2 refused them as unknown
+  keys. Format 1 now warns and names the replacement, and format 2 refuses the
+  key by that name: `max_submit` became `[executor.slurm.job_array]
+  max_concurrent`, which caps the tasks of one array rather than the
+  submissions of a run, and the two `poll_interval_*` keys became
+  `poll_interval` (#75).
+- **The submission identifier `ox` records for a SLURM job may be a job array
+  task.** `state.db` has always stored it as text; it is now read as `1234` or
+  as `1234_7`, which is how SLURM names one task of an array and what `sacct`,
+  `squeue -r`, `scancel`, `scontrol` and `--dependency=afterok:` all take. A row
+  of any other shape no longer passes as a job: `ox cancel` stops and names the
+  row rather than mark it cancelled without reaching SLURM. `ox` asks the queue
+  with `squeue -r`, so a task answers for itself instead of the range its array
+  still has pending. A task that an upstream failure removed from an array —
+  which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — or one of
+  an array cancelled before it started, is recorded as cancelled rather than as
+  a job SLURM lost. Accounting holds one row for a whole range of tasks that
+  never started, `36_[0-4]`, which a question about `36_1` never finds, so `ox`
+  asks `sacct --array` about the array of a task no query answered for; and a
+  task that answers none of them, and whose log SLURM never opened, did not run.
+  A task that ran is judged on its own record, exactly as a job of its own is
+  (#75).
 
 ### Removed
 
@@ -314,6 +369,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SlurmExecutor::poll_status_with_record` is folded into `poll_status`, its
   only caller. `meta.json` no longer carries `job_mapping`: submission IDs live
   in `state.db`, which is what every command reads (#67).
+- `OX_JOB_ID` and `OX_WC_<wildcard>` are no longer documented as variables a
+  command may read. No job ever had them: they were written by a script no
+  command submitted. Declare what the command needs, `env = { SAMPLE =
+  "{sample}" }` (#75).
 
 ### Fixed
 

@@ -13,10 +13,11 @@ use ox_core::model::{ConcreteJob, Event, JobId};
 use ox_core::traits::executor::*;
 
 use crate::error::SlurmError;
-use crate::job_array::{JobArrayConfig, JobArrayInfo, JobArraySpec};
+use crate::job_array::{self, JobArrayConfig};
 use crate::job_trace::JobTrace;
 use crate::slurm_rest::SlurmRestClient;
 use crate::status_parser;
+use crate::submission::SubmissionId;
 use crate::{job_script, slurm_cli, slurm_rest};
 
 /// Shortest time between two questions to SLURM when `[executor.slurm]` names
@@ -27,6 +28,24 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How far that time grows while no job changes state.
 pub const POLL_BACKOFF: u32 = 4;
+
+/// Where the directory of each array of a run goes. A job's own directory is
+/// `<run>/<job id>`, so arrays sit one level down and no job id can take the
+/// name of one.
+const ARRAYS: &str = "arrays";
+
+/// The script one `sbatch` submits for a whole array.
+const ARRAY_SCRIPT: &str = "array.sh";
+
+/// What `slurmrestd` cannot be asked. Its job endpoints take a number, and a
+/// task of an array has none of its own: the number is the array's, which
+/// names every task of it.
+fn rest_has_no_task(id: &SubmissionId) -> SlurmError {
+    SlurmError::SubmitFailed(format!(
+        "slurmrestd has no endpoint for {id}, one task of a job array; \
+         `--slurm-api` submits one job per rule instance"
+    ))
+}
 
 /// Configuration for the SLURM executor.
 #[derive(Debug, Clone)]
@@ -85,7 +104,8 @@ impl Default for SlurmConfig {
 #[derive(Debug, Clone)]
 pub struct Submission {
     pub job_id: JobId,
-    pub slurm_job_id: u32,
+    /// What SLURM answered: a job of its own, or one task of an array.
+    pub slurm_job_id: SubmissionId,
     /// Standard output and error of the job, in the job's directory.
     pub log_path: PathBuf,
 }
@@ -97,7 +117,7 @@ pub struct SubmissionContext {
     /// Jobs of an earlier run that are still queued or running, with their
     /// SLURM IDs. They are not submitted again; jobs that need them depend
     /// on them.
-    pub in_flight: HashMap<JobId, u32>,
+    pub in_flight: HashMap<JobId, SubmissionId>,
     /// Identity of what each job computes, kept in the job's directory for a
     /// later run to compare.
     pub definitions: HashMap<JobId, String>,
@@ -105,7 +125,7 @@ pub struct SubmissionContext {
     /// so that a submission cut short does not lose the jobs SLURM already
     /// has. An error stops the submission.
     #[allow(clippy::type_complexity)]
-    pub on_submitted: Option<Box<dyn Fn(&Submission) -> Result<(), String> + Send + Sync>>,
+    pub on_submitted: Option<Box<dyn Fn(&[Submission]) -> Result<(), String> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for SubmissionContext {
@@ -146,25 +166,25 @@ struct Round {
     /// How many questions have been asked. A caller reads each answer once.
     number: u64,
     /// The jobs the last question asked about.
-    asked: HashSet<u32>,
+    asked: HashSet<SubmissionId>,
     /// What it answered, or `None` when it failed.
-    answer: Option<HashMap<u32, slurm_cli::SacctRecord>>,
+    answer: Option<HashMap<SubmissionId, slurm_cli::SacctRecord>>,
     /// The state each job was last answered to be in, to see a change.
-    state: HashMap<u32, String>,
+    state: HashMap<SubmissionId, String>,
     /// Rounds in a row in which a job was asked about and not answered for.
     /// Counted per job and per round, so a caller that reads an answer late
     /// neither skips nor repeats a round.
-    absent: HashMap<u32, u32>,
+    absent: HashMap<SubmissionId, u32>,
 }
 
 impl Round {
-    fn seen(&self, slurm_job_id: u32) -> Seen {
+    fn seen(&self, slurm_job_id: &SubmissionId) -> Seen {
         let Some(answer) = &self.answer else {
             return Seen::Unavailable;
         };
-        match answer.get(&slurm_job_id) {
+        match answer.get(slurm_job_id) {
             Some(record) => Seen::Known(Box::new(record.clone())),
-            None => Seen::Absent(self.absent.get(&slurm_job_id).copied().unwrap_or_default()),
+            None => Seen::Absent(self.absent.get(slurm_job_id).copied().unwrap_or_default()),
         }
     }
 }
@@ -187,6 +207,9 @@ enum Absent<T> {
 /// window would otherwise wait for ever. Without that record the CLI declares
 /// it lost — `sacct` knows every job of the day — while `slurmrestd` keeps
 /// waiting, because it may not show a job it has just accepted.
+///
+/// This is never a task of an array: a run that waits for its jobs submits
+/// them one by one.
 fn absent_outcome<T>(end: Option<T>, cli: bool) -> Absent<T> {
     match (end, cli) {
         (Some(end), _) => Absent::Ended(end),
@@ -195,10 +218,60 @@ fn absent_outcome<T>(end: Option<T>, cli: bool) -> Absent<T> {
     }
 }
 
+/// What to say when SLURM accepted a submission that could not be recorded.
+///
+/// A job `state.db` does not know can neither be cancelled nor adopted by the
+/// next run, so the message names what SLURM holds as one `sbatch` left it,
+/// and the single `scancel` that takes it back: for an array, the array
+/// itself and not its tasks one by one (#75).
+fn unrecorded(unit: &job_array::Unit, submitted: &SubmissionId, failure: &str) -> SlurmError {
+    let what = if unit.is_array() {
+        format!(
+            "the {} jobs of rule '{}' as array {submitted}",
+            unit.tasks.len(),
+            unit.rule
+        )
+    } else {
+        format!("{} as job {submitted}", unit.tasks[0].job)
+    };
+    SlurmError::SubmitFailed(format!(
+        "SLURM accepted {what}, which could not be recorded: {failure}; cancel it with 'scancel {submitted}'"
+    ))
+}
+
+/// What `sbatch` said of an array it refused, and what to do about it.
+///
+/// Every task counts as a job against the limits a site sets on how many one
+/// may submit at once (`MaxSubmitJobs`, `QOSMaxSubmitJobPerUserLimit`,
+/// `AssocMaxSubmitJobLimit`), and an array over the limit is refused whole,
+/// every time — where one submission per job fills what the site allows and
+/// leaves the rest to the run that follows (#68, #75).
+fn submit_refusal(unit: &job_array::Unit, refusal: SlurmError) -> SlurmError {
+    const LIMITS: [&str; 4] = [
+        "MaxSubmitJobs",
+        "QOSMaxSubmitJobPerUser",
+        "AssocMaxSubmitJob",
+        "violates accounting/QOS policy",
+    ];
+    let said = refusal.to_string();
+    if !unit.is_array() || !LIMITS.iter().any(|limit| said.contains(limit)) {
+        return refusal;
+    }
+    SlurmError::SubmitFailed(format!(
+        "{said}. The {} jobs of rule '{}' were submitted as one array, and each task of an array counts \
+         as a job against the limit the site sets on how many may be submitted at once; an array over \
+         that limit is refused whole. Set `[executor.slurm.job_array] enabled = false` to submit this \
+         rule one job at a time instead: as many as the site takes now, the others in the run that \
+         follows",
+        unit.tasks.len(),
+        unit.rule
+    ))
+}
+
 /// Internal tracking info for a submitted SLURM job.
 #[derive(Debug, Clone)]
 struct SlurmJobInfo {
-    slurm_job_id: u32,
+    slurm_job_id: SubmissionId,
     #[allow(dead_code)] // Used in production for log collection
     script_path: PathBuf,
     #[allow(dead_code)] // Used for timeout detection
@@ -236,8 +309,6 @@ pub struct SlurmExecutor {
     running_jobs: Arc<Mutex<HashMap<String, SlurmJobInfo>>>,
     /// Nodes that failed during this run — excluded from future submissions.
     excluded_nodes: Arc<Mutex<HashSet<String>>>,
-    /// Active job arrays: parent SLURM ID → array info.
-    running_arrays: Arc<Mutex<HashMap<u32, JobArrayInfo>>>,
     /// Event bus for structured diagnostic output.
     event_bus: EventBus,
     /// Jobs to skip (cached) during DAG submission.
@@ -293,15 +364,16 @@ impl SlurmExecutor {
     /// about the absent ones.
     pub async fn observe(
         &self,
-        slurm_job_ids: &[u32],
-    ) -> Result<HashMap<u32, slurm_cli::SacctRecord>, SlurmError> {
+        slurm_job_ids: &[SubmissionId],
+    ) -> Result<HashMap<SubmissionId, slurm_cli::SacctRecord>, SlurmError> {
         let Some(ref client) = self.rest_client else {
             return slurm_cli::observe(slurm_job_ids).await;
         };
         let mut jobs = HashMap::new();
         for id in slurm_job_ids {
-            if let Some(info) = client.get_job(*id).await? {
-                jobs.insert(*id, SlurmRestClient::job_info_to_sacct_record(&info));
+            let number = id.number().ok_or_else(|| rest_has_no_task(id))?;
+            if let Some(info) = client.get_job(number).await? {
+                jobs.insert(id.clone(), SlurmRestClient::job_info_to_sacct_record(&info));
             }
         }
         Ok(jobs)
@@ -313,10 +385,10 @@ impl SlurmExecutor {
     /// twice, and a job submitted after the last question waits for the next
     /// one. Whoever finds a question due asks it, for every job in flight;
     /// the others wait on it and read its answer.
-    async fn next_round(&self, slurm_job_id: u32, read: u64) -> (u64, Seen) {
+    async fn next_round(&self, slurm_job_id: &SubmissionId, read: u64) -> (u64, Seen) {
         loop {
             let mut round = self.round.lock().await;
-            if round.number > read && round.asked.contains(&slurm_job_id) {
+            if round.number > read && round.asked.contains(slurm_job_id) {
                 return (round.number, round.seen(slurm_job_id));
             }
             if round.interval.is_zero() {
@@ -332,15 +404,15 @@ impl SlurmExecutor {
             }
             // The lock is held across the question, so one of them is asked
             // and every other job of the round reads its answer.
-            let ids: Vec<u32> = self
+            let ids: Vec<SubmissionId> = self
                 .running_jobs
                 .lock()
                 .await
                 .values()
-                .map(|info| info.slurm_job_id)
+                .map(|info| info.slurm_job_id.clone())
                 .collect();
             let answer = self.observe(&ids).await.ok();
-            let asked: HashSet<u32> = ids.iter().copied().collect();
+            let asked: HashSet<SubmissionId> = ids.iter().cloned().collect();
             round.state.retain(|id, _| asked.contains(id));
             round.absent.retain(|id, _| asked.contains(id));
             // A failed question says nothing, so it does not slow the next
@@ -352,11 +424,11 @@ impl SlurmExecutor {
                     changed |= round.state.get(id).cloned() != state;
                     match state {
                         Some(state) => {
-                            round.state.insert(*id, state);
+                            round.state.insert(id.clone(), state);
                             round.absent.remove(id);
                         }
                         None => {
-                            *round.absent.entry(*id).or_default() += 1;
+                            *round.absent.entry(id.clone()).or_default() += 1;
                         }
                     }
                 }
@@ -397,7 +469,6 @@ impl SlurmExecutor {
             config,
             running_jobs: Arc::new(Mutex::new(HashMap::new())),
             excluded_nodes: Arc::new(Mutex::new(HashSet::new())),
-            running_arrays: Arc::new(Mutex::new(HashMap::new())),
             event_bus,
             skip_jobs: Mutex::new(HashSet::new()),
             submission: Mutex::new(SubmissionContext::default()),
@@ -433,16 +504,19 @@ impl SlurmExecutor {
     ///
     /// SLURM forgets a job some minutes after its end (`MinJobAge`) and then
     /// refuses it as a dependency, although accounting still has its success.
-    async fn unfinished(&self, slurm_job_ids: &[u32]) -> Result<Vec<u32>, SlurmError> {
+    async fn unfinished(
+        &self,
+        slurm_job_ids: &[SubmissionId],
+    ) -> Result<Vec<SubmissionId>, SlurmError> {
         let jobs = self.observe(slurm_job_ids).await?;
         Ok(slurm_job_ids
             .iter()
-            .copied()
             .filter(|id| {
-                jobs.get(id).is_none_or(|record| {
+                jobs.get(*id).is_none_or(|record| {
                     status_parser::slurm_state_to_job_status(&record.state) != JobStatus::Completed
                 })
             })
+            .cloned()
             .collect())
     }
 
@@ -453,12 +527,17 @@ impl SlurmExecutor {
     }
 
     /// Cancel jobs by SLURM ID. Jobs that have already ended are not an error.
-    pub async fn cancel_slurm_jobs(&self, slurm_job_ids: &[u32]) -> Result<(), SlurmError> {
+    pub async fn cancel_slurm_jobs(
+        &self,
+        slurm_job_ids: &[SubmissionId],
+    ) -> Result<(), SlurmError> {
         let Some(ref client) = self.rest_client else {
             return slurm_cli::scancel(slurm_job_ids).await;
         };
         for id in slurm_job_ids {
-            client.cancel_job(*id).await?;
+            client
+                .cancel_job(id.number().ok_or_else(|| rest_has_no_task(id))?)
+                .await?;
         }
         Ok(())
     }
@@ -474,156 +553,6 @@ impl SlurmExecutor {
     /// Get the list of excluded nodes (for reporting at workflow end).
     pub async fn excluded_nodes(&self) -> Vec<String> {
         self.excluded_nodes.lock().await.iter().cloned().collect()
-    }
-
-    /// Whether job array mode is enabled and the spec qualifies.
-    ///
-    /// A spec qualifies if it has more than one job and doesn't exceed the
-    /// configured maximum array size.
-    pub fn should_use_array(&self, spec: &JobArraySpec) -> bool {
-        if !self.config.job_array.enabled || spec.len() <= 1 {
-            return false;
-        }
-        if let Some(max) = self.config.job_array.max_array_size {
-            spec.len() <= max
-        } else {
-            true
-        }
-    }
-
-    /// Submit a job array to SLURM.
-    ///
-    /// Generates an array job script + params file, writes them to the staging
-    /// directory, and submits via `sbatch`. Returns the parent SLURM job ID
-    /// and the mapping from task indices to OxyMake job IDs.
-    pub async fn submit_job_array(
-        &self,
-        spec: &JobArraySpec,
-        ctx: &ExecContext,
-    ) -> Result<JobArrayInfo, SlurmError> {
-        let run_staging = self.config.staging_dir.join(&ctx.run_id);
-        let array_staging = run_staging.join(format!("array_{}", spec.rule));
-        tokio::fs::create_dir_all(&array_staging).await?;
-
-        let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
-        let (script_content, params_content) = job_script::generate_array(
-            spec,
-            &self.config,
-            &array_staging,
-            &excluded,
-            &ctx.project_dir,
-            self.config.job_array.max_concurrent,
-        )?;
-
-        // Write script and params files.
-        let script_path = array_staging.join("job_array.sh");
-        let params_path = array_staging.join("array_params.jsonl");
-        tokio::fs::write(&script_path, &script_content).await?;
-        tokio::fs::write(&params_path, &params_content).await?;
-
-        // Submit via REST or CLI.
-        let slurm_job_id = if let Some(ref client) = self.rest_client {
-            let out_path = array_staging.join("slurm-%j_%a.out");
-            let err_path = array_staging.join("slurm-%j_%a.err");
-            let array_flag = spec.array_flag(self.config.job_array.max_concurrent);
-            let request = slurm_rest::build_array_submit_request(&slurm_rest::ArraySubmitParams {
-                script: &script_content,
-                job_name: &format!("ox_array_{}", spec.rule),
-                config: &self.config,
-                stdout_path: &out_path.display().to_string(),
-                stderr_path: &err_path.display().to_string(),
-                excluded_nodes: &excluded,
-                working_dir: &ctx.project_dir.display().to_string(),
-                array_spec: &array_flag,
-                env_vars: &std::collections::HashMap::new(),
-                options: &job_script::options(&spec.jobs[0], &self.config)?,
-            });
-            client.submit_job(&request).await?
-        } else {
-            slurm_cli::sbatch(&script_path).await?
-        };
-        self.emit_message(format!(
-            "Submitted job array for rule '{}' as SLURM job {slurm_job_id} ({} tasks)",
-            spec.rule.as_str(),
-            spec.len()
-        ));
-
-        // Build task mapping.
-        let task_job_ids: Vec<(usize, JobId)> = spec
-            .jobs
-            .iter()
-            .enumerate()
-            .map(|(i, j)| (i, j.id.clone()))
-            .collect();
-
-        let info = JobArrayInfo {
-            slurm_job_id,
-            task_job_ids: task_job_ids.clone(),
-            staging_dir: array_staging,
-        };
-
-        // Track the array.
-        {
-            let mut arrays = self.running_arrays.lock().await;
-            arrays.insert(slurm_job_id, info.clone());
-        }
-
-        // Also track individual tasks in running_jobs for poll_status compatibility.
-        {
-            let mut running = self.running_jobs.lock().await;
-            for (_, job_id) in &task_job_ids {
-                running.insert(
-                    job_id.to_string(),
-                    SlurmJobInfo {
-                        slurm_job_id,
-                        script_path: script_path.clone(),
-                        submitted_at: Instant::now(),
-                    },
-                );
-            }
-        }
-
-        Ok(info)
-    }
-
-    /// Poll status of all tasks in a job array via sacct.
-    ///
-    /// Returns a map from array task index → (OxyMake JobId, SLURM state string).
-    /// Only includes tasks that have sacct records (pending tasks may not appear).
-    pub async fn poll_array_status(
-        &self,
-        parent_job_id: u32,
-    ) -> Result<HashMap<usize, (JobId, String)>, SlurmError> {
-        let arrays = self.running_arrays.lock().await;
-        let info = arrays
-            .get(&parent_job_id)
-            .ok_or(SlurmError::JobNotTracked {
-                job_id: format!("array_{parent_job_id}"),
-            })?
-            .clone();
-        drop(arrays);
-
-        let mut results = HashMap::new();
-
-        // Use REST or CLI to query per-task array status.
-        let task_records = if let Some(ref client) = self.rest_client {
-            client.get_array_tasks(parent_job_id).await?
-        } else {
-            slurm_cli::sacct_array(parent_job_id).await?
-        };
-        for (task_index, state) in task_records {
-            if let Some((_, job_id)) = info.task_job_ids.iter().find(|(idx, _)| *idx == task_index)
-            {
-                results.insert(task_index, (job_id.clone(), state));
-            }
-        }
-
-        Ok(results)
-    }
-
-    /// Cancel all tasks in a job array.
-    pub async fn cancel_array(&self, parent_job_id: u32) -> Result<(), SlurmError> {
-        self.cancel_slurm_jobs(&[parent_job_id]).await
     }
 }
 
@@ -671,16 +600,16 @@ impl Executor for SlurmExecutor {
     }
 
     async fn cleanup(&self) -> Result<(), Self::Error> {
-        // Cancel all tracked jobs and job arrays, one by one: a refusal must
-        // not spare the others.
-        let mut ids: Vec<u32> = self.running_arrays.lock().await.keys().copied().collect();
-        ids.extend(
-            self.running_jobs
-                .lock()
-                .await
-                .values()
-                .map(|info| info.slurm_job_id),
-        );
+        // Cancel all tracked jobs, one by one: a refusal must not spare the
+        // others. A task of an array is named as such, so cancelling one
+        // leaves the others.
+        let ids: Vec<SubmissionId> = self
+            .running_jobs
+            .lock()
+            .await
+            .values()
+            .map(|info| info.slurm_job_id.clone())
+            .collect();
         for id in ids {
             let _ = self.cancel_slurm_jobs(&[id]).await;
         }
@@ -769,7 +698,7 @@ impl Executor for SlurmExecutor {
                 env_vars: &std::collections::HashMap::new(),
                 options: &job_script::options(job, &self.config)?,
             });
-            client.submit_job(&request).await?
+            SubmissionId::of_job(client.submit_job(&request).await?)
         } else {
             slurm_cli::sbatch(&script_path).await?
         };
@@ -781,7 +710,7 @@ impl Executor for SlurmExecutor {
             running.insert(
                 job.id.to_string(),
                 SlurmJobInfo {
-                    slurm_job_id,
+                    slurm_job_id: slurm_job_id.clone(),
                     script_path: script_path.clone(),
                     submitted_at: Instant::now(),
                 },
@@ -792,7 +721,7 @@ impl Executor for SlurmExecutor {
         // process has in flight.
         let mut read = 0;
         loop {
-            let (round, seen) = self.next_round(slurm_job_id, read).await;
+            let (round, seen) = self.next_round(&slurm_job_id, read).await;
             read = round;
             match seen {
                 Seen::Known(record) if status_parser::is_terminal(&record.state) => {
@@ -813,14 +742,14 @@ impl Executor for SlurmExecutor {
                 // the queue: it is asked about twice before anything is
                 // concluded.
                 Seen::Absent(rounds) if rounds > 1 => {
-                    let end = JobTrace::new(&workspace.work_dir).end();
-                    match absent_outcome(end, self.rest_client.is_none()) {
+                    let trace = JobTrace::new(&workspace.work_dir);
+                    match absent_outcome(trace.end(), self.rest_client.is_none()) {
                         Absent::Ended(end) => {
                             self.running_jobs.lock().await.remove(job.id.as_str());
                             let log_path = ctx.log_dir.join(format!("{}.log", job.id));
                             return Ok(record_to_job_result(
                                 &job.id,
-                                &slurm_cli::SacctRecord::from_end(slurm_job_id, &end),
+                                &slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end),
                                 log_path,
                             ));
                         }
@@ -878,7 +807,7 @@ impl Executor for SlurmExecutor {
             .lock()
             .await
             .get(job_id.as_str())
-            .map(|info| info.slurm_job_id);
+            .map(|info| info.slurm_job_id.clone());
         match slurm_job_id {
             Some(id) => self.cancel_slurm_jobs(&[id]).await,
             None => Ok(()),
@@ -894,10 +823,11 @@ impl Executor for SlurmExecutor {
                     job_id: job_id.to_string(),
                 })?
                 .slurm_job_id
+                .clone()
             // The lock is released before the query.
         };
         let record = self
-            .observe(&[slurm_job_id])
+            .observe(std::slice::from_ref(&slurm_job_id))
             .await?
             .remove(&slurm_job_id)
             .ok_or(SlurmError::JobNotFound { slurm_job_id })?;
@@ -965,128 +895,285 @@ impl Executor for SlurmExecutor {
         let run_staging = self.config.staging_dir.join(&ctx.run_id);
         tokio::fs::create_dir_all(&run_staging).await?;
 
-        // Maps OxyMake job ID → SLURM job ID (populated as we submit).
-        let mut ox_to_slurm: HashMap<String, u32> = HashMap::new();
+        // What SLURM numbered each job of this run, as the dependencies of
+        // the next submissions name it. A job an earlier run left in flight
+        // is adopted: it keeps its identifier and is not submitted again.
+        let mut ox_to_slurm: HashMap<JobId, SubmissionId> = HashMap::new();
         let mut job_submissions: HashMap<String, String> = HashMap::new();
         let mut submitted_roots = 0usize;
         let mut pending_deps = 0usize;
 
-        let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
-
-        // Submit in topological order so upstream SLURM IDs are known
-        // before downstream jobs reference them via --dependency.
         for job_id in &topo_order {
             if skip_jobs.contains(job_id) {
                 continue;
             }
-
-            if let Some(&slurm_job_id) = context.in_flight.get(job_id) {
-                ox_to_slurm.insert(job_id.to_string(), slurm_job_id);
+            if let Some(slurm_job_id) = context.in_flight.get(*job_id) {
+                ox_to_slurm.insert((*job_id).clone(), slurm_job_id.clone());
                 job_submissions.insert(job_id.to_string(), slurm_job_id.to_string());
+            }
+        }
+
+        let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
+
+        // Which jobs go to SLURM as one array. Submitted in topological
+        // order, so the identifier of every upstream is known before the
+        // submissions that depend on it are made.
+        let mut candidates = Vec::new();
+        for job_id in &topo_order {
+            if skip_jobs.contains(job_id) || context.in_flight.contains_key(*job_id) {
                 continue;
             }
-
             let job = graph.get_job(job_id).ok_or_else(|| {
-                SlurmError::SubmitFailed(format!("job {} not found in graph", job_id))
+                SlurmError::SubmitFailed(format!("job {job_id} not found in graph"))
             })?;
-
-            // Generate the sbatch script for this job.
-            let job_staging = run_staging.join(job_id.as_str());
-            let script_content =
-                job_script::generate(job, &self.config, &run_staging, &excluded, &ctx.project_dir)?;
-            let definition = context.definitions.get(job_id).map(String::as_str);
-            let script_path = JobTrace::new(&job_staging)
-                .write_script(&script_content, definition)
-                .await?;
-
-            // Collect SLURM IDs of upstream dependencies that were actually
-            // submitted (not cached). Cached upstream jobs are already done —
-            // their outputs exist on disk — so we don't need to wait for them.
-            let upstream = graph.upstream(job_id);
-            let mut dep_slurm_ids: Vec<u32> = upstream
+            candidates.push(job_array::Candidate {
+                job: (*job_id).clone(),
+                rule: job.rule.clone(),
+                options: job_script::options(job, &self.config)?,
+                // Cached upstream jobs are already done — their outputs exist
+                // on disk — so nothing waits for them.
+                after: graph
+                    .upstream(job_id)
+                    .into_iter()
+                    .filter(|uid| !skip_jobs.contains(uid))
+                    .cloned()
+                    .collect(),
+            });
+        }
+        let mut job_array = self.config.job_array.clone();
+        // A sweep longer than the site takes is cut, rather than refused by
+        // `sbatch` once the first arrays are already queued. Only a rule with
+        // more than one job in this run can make an array, and a run without
+        // one does not ask the site about its limits.
+        let sweeps = {
+            let mut seen = std::collections::HashSet::new();
+            candidates
                 .iter()
-                .filter(|uid| !skip_jobs.contains(uid))
-                .filter_map(|uid| ox_to_slurm.get(uid.as_str()).copied())
-                .collect();
+                .any(|candidate| !seen.insert(candidate.rule.clone()))
+        };
+        if job_array.enabled
+            && sweeps
+            && job_array.max_array_size.is_none()
+            && self.rest_client.is_none()
+        {
+            job_array.max_array_size = slurm_cli::max_array_size().await;
+        }
+        // `--slurm-api` keeps one submission per job: the REST surface of an
+        // array is not wired (#75).
+        if self.rest_client.is_some() {
+            job_array.enabled = false;
+        }
+        let units = job_array::plan(&candidates, &job_array);
 
-            // Submit via sbatch (CLI) or REST API with dependency chain.
-            let slurm_job_id = if let Some(ref client) = self.rest_client {
-                let log_path = job_staging.join(job_script::log_name("%j"));
-                let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
-                    script: &script_content,
-                    job_name: &format!("ox_{}_{}", job.rule, job_id),
-                    config: &self.config,
-                    log_path: &log_path.display().to_string(),
-                    excluded_nodes: &excluded,
-                    working_dir: &ctx.project_dir.display().to_string(),
-                    env_vars: &std::collections::HashMap::new(),
-                    options: &job_script::options(job, &self.config)?,
-                });
-                client.submit_job_with_deps(request, &dep_slurm_ids).await?
+        for (position, unit) in units.iter().enumerate() {
+            // Every task writes its own script in its own directory, which is
+            // also where its log, its `started` and its `ended` go.
+            let mut scripts = Vec::new();
+            for task in &unit.tasks {
+                let job = graph.get_job(&task.job).ok_or_else(|| {
+                    SlurmError::SubmitFailed(format!("job {} not found in graph", task.job))
+                })?;
+                let job_staging = run_staging.join(task.job.as_str());
+                let script_content = job_script::generate(
+                    job,
+                    &self.config,
+                    &run_staging,
+                    &excluded,
+                    &ctx.project_dir,
+                )?;
+                let definition = context.definitions.get(&task.job).map(String::as_str);
+                let script_path = JobTrace::new(&job_staging)
+                    .write_script(&script_content, definition)
+                    .await?;
+                scripts.push((script_content, script_path, job_staging));
+            }
+
+            // What this submission waits for. `plan` put every upstream in an
+            // earlier unit or in flight, so both are known by now. Sorted, so
+            // that the dependency the run records is the same every time.
+            let mut after: Vec<SubmissionId> = unit
+                .after
+                .iter()
+                .filter_map(|uid| ox_to_slurm.get(uid).cloned())
+                .collect();
+            after.sort_unstable();
+            let corresponding = match &unit.corresponds_to {
+                None => None,
+                Some(uid) => Some(
+                    ox_to_slurm
+                        .get(uid)
+                        .and_then(|id| id.task().map(|(array, _)| array.to_string()))
+                        .ok_or_else(|| {
+                            SlurmError::SubmitFailed(format!(
+                                "the array of rule '{}' pairs with {uid}, which is no task of an array",
+                                unit.rule
+                            ))
+                        })?,
+                ),
+            };
+
+            // The script `sbatch` is given: the array's, or the task's own.
+            let script_path = if unit.is_array() {
+                let array_dir = run_staging.join(ARRAYS).join(position.to_string());
+                tokio::fs::create_dir_all(&array_dir).await?;
+                for (task, (_, _, job_staging)) in unit.tasks.iter().zip(&scripts) {
+                    let link = array_dir.join(task.index.to_string());
+                    // A run submitted again writes the same links.
+                    let _ = tokio::fs::remove_file(&link).await;
+                    tokio::fs::symlink(job_staging, &link).await?;
+                }
+                let template = graph
+                    .get_job(&unit.tasks[0].job)
+                    .expect("a task of the unit is a job of the graph");
+                let script = job_script::array_script(
+                    unit,
+                    template,
+                    &self.config,
+                    &array_dir,
+                    &excluded,
+                    self.config.job_array.max_concurrent,
+                )?;
+                let path = array_dir.join(ARRAY_SCRIPT);
+                tokio::fs::write(&path, &script).await?;
+                path
             } else {
-                match slurm_cli::sbatch_with_deps(&script_path, &dep_slurm_ids).await {
-                    Err(refusal) if !dep_slurm_ids.is_empty() => {
-                        let remaining = self.unfinished(&dep_slurm_ids).await?;
-                        if remaining.len() == dep_slurm_ids.len() {
+                scripts[0].1.clone()
+            };
+
+            let mut retried = false;
+            let submitted = loop {
+                let outcome = if let Some(ref client) = self.rest_client {
+                    let (script_content, _, job_staging) = &scripts[0];
+                    let job = graph
+                        .get_job(&unit.tasks[0].job)
+                        .expect("a task of the unit is a job of the graph");
+                    let log_path = job_staging.join(job_script::log_name("%j"));
+                    let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
+                        script: script_content,
+                        job_name: &format!("ox_{}_{}", job.rule, job.id),
+                        config: &self.config,
+                        log_path: &log_path.display().to_string(),
+                        excluded_nodes: &excluded,
+                        working_dir: &ctx.project_dir.display().to_string(),
+                        env_vars: &std::collections::HashMap::new(),
+                        options: &job_script::options(job, &self.config)?,
+                    });
+                    let mut numbers = Vec::with_capacity(after.len());
+                    for id in &after {
+                        numbers.push(id.number().ok_or_else(|| rest_has_no_task(id))?);
+                    }
+                    client
+                        .submit_job_with_deps(request, &numbers)
+                        .await
+                        .map(SubmissionId::of_job)
+                } else {
+                    slurm_cli::submit(
+                        &script_path,
+                        slurm_cli::Dependencies {
+                            after_ok: &after,
+                            corresponding_array: corresponding.as_deref(),
+                        },
+                    )
+                    .await
+                };
+                match outcome {
+                    // SLURM forgets a job some minutes after its end
+                    // (`MinJobAge`) and then refuses it as a dependency,
+                    // although accounting still has its success. A
+                    // corresponding array was submitted moments ago by this
+                    // very run, so it cannot have been forgotten and stays.
+                    Err(refusal) if !retried && !after.is_empty() => {
+                        let remaining = self.unfinished(&after).await?;
+                        if remaining.len() == after.len() {
                             return Err(refusal);
                         }
-                        dep_slurm_ids = remaining;
-                        slurm_cli::sbatch_with_deps(&script_path, &dep_slurm_ids).await?
+                        after = remaining;
+                        retried = true;
                     }
-                    submitted => submitted?,
+                    outcome => break outcome.map_err(|refusal| submit_refusal(unit, refusal))?,
                 }
             };
 
-            if let Some(on_submitted) = &context.on_submitted {
-                on_submitted(&Submission {
-                    job_id: (*job_id).clone(),
-                    slurm_job_id,
-                    log_path: job_staging.join(job_script::log_name(slurm_job_id)),
-                })
-                .map_err(|e| {
+            // The identifier of each task: `<array>_<index>`, which `sacct`,
+            // `squeue -r`, `scancel` and `afterok:` all take as it is.
+            let identifiers: Vec<SubmissionId> = if unit.is_array() {
+                let array = submitted.number().ok_or_else(|| {
                     SlurmError::SubmitFailed(format!(
-                        "SLURM accepted {job_id} as job {slurm_job_id}, which could not be recorded: {e}; cancel it with 'scancel {slurm_job_id}'"
+                        "sbatch answered '{submitted}' for the array of rule '{}'",
+                        unit.rule
                     ))
                 })?;
-            }
-
-            if dep_slurm_ids.is_empty() {
-                submitted_roots += 1;
+                unit.tasks
+                    .iter()
+                    .map(|task| SubmissionId::of_task(array, task.index))
+                    .collect()
             } else {
-                pending_deps += 1;
+                vec![submitted.clone()]
+            };
+
+            // One `sbatch` is one record: a thousand tasks written one by one
+            // on a shared file system take long enough that an `ox` stopped
+            // meanwhile would leave tasks `state.db` does not know, which the
+            // next run would submit again beside the ones already queued.
+            if let Some(on_submitted) = &context.on_submitted {
+                let submissions: Vec<Submission> = unit
+                    .tasks
+                    .iter()
+                    .zip(&identifiers)
+                    .zip(&scripts)
+                    .map(|((task, slurm_job_id), (_, _, job_staging))| Submission {
+                        job_id: task.job.clone(),
+                        slurm_job_id: slurm_job_id.clone(),
+                        log_path: job_staging.join(job_script::log_name(slurm_job_id)),
+                    })
+                    .collect();
+                on_submitted(&submissions).map_err(|e| unrecorded(unit, &submitted, &e))?;
             }
 
-            self.emit_message(format!(
-                "Submitted {} as SLURM job {slurm_job_id}{}",
-                job_id,
-                if dep_slurm_ids.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " (depends on {})",
-                        dep_slurm_ids
-                            .iter()
-                            .map(|id| id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )
-                }
-            ));
-
-            ox_to_slurm.insert(job_id.to_string(), slurm_job_id);
-            job_submissions.insert(job_id.to_string(), slurm_job_id.to_string());
-
-            // Track in running_jobs for poll_status() / cancel().
+            for ((task, slurm_job_id), (_, script_path, _)) in
+                unit.tasks.iter().zip(&identifiers).zip(&scripts)
             {
-                let mut running = self.running_jobs.lock().await;
-                running.insert(
-                    job_id.to_string(),
+                ox_to_slurm.insert(task.job.clone(), slurm_job_id.clone());
+                job_submissions.insert(task.job.to_string(), slurm_job_id.to_string());
+                self.running_jobs.lock().await.insert(
+                    task.job.to_string(),
                     SlurmJobInfo {
-                        slurm_job_id,
-                        script_path,
+                        slurm_job_id: slurm_job_id.clone(),
+                        script_path: script_path.clone(),
                         submitted_at: Instant::now(),
                     },
                 );
+            }
+
+            if after.is_empty() && corresponding.is_none() {
+                submitted_roots += unit.tasks.len();
+            } else {
+                pending_deps += unit.tasks.len();
+            }
+
+            let waits = match (after.is_empty(), &corresponding) {
+                (true, None) => String::new(),
+                _ => format!(
+                    " (depends on {})",
+                    corresponding
+                        .iter()
+                        .map(|array| format!("each task of {array}"))
+                        .chain(after.iter().map(SubmissionId::to_string))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            };
+            if unit.is_array() {
+                self.emit_message(format!(
+                    "Submitted {} jobs of rule '{}' as SLURM array {submitted}{waits}",
+                    unit.tasks.len(),
+                    unit.rule
+                ));
+            } else {
+                self.emit_message(format!(
+                    "Submitted {} as SLURM job {submitted}{waits}",
+                    unit.tasks[0].job
+                ));
             }
         }
 
@@ -1152,6 +1239,45 @@ fn record_to_job_result(
 
 #[cfg(test)]
 mod tests {
+    /// A submission SLURM accepted that `state.db` could not record: the
+    /// message names what one `sbatch` left behind, and the single `scancel`
+    /// that takes it back — for an array, the array and not its tasks (#75).
+    #[test]
+    fn a_submission_that_could_not_be_recorded_names_one_scancel() {
+        use super::{SubmissionId, unrecorded};
+        use crate::job_array::{Task, Unit};
+        use ox_core::model::{JobId, RuleName};
+
+        let unit = Unit {
+            rule: RuleName::from("sweep"),
+            tasks: (0..3)
+                .map(|index| Task {
+                    job: JobId::from(format!("sweep-{index}").as_str()),
+                    index,
+                })
+                .collect(),
+            after: Vec::new(),
+            corresponds_to: None,
+        };
+        let said = unrecorded(&unit, &SubmissionId::of_job(36), "database is locked").to_string();
+        assert!(
+            said.contains("the 3 jobs of rule 'sweep' as array 36"),
+            "{said}"
+        );
+        assert!(said.contains("scancel 36"), "{said}");
+        assert!(
+            !said.contains("36_"),
+            "one scancel, not one per task: {said}"
+        );
+
+        let alone = Unit {
+            tasks: vec![unit.tasks[0].clone()],
+            ..unit
+        };
+        let said = unrecorded(&alone, &SubmissionId::of_job(36), "database is locked").to_string();
+        assert!(said.contains("sweep-0 as job 36"), "{said}");
+    }
+
     /// A job SLURM no longer answers for: its own end record settles it
     /// whatever the interface, and without one only the CLI declares it lost
     /// — through `slurmrestd` a job just accepted may not show yet (#70).
@@ -1203,7 +1329,7 @@ mod tests {
 
     fn record(state: &str, exit_code: i32) -> SacctRecord {
         SacctRecord {
-            job_id: 42,
+            job_id: SubmissionId::of_job(42),
             state: state.into(),
             exit_code,
             peak_memory_bytes: Some(1024),

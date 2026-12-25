@@ -13,7 +13,9 @@ pub enum SlurmError {
 
     /// SLURM job not found in `sacct` or `squeue` output.
     #[error("SLURM job {slurm_job_id} not found")]
-    JobNotFound { slurm_job_id: u32 },
+    JobNotFound {
+        slurm_job_id: crate::submission::SubmissionId,
+    },
 
     /// Failed to parse output from `sacct`, `squeue`, or `sinfo`.
     #[error("failed to parse SLURM output: {0}")]
@@ -34,7 +36,10 @@ pub enum SlurmError {
 
     /// A compute node failed during job execution.
     #[error("node failure on {node}: SLURM job {slurm_job_id}")]
-    NodeFail { node: String, slurm_job_id: u32 },
+    NodeFail {
+        node: String,
+        slurm_job_id: crate::submission::SubmissionId,
+    },
 
     /// Job exceeded its time limit.
     #[error("SLURM job timed out after {timeout_secs}s")]

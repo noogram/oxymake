@@ -69,27 +69,9 @@ change with it.
 
 ## Variables OxyMake sets (visible to scripts)
 
-**`OX_JOB_ID` and `OX_WC_<wildcard>` are not reachable today.** Construction is
-visible only in the SLURM job-array script generator
-(`crates/ox-exec-slurm/src/job_script.rs`, `generate_array`), and **no command
-reaches that generator**: `ox run --executor slurm` submits one
-job per wildcard instance, never an array
-([#75](https://github.com/noogram/oxymake/issues/75)). A single SLURM job, a
-SLURM DAG job, the local executor and the Ray executors do not set `OX_JOB_ID`
-or `OX_WC_<wildcard>`, so no route sets them as things stand. Where the table
-below says "stable", it means: on a route that sets it, the name and semantics
-are covered by `STATUS.md` §6 — not that any route sets it today. Treat this as
-a known limitation, not an implementation to rely on.
-
-For a portable workflow-owned variable, use `[env]` or rule-level `env`. The
-variables below are executor metadata and remain limited to the route stated.
-
-### Stable (SLURM job-array path only — unreachable from `ox run`)
-
-| Name | Value |
-|------|-------|
-| `OX_JOB_ID` | Stable string identifier for the running job. Unique within a run. Only the SLURM array job script sets it, and nothing generates that script. |
-| `OX_WC_<wildcard>` | One variable per wildcard in the rule's pattern. Example: a rule with output `results/{sample}.txt` would produce `OX_WC_sample=S001`. Same route, same limitation. |
+A command reads the variables its workflow declares, in `[env]` or in the rule's
+`env`; their values may name a wildcard, as in `env = { SAMPLE = "{sample}" }`.
+OxyMake itself sets the one below.
 
 ### Unstable
 

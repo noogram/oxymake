@@ -401,6 +401,7 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
         ox_exec_slurm::DEFAULT_POLL_INTERVAL,
         std::time::Duration::from_secs,
     );
+    let array = slurm_toml.and_then(|s| s.job_array.as_ref());
     SlurmConfig {
         partition: args
             .partition
@@ -425,6 +426,14 @@ fn slurm_config_from(args: &RunArgs, slurm_toml: Option<&SlurmExecutorToml>) -> 
         omit_flags: slurm_toml.map(|s| s.omit_flags.clone()).unwrap_or_default(),
         poll_interval_min: interval,
         poll_interval_max: interval * ox_exec_slurm::POLL_BACKOFF,
+        job_array: ox_exec_slurm::JobArrayConfig {
+            enabled: array.and_then(|a| a.enabled).unwrap_or(true),
+            // The site's own limit is read from the controller at submission.
+            max_array_size: None,
+            max_concurrent: array
+                .and_then(|a| a.max_concurrent)
+                .map(|tasks| tasks as usize),
+        },
         ..SlurmConfig::default()
     }
 }
@@ -3162,7 +3171,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         .set_submission_context(SubmissionContext {
                             in_flight: live
                                 .iter()
-                                .map(|(id, job)| (id.clone(), job.slurm_job_id))
+                                .map(|(id, job)| (id.clone(), job.slurm_job_id.clone()))
                                 .collect(),
                             definitions: job_graph
                                 .job_ids()
@@ -3171,18 +3180,27 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                                 .filter_map(|id| job_graph.get_job(id))
                                 .map(|job| (job.id.clone(), job_definition(job)))
                                 .collect(),
-                            on_submitted: Some(Box::new(move |job| {
+                            on_submitted: Some(Box::new(move |jobs| {
                                 let db = recorder.lock().map_err(|e| e.to_string())?;
-                                db.record_submission(
-                                    job.job_id.as_str(),
-                                    &job.slurm_job_id.to_string(),
-                                    &job.log_path.to_string_lossy(),
+                                // One `sbatch` is one record: every task of an
+                                // array reaches state.db or none does.
+                                db.record_submissions(
+                                    &jobs
+                                        .iter()
+                                        .map(|job| {
+                                            (
+                                                job.job_id.to_string(),
+                                                job.slurm_job_id.to_string(),
+                                                job.log_path.to_string_lossy().into_owned(),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
                                 )
                                 .map_err(|e| e.to_string())?;
                                 // Counted only now: a job state.db does not
                                 // hold cannot be run again or cancelled, and
                                 // the message below tells the user which it is.
-                                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                accepted.fetch_add(jobs.len(), std::sync::atomic::Ordering::SeqCst);
                                 Ok(())
                             })),
                         })

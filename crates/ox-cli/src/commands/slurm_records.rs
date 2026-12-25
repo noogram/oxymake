@@ -15,12 +15,12 @@ use anyhow::{Context, Result, bail};
 use ox_core::event::EventBus;
 use ox_core::job_graph::JobGraph;
 use ox_core::model::{ConcreteJob, Event, JobId};
-use ox_core::output_visibility::OUTPUT_VISIBILITY_WAIT;
+use ox_core::output_visibility::{OUTPUT_VISIBILITY_WAIT, output_exists};
 use ox_core::traits::cache::CacheCheck;
 use ox_core::traits::executor::{DagSubmission, JobStatus};
 use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::slurm_cli::SacctRecord;
-use ox_exec_slurm::{SlurmConfig, SlurmError, SlurmExecutor, status_parser};
+use ox_exec_slurm::{SlurmConfig, SlurmError, SlurmExecutor, SubmissionId, status_parser};
 use ox_state::db::{
     CancelledSubmission, JobUsage, RemoteJobSubmission, StateDb, SubmissionEnd, SubmissionOutcome,
 };
@@ -32,7 +32,7 @@ const EVENTS_DIR: &str = ".oxymake/events";
 
 /// A job SLURM still has, queued or running.
 pub(super) struct LiveJob {
-    pub slurm_job_id: u32,
+    pub slurm_job_id: SubmissionId,
     pub running: bool,
     pub started_at: Option<u64>,
     trace: Option<JobTrace>,
@@ -60,14 +60,14 @@ struct EndedJob {
 impl EndedJob {
     fn new(
         submission: RemoteJobSubmission,
-        slurm_job_id: u32,
+        slurm_job_id: SubmissionId,
         record: Option<SacctRecord>,
         trace: Option<JobTrace>,
     ) -> Self {
         let own = trace
             .as_ref()
             .and_then(JobTrace::end)
-            .map(|end| SacctRecord::from_end(slurm_job_id, &end));
+            .map(|end| SacctRecord::from_end(slurm_job_id.clone(), &end));
         // The queue and slurmrestd give the state of a job, but neither its
         // times nor how many executions it had.
         let record = match (record, own) {
@@ -88,6 +88,12 @@ impl EndedJob {
                 }
                 status => status,
             },
+            // A task of an array SLURM has no answer for, and whose log it
+            // never opened, did not run: what it waited for failed, or it was
+            // cancelled before it started. A task that ran is judged like any
+            // other job, even one whose environment could not be prepared and
+            // that recorded nothing itself (#75).
+            None if slurm_job_id.task().is_some() && !has_log(&submission) => JobStatus::Cancelled,
             None => JobStatus::Failed(format!(
                 "SLURM no longer knows job {slurm_job_id}, which left no record of its end"
             )),
@@ -198,6 +204,14 @@ fn usage_of(record: &SacctRecord) -> JobUsage {
         completed_at: record.ended_at,
         executions: record.executions,
     }
+}
+
+/// Whether SLURM started the job: it opens the log before the script runs.
+fn has_log(submission: &RemoteJobSubmission) -> bool {
+    submission
+        .log_path
+        .as_deref()
+        .is_some_and(|log| output_exists(Path::new(log)))
 }
 
 /// The directory of a submitted job, found through its log.
@@ -324,11 +338,11 @@ async fn observe(
     executor: &SlurmExecutor,
     submissions: Vec<RemoteJobSubmission>,
 ) -> Result<(HashMap<String, LiveJob>, Vec<EndedJob>), SlurmError> {
-    let submissions: Vec<(u32, RemoteJobSubmission)> = submissions
+    let submissions: Vec<(SubmissionId, RemoteJobSubmission)> = submissions
         .into_iter()
-        .filter_map(|job| Some((job.submission_id.parse().ok()?, job)))
+        .filter_map(|job| Some((SubmissionId::parse(&job.submission_id)?, job)))
         .collect();
-    let ids: Vec<u32> = submissions.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<SubmissionId> = submissions.iter().map(|(id, _)| id.clone()).collect();
     let mut records = executor.observe(&ids).await?;
     let mut live = HashMap::new();
     let mut ended = Vec::new();
@@ -434,9 +448,9 @@ const USAGE_MAX_AGE: u64 = 30 * 24 * 3600;
 /// yet — is left for the next reading, and so is one accounting does not
 /// answer for: nothing was learned, and nothing is written.
 async fn complete_usage(db: &StateDb, cancelled: &[CancelledSubmission]) -> Result<()> {
-    let ids: Vec<u32> = cancelled
+    let ids: Vec<SubmissionId> = cancelled
         .iter()
-        .filter_map(|job| job.submission_id.parse().ok())
+        .filter_map(|job| SubmissionId::parse(&job.submission_id))
         .collect();
     // These jobs went through `sacct`, so no token is involved.
     let executor = executor_at(None, &Credential::Cli);
@@ -444,7 +458,7 @@ async fn complete_usage(db: &StateDb, cancelled: &[CancelledSubmission]) -> Resu
         return Ok(());
     };
     for job in cancelled {
-        let Ok(slurm_job_id) = job.submission_id.parse::<u32>() else {
+        let Some(slurm_job_id) = SubmissionId::parse(&job.submission_id) else {
             continue;
         };
         let Some(record) = records.get(&slurm_job_id) else {
@@ -722,10 +736,20 @@ pub(super) fn cancel(
             );
             continue;
         }
-        let ids: Vec<u32> = chosen
-            .iter()
-            .filter_map(|job| job.submission_id.parse().ok())
-            .collect();
+        // A row `ox` cannot read is not a row it may call cancelled: SLURM
+        // would still have the job, and `state.db` is the only way back to
+        // it.
+        let mut ids: Vec<SubmissionId> = Vec::with_capacity(chosen.len());
+        for job in &chosen {
+            let id = SubmissionId::parse(&job.submission_id).with_context(|| {
+                format!(
+                    "nothing was cancelled: state.db holds '{}' as the SLURM submission of job \
+                     {}, which is no job and no array task",
+                    job.submission_id, job.job_id
+                )
+            })?;
+            ids.push(id);
+        }
         super::ray_remote::runtime()?
             .block_on(executor_at(address, &credential).cancel_slurm_jobs(&ids))
             .context("could not cancel SLURM jobs; local cancellation not recorded")?;

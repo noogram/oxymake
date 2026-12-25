@@ -21,7 +21,7 @@ use ox_core::output_visibility::output_exists;
 use crate::job_script::shell_quote;
 
 /// Written by `ox` at submission.
-const SCRIPT: &str = "job.sh";
+pub(crate) const SCRIPT: &str = "job.sh";
 /// Written by the job: a header line, then one `size mtime path` line per file.
 const STARTED: &str = "started";
 const ENDED: &str = "ended";

@@ -2698,6 +2698,29 @@ impl StateDb {
         Ok(())
     }
 
+    /// Record the submissions of one `sbatch`, in one transaction.
+    ///
+    /// A job array is one submission of many jobs: either `state.db` holds
+    /// every task of it or none, so that an `ox` stopped while it wrote
+    /// cannot leave tasks it does not know, which the next run would submit
+    /// again beside the ones already queued (#75).
+    pub fn record_submissions(
+        &self,
+        submissions: &[(String, String, String)],
+    ) -> Result<(), StateError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut statement = tx.prepare(
+                "UPDATE jobs SET executor_submission_id = ?1, log_path = ?2 WHERE id = ?3",
+            )?;
+            for (job_id, submission_id, log_path) in submissions {
+                statement.execute(rusqlite::params![submission_id, log_path, job_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record how submissions ended, in one transaction. Returns, for each one
     /// this call recorded, the run its job belongs to by now.
     ///
@@ -3226,6 +3249,50 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    /// Every task of one `sbatch` is recorded by one call, so that a process
+    /// stopped while it writes leaves none of them half-recorded (#75).
+    #[test]
+    fn the_submissions_of_one_sbatch_are_recorded_together() {
+        let (_tmp, db) = temp_db();
+        submitted_run(
+            &db,
+            "run-1",
+            &[("sweep-a", None), ("sweep-b", None), ("sweep-c", None)],
+        );
+        db.record_submissions(&[
+            (
+                "sweep-a".into(),
+                "36_0".into(),
+                "/staging/a/slurm-36_0.log".into(),
+            ),
+            (
+                "sweep-b".into(),
+                "36_1".into(),
+                "/staging/b/slurm-36_1.log".into(),
+            ),
+            (
+                "sweep-c".into(),
+                "36_2".into(),
+                "/staging/c/slurm-36_2.log".into(),
+            ),
+        ])
+        .unwrap();
+        let submissions = db.remote_job_submissions().unwrap();
+        let mut ids: Vec<(String, String)> = submissions
+            .into_iter()
+            .map(|job| (job.job_id, job.submission_id))
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                ("sweep-a".to_string(), "36_0".to_string()),
+                ("sweep-b".to_string(), "36_1".to_string()),
+                ("sweep-c".to_string(), "36_2".to_string()),
+            ]
+        );
     }
 
     fn ended(job: &str, submission: &str, outcome: SubmissionOutcome) -> SubmissionEnd {
