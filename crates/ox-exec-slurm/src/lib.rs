@@ -36,7 +36,9 @@ pub mod slurm_rest;
 pub mod status_parser;
 
 pub use error::SlurmError;
-pub use executor::{SlurmConfig, SlurmExecutor, Submission, SubmissionContext};
+pub use executor::{
+    DEFAULT_POLL_INTERVAL, POLL_BACKOFF, SlurmConfig, SlurmExecutor, Submission, SubmissionContext,
+};
 pub use job_array::{JobArrayConfig, JobArraySpec};
 pub use job_options::{ComputedOptions, JobOptions};
 pub use slurm_rest::SlurmRestClient;

@@ -23,6 +23,7 @@ fn workflow(dir: &TempDir, value: &str) {
             r#"
 [executor.slurm]
 staging_dir = "{}"
+poll_interval = 1
 [rule.local_work]
 output = ["local.txt"]
 executor = "{value}"
@@ -484,6 +485,11 @@ fn mixed_budget_serializes_local_demands_with_multiple_job_slots() {
     fs::write(
         dir.path().join("Oxymakefile.toml"),
         r#"
+# The cluster job must not answer as fast as the local ones: this test reads
+# the event stream, where a local job's completion can land after the next
+# one's start.
+[executor.slurm]
+poll_interval = 5
 [rule.a]
 output = ["a.txt"]
 executor = "local"

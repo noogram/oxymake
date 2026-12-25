@@ -161,6 +161,8 @@ bump and a `CHANGELOG.md` entry:
 
 - `[executor.slurm] omit_flags` — SLURM options never sent, on either
   submission path.
+- `[executor.slurm] poll_interval` — seconds between two questions one `ox`
+  process asks SLURM, added with #70.
 - `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
   keys, added with #70.
 - Schema-2 `[resource_classes.NAME]` and rule-level `resource_class` — named

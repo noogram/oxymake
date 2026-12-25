@@ -194,10 +194,77 @@ pub(super) fn has_jobs_in_flight(db: &StateDb, run_id: &str) -> Result<bool> {
         .any(|job| job.run_id == run_id && is_in_flight(job)))
 }
 
-fn executor_at(address: Option<String>, token_cmd: Option<&str>) -> SlurmExecutor {
+/// What a workflow file says about `slurmrestd`: the address it names, if
+/// any, and the command that mints a token for that address.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FileToken {
+    /// The addresses this command names for that token: the file's own
+    /// `api_url`, and for `ox run` the address `--slurm-api` gives, which the
+    /// operator named for this very command. Empty means the file names none,
+    /// so the token is not tied to any address.
+    pub addresses: Vec<String>,
+    pub token_cmd: Option<String>,
+}
+
+/// What may authenticate a read of the jobs recorded at one address.
+#[derive(Debug, PartialEq)]
+enum Credential<'a> {
+    /// Those jobs went through `sacct` and `squeue`: no token is involved.
+    Cli,
+    /// The command the workflow file names.
+    Command(&'a str),
+    /// `SLURM_JWT`, or no token at all.
+    Environment,
+    /// Nothing this project holds may be sent to that address.
+    Refused,
+}
+
+/// Which credential reads the jobs recorded at `address`.
+///
+/// A file's `token_cmd` is used for a recorded address only when this command
+/// names that address, or names none: a token minted for one `slurmrestd` is
+/// an authorisation on that server, and offering it to another hands it over.
+/// For any other address `SLURM_JWT` is used when it is set, and otherwise
+/// that address cannot be read at all — which still leaves every other run of
+/// the project readable.
+fn credential<'a>(address: Option<&str>, file: &'a FileToken, jwt: bool) -> Credential<'a> {
+    let Some(address) = address else {
+        return Credential::Cli;
+    };
+    let Some(command) = file.token_cmd.as_deref() else {
+        return Credential::Environment;
+    };
+    let named = file.addresses.is_empty()
+        || file
+            .addresses
+            .iter()
+            .any(|named| same_address(named, address));
+    match (named, jwt) {
+        (true, _) => Credential::Command(command),
+        (false, true) => Credential::Environment,
+        (false, false) => Credential::Refused,
+    }
+}
+
+/// Whether two spellings name the same server. The REST client drops a
+/// trailing `/` from the address it is given, so a file changed from
+/// `http://host:6820/` to `http://host:6820` still names its own runs.
+fn same_address(one: &str, other: &str) -> bool {
+    one.trim_end_matches('/') == other.trim_end_matches('/')
+}
+
+/// Whether `SLURM_JWT` holds a token.
+fn slurm_jwt_is_set() -> bool {
+    std::env::var("SLURM_JWT").is_ok_and(|token| !token.trim().is_empty())
+}
+
+fn executor_at(address: Option<String>, credential: &Credential<'_>) -> SlurmExecutor {
     let config = SlurmConfig {
         api_url: address,
-        token_cmd: token_cmd.map(Into::into),
+        token_cmd: match credential {
+            Credential::Command(command) => Some((*command).to_string()),
+            _ => None,
+        },
         ..SlurmConfig::default()
     };
     SlurmExecutor::new(config, EventBus::new())
@@ -283,34 +350,88 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
     Ok(events)
 }
 
-/// The command that gives a slurmrestd token, from the workflow at `file`.
-pub(super) fn token_cmd(file: &str) -> Option<String> {
-    let workflow = super::common::load_workflow_quiet(Path::new(file)).ok()?;
-    workflow.executor_config.slurm?.token_cmd
+/// What the workflow at `file` says about `slurmrestd`.
+pub(super) fn file_token(file: &str) -> FileToken {
+    let Ok(workflow) = super::common::load_workflow_quiet(Path::new(file)) else {
+        return FileToken::default();
+    };
+    match workflow.executor_config.slurm {
+        Some(slurm) => FileToken {
+            addresses: slurm.api_url.into_iter().collect(),
+            token_cmd: slurm.token_cmd,
+        },
+        None => FileToken::default(),
+    }
 }
 
-/// The token command to use, read only when a job went through slurmrestd.
-fn token_cmd_if_needed(
+/// What the workflow file says, read only when a job went through slurmrestd.
+fn file_token_if_needed(
     jobs: &BTreeMap<Option<String>, Vec<RemoteJobSubmission>>,
-    token_cmd: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    jobs.keys().any(Option::is_some).then(token_cmd).flatten()
+    file: impl FnOnce() -> FileToken,
+) -> FileToken {
+    jobs.keys()
+        .any(Option::is_some)
+        .then(file)
+        .unwrap_or_default()
+}
+
+/// Say that the jobs recorded at `address` were not asked about, and why.
+fn warn_refused(address: &str, jobs: usize) {
+    eprintln!(
+        "warning: {jobs} job(s) of this project were submitted to {address}, and no token it \
+         holds may be sent there: the token_cmd of this workflow file is for another \
+         address. Set SLURM_JWT, or use the workflow file that names {address}."
+    );
+}
+
+/// What SLURM said about the jobs state.db has as submitted.
+pub(super) struct Reconciled {
+    /// The jobs SLURM still has, by OxyMake job ID.
+    pub live: HashMap<String, LiveJob>,
+    /// Jobs nothing was asked about, because no token of this project may be
+    /// sent to the address they were submitted to, by that address.
+    pub unread: BTreeMap<String, Vec<RemoteJobSubmission>>,
+}
+
+impl Reconciled {
+    /// The address of the run `run`, when its jobs are among those nothing
+    /// was asked about. Such a run has no status to give: `pending` with exit
+    /// code 0 would be a guess.
+    pub fn unread_run(&self, run: &str) -> Option<&str> {
+        self.unread
+            .iter()
+            .find(|(_, jobs)| jobs.iter().any(|job| job.run_id == run))
+            .map(|(address, _)| address.as_str())
+    }
 }
 
 /// Bring state.db up to date with SLURM, and return the jobs it still has by
 /// OxyMake job ID. An error means that SLURM could not be read: nothing is
 /// known of the jobs state.db has as submitted.
-pub(super) fn reconcile(
-    db: &StateDb,
-    token_cmd: impl FnOnce() -> Option<String>,
-) -> Result<HashMap<String, LiveJob>> {
-    let mut live = HashMap::new();
+///
+/// An address this project has no token for is named and skipped; the runs
+/// at every other address are still read.
+pub(super) fn reconcile(db: &StateDb, file: impl FnOnce() -> FileToken) -> Result<Reconciled> {
+    let mut reconciled = Reconciled {
+        live: HashMap::new(),
+        unread: BTreeMap::new(),
+    };
     let submitted = in_flight(db)?;
     if !submitted.is_empty() {
-        let token_cmd = token_cmd_if_needed(&submitted, token_cmd);
+        let file = file_token_if_needed(&submitted, file);
+        let jwt = slurm_jwt_is_set();
+        let live = &mut reconciled.live;
+        let unread = &mut reconciled.unread;
         super::ray_remote::runtime()?.block_on(async {
             for (address, jobs) in submitted {
-                let executor = executor_at(address, token_cmd.as_deref());
+                let credential = credential(address.as_deref(), &file, jwt);
+                if credential == Credential::Refused {
+                    let address = address.expect("only an address can be refused");
+                    warn_refused(&address, jobs.len());
+                    unread.insert(address, jobs);
+                    continue;
+                }
+                let executor = executor_at(address, &credential);
                 let (still, ended) = observe(&executor, jobs).await?;
                 live.extend(still);
                 for (run, events) in settle(db, &ended)? {
@@ -321,7 +442,7 @@ pub(super) fn reconcile(
         })?;
     }
     close_runs(db)?;
-    Ok(live)
+    Ok(reconciled)
 }
 
 /// Close the runs whose jobs have all ended, and end their event logs.
@@ -360,7 +481,7 @@ pub(super) struct EarlierJobs {
 pub(super) fn earlier_jobs(
     state_db: &Path,
     graph: &JobGraph,
-    token_cmd: impl FnOnce() -> Option<String>,
+    file: impl FnOnce() -> FileToken,
     submitting: bool,
 ) -> Result<EarlierJobs> {
     let mut earlier = EarlierJobs {
@@ -383,8 +504,28 @@ pub(super) fn earlier_jobs(
         // The run goes on without its state database, and says so.
         Err(_) => return Ok(earlier),
     };
-    match reconcile(&db, token_cmd) {
-        Ok(live) => {
+    match reconcile(&db, file) {
+        Ok(Reconciled { live, unread }) => {
+            // A job of this graph at an address no token may be sent to is a
+            // job SLURM may still have: nothing of this run may write under
+            // it, and the run stops instead of guessing.
+            for (address, jobs) in &unread {
+                let mut ours: Vec<&str> = jobs
+                    .iter()
+                    .map(|job| job.job_id.as_str())
+                    .filter(|id| graph.get_job(&JobId::from(*id)).is_some())
+                    .collect();
+                ours.sort_unstable();
+                if !ours.is_empty() {
+                    bail!(
+                        "nothing was run: {} job(s) of this run ({}) were submitted to {address}, \
+                         and no token this project holds may be sent there. Set SLURM_JWT, or \
+                         run the command with the workflow file that names {address}",
+                        ours.len(),
+                        ours.join(", ")
+                    );
+                }
+            }
             earlier.live = live
                 .into_iter()
                 .map(|(id, job)| (JobId::from(id.as_str()), job))
@@ -420,30 +561,58 @@ pub(super) fn earlier_jobs(
     Ok(earlier)
 }
 
-/// Cancel the jobs among `selected` that SLURM may still have, and return how
-/// many there were. After an error, state.db still names them.
+/// What a cancellation reached, and what it did not.
+pub(super) struct Cancelled {
+    /// How many jobs SLURM was asked to cancel.
+    pub count: usize,
+    /// Jobs SLURM was not asked about, by the address they are with: no token
+    /// of this project may be sent there. Their rows must stay as they are,
+    /// because SLURM still has them and the submission IDs in state.db are
+    /// the only way back.
+    pub refused: BTreeMap<String, Vec<String>>,
+}
+
+/// Cancel the jobs among `selected` that SLURM may still have. After an
+/// error, state.db still names them.
 pub(super) fn cancel(
     db: &StateDb,
     selected: &[String],
-    token_cmd: impl FnOnce() -> Option<String>,
-) -> Result<usize> {
+    file: impl FnOnce() -> FileToken,
+) -> Result<Cancelled> {
     let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let submitted = in_flight(db)?;
-    let token_cmd = token_cmd_if_needed(&submitted, token_cmd);
-    let mut cancelled = 0;
+    let file = file_token_if_needed(&submitted, file);
+    let jwt = slurm_jwt_is_set();
+    let mut cancelled = Cancelled {
+        count: 0,
+        refused: BTreeMap::new(),
+    };
     for (address, jobs) in submitted {
-        let ids: Vec<u32> = jobs
+        let chosen: Vec<&RemoteJobSubmission> = jobs
             .iter()
             .filter(|job| selected.contains(job.job_id.as_str()))
-            .filter_map(|job| job.submission_id.parse().ok())
             .collect();
-        if ids.is_empty() {
+        if chosen.is_empty() {
             continue;
         }
+        let credential = credential(address.as_deref(), &file, jwt);
+        // The jobs at the other addresses are still cancelled; these keep
+        // their rows, and the command ends in an error that names them.
+        if credential == Credential::Refused {
+            cancelled.refused.insert(
+                address.expect("only an address can be refused"),
+                chosen.iter().map(|job| job.job_id.clone()).collect(),
+            );
+            continue;
+        }
+        let ids: Vec<u32> = chosen
+            .iter()
+            .filter_map(|job| job.submission_id.parse().ok())
+            .collect();
         super::ray_remote::runtime()?
-            .block_on(executor_at(address, token_cmd.as_deref()).cancel_slurm_jobs(&ids))
+            .block_on(executor_at(address, &credential).cancel_slurm_jobs(&ids))
             .context("could not cancel SLURM jobs; local cancellation not recorded")?;
-        cancelled += ids.len();
+        cancelled.count += ids.len();
     }
     Ok(cancelled)
 }
@@ -526,15 +695,13 @@ pub(super) fn keep_live_jobs(
     Ok(())
 }
 
-/// Shortest and longest time between two queries of `ox run --follow`. The
-/// time grows while no job changes state: a scheduler shared by a whole
-/// cluster should not be asked every few seconds about a job of ten hours.
-pub(super) const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_INTERVAL: Duration = Duration::from_secs(60);
-
 /// Per-job polling for `ox run --follow`. One query answers for every job of
 /// a round. The end of a job is recorded and its event emitted once; what a
 /// completed job computed is then recorded in the cache.
+///
+/// The shortest time between two queries is the executor's `poll_interval`,
+/// and it grows while no job changes state: a scheduler shared by a whole
+/// cluster should not be asked every few seconds about a job of ten hours.
 pub(super) struct Follower<'a> {
     executor: &'a SlurmExecutor,
     db: &'a StateDb,
@@ -586,7 +753,7 @@ impl<'a> Follower<'a> {
             submissions,
             statuses: RefCell::new(statuses),
             asked_at: Cell::new(None),
-            interval: Cell::new(MIN_INTERVAL),
+            interval: Cell::new(executor.poll_interval()),
         })
     }
 
@@ -601,8 +768,12 @@ impl<'a> Follower<'a> {
             let changed = self.refresh().await;
             self.asked_at.set(Some(Instant::now()));
             self.interval.set(match changed {
-                Ok(false) => self.interval.get().mul_f64(1.5).min(MAX_INTERVAL),
-                _ => MIN_INTERVAL,
+                Ok(false) => self
+                    .interval
+                    .get()
+                    .mul_f64(1.5)
+                    .min(self.executor.poll_interval_max()),
+                _ => self.executor.poll_interval(),
             });
             changed?;
         }
@@ -696,5 +867,97 @@ impl<'a> Follower<'a> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(api_url: Option<&str>, token_cmd: Option<&str>) -> FileToken {
+        FileToken {
+            addresses: api_url.map(Into::into).into_iter().collect(),
+            token_cmd: token_cmd.map(Into::into),
+        }
+    }
+
+    /// Jobs submitted through `sacct` and `squeue` need no token at all.
+    #[test]
+    fn jobs_with_no_address_need_no_token() {
+        let file = file(Some("http://a:6820"), Some("mint"));
+        assert_eq!(credential(None, &file, false), Credential::Cli);
+    }
+
+    /// A file that names the address, or no address, lends its command.
+    #[test]
+    fn the_file_command_serves_its_own_address() {
+        let named = file(Some("http://a:6820"), Some("mint"));
+        assert_eq!(
+            credential(Some("http://a:6820"), &named, false),
+            Credential::Command("mint")
+        );
+        let anywhere = file(None, Some("mint"));
+        assert_eq!(
+            credential(Some("http://a:6820"), &anywhere, false),
+            Credential::Command("mint")
+        );
+    }
+
+    /// For another address the command is not used: `SLURM_JWT` if it is set,
+    /// and otherwise that address cannot be read (#70).
+    #[test]
+    fn the_file_command_never_reaches_another_address() {
+        let other = file(Some("http://b:6820"), Some("mint"));
+        assert_eq!(
+            credential(Some("http://a:6820"), &other, true),
+            Credential::Environment
+        );
+        assert_eq!(
+            credential(Some("http://a:6820"), &other, false),
+            Credential::Refused
+        );
+    }
+
+    /// A file with no command of its own refuses nothing: there is no token
+    /// to misdirect, so the environment answers as it always did.
+    #[test]
+    fn a_file_without_a_command_refuses_nothing() {
+        let bare = file(Some("http://b:6820"), None);
+        assert_eq!(
+            credential(Some("http://a:6820"), &bare, false),
+            Credential::Environment
+        );
+    }
+
+    /// The same server written with and without its trailing `/` is the same
+    /// server: the REST client drops it before asking (#70).
+    #[test]
+    fn a_trailing_slash_does_not_make_another_server() {
+        let named = file(Some("http://a:6820/"), Some("mint"));
+        assert_eq!(
+            credential(Some("http://a:6820"), &named, false),
+            Credential::Command("mint")
+        );
+    }
+
+    /// `ox run --slurm-api` is the operator naming an address for this
+    /// command: the jobs already recorded there are read with the file's own
+    /// token, as the new ones are submitted with it (#70).
+    #[test]
+    fn a_run_reads_the_address_its_own_command_named() {
+        let both = FileToken {
+            addresses: vec!["http://a:6820".into(), "http://b:6820".into()],
+            token_cmd: Some("mint".into()),
+        };
+        for address in ["http://a:6820", "http://b:6820"] {
+            assert_eq!(
+                credential(Some(address), &both, false),
+                Credential::Command("mint")
+            );
+        }
+        assert_eq!(
+            credential(Some("http://c:6820"), &both, false),
+            Credential::Refused
+        );
     }
 }

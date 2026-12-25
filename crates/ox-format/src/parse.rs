@@ -111,6 +111,9 @@ pub struct SlurmExecutorToml {
     /// SLURM options this site refuses, never sent on either submission
     /// path. Long option names, as in `["--mem", "--mem-per-cpu"]`.
     pub omit_flags: Vec<String>,
+    /// Shortest time, in seconds, between two questions one `ox` process asks
+    /// SLURM about the jobs of a run.
+    pub poll_interval: Option<u64>,
 }
 
 /// A named profile — a bundle of CLI-equivalent flag overrides.
@@ -240,6 +243,7 @@ struct RawSlurmExecutor {
     extra_flags: Vec<String>,
     #[serde(default)]
     omit_flags: Vec<String>,
+    poll_interval: Option<toml::Value>,
 }
 
 /// A raw profile as it appears in TOML.
@@ -805,10 +809,37 @@ fn parse_executor_config(raw: Option<RawExecutorTable>) -> Result<ExecutorConfig
                 staging_dir: rs.staging_dir,
                 extra_flags: rs.extra_flags,
                 omit_flags: rs.omit_flags,
+                poll_interval: parse_poll_interval(rs.poll_interval)?,
             })
         }
     };
     Ok(ExecutorConfig { slurm })
+}
+
+/// A day. Beyond it the backoff ceiling and the deadlines computed from it
+/// overflow, and no cluster is asked about that rarely.
+const MAX_POLL_INTERVAL: u64 = 86_400;
+
+/// `poll_interval` is a whole number of seconds, between one and a day: it is
+/// the time between two questions to SLURM, and no time at all would mean
+/// asking without pause.
+fn parse_poll_interval(value: Option<toml::Value>) -> Result<Option<u64>, ParseError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| ParseError::InvalidField {
+        field: "executor.slurm.poll_interval".into(),
+        reason,
+    };
+    let seconds = value
+        .as_integer()
+        .ok_or_else(|| invalid(format!("expected a whole number of seconds, got {value}")))?;
+    match u64::try_from(seconds) {
+        Ok(seconds) if (1..=MAX_POLL_INTERVAL).contains(&seconds) => Ok(Some(seconds)),
+        _ => Err(invalid(format!(
+            "expected between 1 and {MAX_POLL_INTERVAL} seconds, got {seconds}"
+        ))),
+    }
 }
 
 /// An `omit_flags` entry names one SLURM option and nothing else: a long
@@ -2345,6 +2376,7 @@ qos = "high"
 staging_dir = "/scratch/ox"
 extra_flags = ["--exclusive", "--gres=gpu:1"]
 omit_flags = ["--mem", "--mem-per-cpu"]
+poll_interval = 15
 "#;
         let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
         assert_eq!(
@@ -2359,8 +2391,35 @@ omit_flags = ["--mem", "--mem-per-cpu"]
                 staging_dir: Some("/scratch/ox".into()),
                 extra_flags: vec!["--exclusive".into(), "--gres=gpu:1".into()],
                 omit_flags: vec!["--mem".into(), "--mem-per-cpu".into()],
+                poll_interval: Some(15),
             })
         );
+    }
+
+    /// `poll_interval` is seconds, a whole number of at least one. Anything
+    /// else is a mistake the operator must see when the file is read (#70).
+    #[test]
+    fn poll_interval_is_a_whole_number_of_seconds_between_one_and_a_day() {
+        for entry in [
+            "0",
+            "-1",
+            "1.5",
+            "\"30\"",
+            "true",
+            "86401",
+            "9223372036854775807",
+        ] {
+            let toml = format!("[executor.slurm]\npoll_interval = {entry}\n");
+            let error = parse_workflow(&toml, Path::new("test.toml"))
+                .expect_err(&format!("{entry} was accepted"))
+                .to_string();
+            assert!(error.contains("poll_interval"), "{entry}: {error}");
+        }
+        for entry in [1, 86_400] {
+            let toml = format!("[executor.slurm]\npoll_interval = {entry}\n");
+            let wf = parse_workflow(&toml, Path::new("test.toml")).unwrap();
+            assert_eq!(wf.executor_config.slurm.unwrap().poll_interval, Some(entry));
+        }
     }
 
     /// An `omit_flags` entry names one SLURM option: a long name, no value.

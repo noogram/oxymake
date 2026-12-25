@@ -56,7 +56,8 @@ these keys:
 | `extra_flags` | `[]` | Extra `#SBATCH` lines, read as `sbatch` reads them; a rule overrides the resource options they name, any other option reaches the script as written |
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
-| `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT |
+| `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT, for the address this file names |
+| `poll_interval` | `30` | Seconds, 1 to 86 400: the shortest time between two questions one `ox` process asks SLURM. It grows to four times that while no job changes state |
 
 `--partition`, `--account`, `--qos` and `--slurm-api` on `ox run` override the
 file. In `staging_dir`, a leading `~` and each `$NAME` or `${NAME}` is replaced
