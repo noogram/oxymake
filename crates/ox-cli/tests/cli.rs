@@ -2580,11 +2580,27 @@ fn clean_state_removes_corrupt_state_db() {
 /// `ox clean --all` removes the database too, and must take the same
 /// sidecars with it: one left behind is applied to the next database
 /// created at that path.
+///
+/// Unlike `--state`, this path opens the database and removes it only when
+/// there is something to remove, so the fixture is a real run: a sound
+/// database with an audit trail, and the sidecars a crash leaves beside it.
 #[test]
 fn clean_all_removes_state_db_sidecars() {
     let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("Oxymakefile.toml"),
+        "ox_version = \"0.1\"\n\n[rule.only]\noutput = [\"out.txt\"]\nshell = \"echo done > out.txt\"\n",
+    )
+    .unwrap();
+    ox().args(["run"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+
     let oxdir = dir.path().join(".oxymake");
-    corrupt_state_db_with_sidecars(&oxdir);
+    for sidecar in ["state.db-wal", "state.db-shm", "state.db-journal"] {
+        fs::write(oxdir.join(sidecar), b"").unwrap();
+    }
 
     ox().args(["clean", "--all", "--yes"])
         .current_dir(dir.path())
