@@ -983,13 +983,21 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
             "execution {execution} did not ask for another: {}",
             fake.job_log(jobs["a"])
         );
-        // Between two executions the job is queued, never failed.
-        let output = fake.output(&["status", "--json"]);
+        // Between two executions the job is queued, never failed, and it
+        // says which execution SLURM is about to run.
+        let output = fake.output(&["status", "--json", "--units"]);
         assert!(output.status.success(), "{}", stderr(&output));
         let status = json(&output.stdout);
         assert_eq!(status["jobs"]["failed"], 0, "{status}");
         assert_eq!(status["jobs"]["completed"], 0, "{status}");
         assert_eq!(fake.statuses()["a"], "pending");
+        let unit = status["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|unit| unit["rule"] == "a")
+            .expect("the resumed rule has no unit");
+        assert_eq!(unit["attempt"], execution, "{unit}");
     }
     assert_eq!(fake.restarts(jobs["a"]), 2, "SLURM counted the restarts");
 
@@ -1026,7 +1034,7 @@ fn a_job_that_reaches_its_time_limit_runs_again_until_it_finishes() {
     let rows = fake.output(&["history", "--run-id", &run, "--json"]);
     let resumed = events(&rows.stdout)
         .into_iter()
-        .find(|row| row["rule"] == "a")
+        .find(|row| row["rule_name"] == "a")
         .expect("the resumed rule has no row");
     assert_eq!(resumed["executions"], 3, "{resumed}");
     assert_eq!(resumed["cpu_time_ms"], 15_000, "{resumed}");
