@@ -130,7 +130,7 @@ impl Unit {
 /// - or, for a job no other waits with, each waits for one task of a single
 ///   upstream array, at an index of its own, and for the same other jobs
 ///   besides: the array takes the upstream's indexes and `aftercorr:` pairs
-///   them, [`MAX_PAIRED_TASKS`] at a time.
+///   them, ten at a time (see `MAX_PAIRED_TASKS`).
 ///
 /// Everything else keeps one `sbatch` per job, with `afterok:<array>_<i>`
 /// where the upstream is a task.
