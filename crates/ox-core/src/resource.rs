@@ -190,7 +190,7 @@ pub fn time_limit_minutes(value: &str) -> Option<u64> {
         (_, [h, m, s]) => (number(h)?, number(m)?, number(s)?),
         _ => return None,
     };
-    if seconds >= 60 && parts.len() > 1 {
+    if seconds >= 60 {
         return None;
     }
     Some(days * 24 * 60 + hours * 60 + minutes + seconds.div_ceil(60))
@@ -441,5 +441,34 @@ fn invalid_value(
         key: key.to_owned(),
         value: value.to_string(),
         kind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_limit_minutes;
+
+    /// Every spelling `--time` takes, with seconds rounded up to the minute.
+    #[test]
+    fn a_time_limit_is_read_in_every_spelling_slurm_takes() {
+        for (text, minutes) in [
+            ("90", 90),
+            (" 15 ", 15),
+            ("4:00", 4),
+            ("4:01", 5),
+            ("1:59", 2),
+            ("2:03:00", 123),
+            ("2:03:04", 124),
+            ("1-12", 36 * 60),
+            ("1-12:30", 36 * 60 + 30),
+            ("2-01:02:03", 2943),
+            ("UNLIMITED", 0),
+            ("infinite", 0),
+        ] {
+            assert_eq!(time_limit_minutes(text), Some(minutes), "{text}");
+        }
+        for text in ["", "soon", "-5", "1.5", "1:60", "1:2:3:4", "1-2:3:4:5"] {
+            assert_eq!(time_limit_minutes(text), None, "{text}");
+        }
     }
 }

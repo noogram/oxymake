@@ -2093,6 +2093,34 @@ shell = "python train.py"
         );
     }
 
+    /// The bounds themselves are accepted: two executions, the longest notice
+    /// SLURM takes, one second more than a minute between notice and limit.
+    #[test]
+    fn a_resume_is_accepted_up_to_its_bounds_and_no_further() {
+        let parse = |time: &str, notice: &str| {
+            let toml = format!(
+                "[rule.train]\noutput = [\"model.pt\"]\nshell = \"python train.py\"\n\
+                 resources = {{ time = \"{time}\" }}\n\
+                 resume = {{ attempts = 2, notice = \"{notice}\" }}\n"
+            );
+            parse_workflow(&toml, Path::new("test.toml"))
+                .map(|workflow| workflow.rules[0].resume.unwrap())
+        };
+        assert_eq!(
+            parse("0:10:00", "539s").unwrap(),
+            Resume {
+                attempts: 2,
+                notice: Duration::from_secs(539),
+            }
+        );
+        assert!(parse("0:10:00", "540s").is_err());
+        assert_eq!(
+            parse("100:00:00", "65535s").unwrap().notice,
+            Duration::from_secs(65_535)
+        );
+        assert!(parse("100:00:00", "65536s").is_err());
+    }
+
     #[test]
     fn a_rule_inherits_the_time_limit_its_resume_needs_from_its_class() {
         let toml = r#"
