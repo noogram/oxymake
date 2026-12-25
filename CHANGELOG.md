@@ -94,7 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaves the others, and a later run submits again only the tasks that failed.
   A rule that declares `resume` may be submitted in an array. Turn arrays off
   with `[executor.slurm.job_array] enabled = false`, and cap how many tasks run
-  at once with `max_concurrent`. `--slurm-api` keeps one submission per job
+  at once with `max_concurrent`. `--slurm-api` keeps one submission per job. A
+  site that limits how many jobs one may submit at once counts every task of an
+  array, and refuses an array over that limit whole: the message `ox` prints
+  then says so, and names the setting that submits the rule one job at a time
   (#75).
 - **A rule can say how many executions a SLURM job may use, so that work longer
   than one allocation resumes instead of being lost.**
@@ -325,7 +328,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   true by default and which gained `max_array_size`. The SLURM job identifier of
   `SacctRecord`, `Submission`, `SlurmError::JobNotFound` and
   `SlurmError::NodeFail` is a `SubmissionId` rather than a `u32`.
-  `ox-format`'s `SlurmExecutorToml` gained a `job_array` field (#75).
+  `ox-format`'s `SlurmExecutorToml` gained a `job_array` field, and
+  `ox-state`'s `StateDb` a `record_submissions` method, which records the
+  submissions of one `sbatch` in one transaction: `SubmissionContext`'s
+  `on_submitted` is called once per `sbatch` with all of them, rather than once
+  per job (#75).
 - **`[executor.slurm] max_submit`, `poll_interval_min` and `poll_interval_max`
   now say what replaces them.** They were documented and never read; a workflow
   in format 1 ignored them in silence and format 2 refused them as unknown
@@ -342,9 +349,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the row rather than mark it cancelled without reaching SLURM. `ox` asks the
   queue with `squeue -r`, so a task answers for itself instead of the range its
   array still has pending. A task that an upstream failure removed from an
-  array — which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — is
-  recorded as cancelled, whether the other tasks of that array have ended or are
-  still running, instead of being declared a job SLURM lost (#75).
+  array — which `aftercorr` with `--kill-on-invalid-dep=yes` never creates — or
+  one of an array cancelled before it started, is recorded as cancelled rather
+  than as a job SLURM lost. Accounting holds one row for a whole range of tasks
+  that never started, `36_[0-4]`, which a question about `36_1` never finds, so
+  `ox` asks `sacct --array` about the array of a task no query answered for; and
+  a task that answers none of them, whose directory holds neither its start nor
+  its end, was never created. A task that ran is judged on its own record,
+  exactly as a job of its own is (#75).
 
 ### Removed
 
