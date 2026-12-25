@@ -222,8 +222,8 @@ impl Fake {
         fs::write(path, content).unwrap();
     }
 
-    /// Turn a behaviour of the fake on (`down`, `no_accounting`, `auto_run`,
-    /// `refuse_cancel`) or off.
+    /// Turn a behaviour of the fake on (`down`, `no_accounting`,
+    /// `sacct_fails_once`, `auto_run`, `refuse_cancel`) or off.
     fn flag(&self, name: &str, on: bool) {
         let path = self.at(&format!("slurm/{name}"));
         if on {
@@ -381,6 +381,16 @@ impl Fake {
             .unwrap_or_default()
             .trim()
             .to_string()
+    }
+
+    /// The queue forgets a job while accounting still has it, which is what
+    /// `MinJobAge` does to a job that ended some minutes ago.
+    fn left_the_queue(&self, slurm_job_id: impl std::fmt::Display) {
+        fs::write(
+            self.at(&format!("slurm/jobs/{slurm_job_id}/out_of_queue")),
+            "",
+        )
+        .unwrap();
     }
 
     /// SLURM forgets a job `MinJobAge` after its end: accounting and the queue
@@ -697,21 +707,47 @@ if [ -e "$F/down" ] || [ -e "$F/no_accounting" ]; then
     echo "sacct: error: Problem talking to the database server" >&2
     exit 1
 fi
+# One question accounting cannot answer, and the next one it can.
+if [ -e "$F/sacct_fails_once" ]; then
+    rm -f "$F/sacct_fails_once"
+    echo "sacct: error: Problem talking to the database server" >&2
+    exit 1
+fi
 ids=""
 duplicates=
+expand=
 while [ $# -gt 0 ]; do
     case "$1" in
         -j) ids="$2"; shift 2 ;;
         --duplicates) duplicates=1; shift ;;
+        --array) expand=1; shift ;;
         *) shift ;;
     esac
 done
 IFS=',' read -ra IDS <<< "$ids"
-# Asked about an array, sacct answers for each of its tasks.
+# Accounting holds one row per task that started, and one row for the whole
+# range of tasks that did not, `36_[0-2]`. A question about a task finds its
+# own row alone — the range row has no task identifier to pair with — while a
+# question about the array finds both kinds, and `--array` prints the range as
+# one row per task.
 EXPANDED=()
+RANGE=()
 for id in "${IDS[@]}"; do
-    if [ -n "$id" ] && [ -f "$F/arrays/$id" ]; then
-        while read -r task; do EXPANDED+=("$task"); done < "$F/arrays/$id"
+    [ -n "$id" ] || continue
+    if [ -f "$F/arrays/$id" ]; then
+        waiting=
+        while read -r task; do
+            t="$F/jobs/$task"
+            [ -d "$t" ] && [ ! -e "$t/forgotten" ] || continue
+            if [ -e "$t/start" ] || [ -n "$expand" ]; then
+                EXPANDED+=("$task")
+            else
+                waiting="$waiting${waiting:+,}$(cat "$t/task")"
+            fi
+        done < "$F/arrays/$id"
+        [ -n "$waiting" ] && RANGE+=("$id|$waiting")
+    elif [ -e "$F/jobs/$id/task" ] && [ ! -e "$F/jobs/$id/start" ]; then
+        : # a task that never started has no row of its own
     else
         EXPANDED+=("$id")
     fi
@@ -764,6 +800,15 @@ for id in "${EXPANDED[@]}"; do
         echo "$id.batch|$state|$code:0|$(cat "$d/maxrss")|$elapsed|$node|$start|$end|$cpu|$tres|batch"
     fi
 done
+# One row for the tasks of an array that never started, as a range.
+for entry in ${RANGE[@]+"${RANGE[@]}"}; do
+    array=${entry%%|*}
+    indexes=${entry#*|}
+    d="$F/jobs/${array}_${indexes%%,*}"
+    state=$(cat "$d/acct_state" 2> /dev/null || cat "$d/state")
+    name=$(sed -n 's/^#SBATCH --job-name=//p' "$d/script" 2> /dev/null | head -1)
+    echo "${array}_[$indexes]|$state|0:0||00:00:00|None assigned|Unknown|Unknown|||$name"
+done
 exit 0
 "#;
 
@@ -801,6 +846,7 @@ answered=0
 for id in "${EXPANDED[@]}"; do
     d="$F/jobs/$id"
     [ -n "$id" ] && [ -d "$d" ] && [ ! -e "$d/forgotten" ] || continue
+    [ -e "$d/out_of_queue" ] && continue
     state=$(cat "$d/state")
     case "$state" in
         PENDING|RUNNING) ;;
@@ -1021,6 +1067,18 @@ shell = "echo seed > seed.txt"
 input = ["in/{sample}.txt", "seed.txt"]
 output = ["out/{sample}.txt"]
 shell = "mkdir -p out && cat in/{sample}.txt seed.txt > {output}"
+"#;
+
+/// One job that fails, and a sweep that reads what it should have written:
+/// SLURM cancels the whole array before any of its tasks starts.
+const TRAIN_THEN_SWEEP: &str = r#"[rule.train]
+input = ["in/seed.txt"]
+output = ["model.txt"]
+shell = "grep -v fail in/seed.txt > model.txt"
+[rule.sweep]
+input = ["in/{sample}.txt", "model.txt"]
+output = ["out/{sample}.txt"]
+shell = "mkdir -p out && cat in/{sample}.txt model.txt > {output}"
 "#;
 
 /// Two sweeps that correspond one for one: each instance of the second reads
@@ -3887,6 +3945,84 @@ fn an_array_runs_from_a_staging_directory_with_a_space() {
     for sample in ["a", "b", "c"] {
         assert!(fake.at(&format!("out/{sample}.txt")).exists(), "{sample}");
     }
+}
+
+/// A task that ran is read from its own record, never as cancelled, however
+/// accounting answers. It left its start and its end behind; only a task with
+/// neither may be called cancelled.
+#[test]
+fn a_task_that_ran_is_never_read_as_cancelled() {
+    for accounting in ["no_accounting", "sacct_fails_once"] {
+        let fake = sweep_project(SWEEP, &["a", "b", "c"]);
+        let output = run_sweep(&fake, &["a", "b", "c"], &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let tasks = tasks_of(&fake, "sweep");
+        assert_eq!(tasks.len(), 3, "{tasks:?}");
+
+        // The first task completes while the others stay queued, and it ended
+        // long enough ago that SLURM no longer answers for it.
+        let (job, submission) = tasks[0].clone();
+        fake.run_job(&submission);
+        assert_eq!(fake.state(&submission), "COMPLETED");
+        fake.forget(&submission);
+        fake.flag(accounting, true);
+
+        let status = json(&fake.output(&["status", "--json", "--units"]).stdout);
+        assert_eq!(fake.statuses()[&job], "completed", "{accounting}: {status}");
+        assert_eq!(status["jobs"]["cancelled"], 0, "{accounting}: {status}");
+        assert_eq!(status["jobs"]["failed"], 0, "{accounting}: {status}");
+    }
+}
+
+/// An array cancelled before any of its tasks started: accounting holds one
+/// row for the whole range, `36_[0-2]`, which a question about one task never
+/// finds, and the queue has forgotten them. Each task is read as cancelled,
+/// not as a job SLURM lost.
+#[test]
+fn an_array_cancelled_before_it_started_is_read_as_cancelled() {
+    let fake = sweep_project(TRAIN_THEN_SWEEP, &["a", "b", "c"]);
+    // The job the sweep waits for writes nothing and fails.
+    fake.write("in/seed.txt", "fail\n");
+    let output = run_sweep(&fake, &["a", "b", "c"], &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let tasks = tasks_of(&fake, "sweep");
+    assert_eq!(tasks.len(), 3, "{tasks:?}");
+
+    fake.run_job(FIRST_ID);
+    assert_eq!(fake.state(FIRST_ID), "FAILED");
+    for (_, submission) in &tasks {
+        assert!(
+            fake.state(submission).starts_with("CANCELLED"),
+            "{submission} is {}",
+            fake.state(submission)
+        );
+        fake.left_the_queue(submission);
+    }
+
+    let status = json(&fake.output(&["status", "--json", "--units"]).stdout);
+    let statuses = fake.statuses();
+    for (job, _) in &tasks {
+        assert_eq!(statuses[job], "cancelled", "{job}: {status}");
+    }
+    assert_eq!(status["jobs"]["cancelled"], 3, "{status}");
+}
+
+/// A sweep the site will not take at once: every task of an array counts as a
+/// job, and the array is refused whole. The message says so, and what to set
+/// to submit the rule one job at a time.
+#[test]
+fn an_array_the_site_refuses_says_that_each_task_counts() {
+    let fake = sweep_project(SWEEP, &["a", "b", "c"]);
+    // The site takes no further job: every task of the array counts as one.
+    fs::write(fake.at("slurm/limit"), "0").unwrap();
+    let output = run_sweep(&fake, &["a", "b", "c"], &[]);
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("each task of an array counts"),
+        "{message}"
+    );
+    assert!(message.contains("enabled = false"), "{message}");
 }
 
 /// `[executor.slurm.job_array] enabled = false` keeps one `sbatch` per job.
