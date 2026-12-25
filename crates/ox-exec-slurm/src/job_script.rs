@@ -595,11 +595,18 @@ mod tests {
         );
     }
 
-    /// An output the command did not write must not pass for recorded.
+    /// An output the command did not write fails the job, as it does in a
+    /// local run, and must not pass for recorded.
     #[tokio::test]
-    async fn a_missing_output_is_not_recorded() {
+    async fn a_missing_output_fails_the_job() {
         let run = ScriptRun::prepare("echo done > one", &[], &["one", "two"]).await;
-        assert_eq!(run.run(), Some(0));
+        let output = run.command().output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("ox: output not produced: {}\n", run.path("two").display())
+        );
+        assert_eq!(run.trace.end().unwrap().exit_code, 1);
         std::fs::write(run.path("two"), "written by someone else").unwrap();
         assert_eq!(
             run.trace.check_outputs(&run.job),

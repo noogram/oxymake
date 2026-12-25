@@ -179,13 +179,15 @@ Each submitted job gets `<staging_dir>/<run-id>/<job-id>/`:
 | `slurm-<id>.log` | SLURM | standard output and standard error, together |
 
 No `ox` process is alive while the job runs, so the job records what only it can
-see. A declared output the job did not write leaves no line, and a missing line is
-how the check knows it is missing. `started` and `ended` let a later command
-decide whether the outputs still belong to the inputs: it compares two observations of the same file reported by
-the same filesystem, never the clocks of two hosts. A completed job enters the
-cache only when `job.sh` still carries the definition the run would submit, the
-inputs match `started`, the outputs match `ended`, and the script applied the
-environment the rule declares.
+see. It also checks its own outputs: when the command ends well without a
+declared one, the log says `ox: output not produced: <path>`, the job fails with
+exit code 1, as it does in a local run, and SLURM does not start the jobs that
+need the file. `started` and `ended` let a later command decide whether the
+outputs still belong to the inputs: it compares two observations of the same
+file reported by the same filesystem, never the clocks of two hosts. A completed
+job enters the cache only when `job.sh` still carries the definition the run
+would submit, the inputs match `started`, the outputs match `ended`, and the
+script applied the environment the rule declares.
 
 This recognises a file by its **size and modification time**, which has two
 consequences:

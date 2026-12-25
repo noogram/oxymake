@@ -271,12 +271,28 @@ fi
     )
 }
 
-/// Shell lines that record the outputs of `job` and its exit code, which the
-/// script has in `$ox_status`.
+/// Shell lines that check the outputs of `job`, then record them and its exit
+/// code, which the script has in `$ox_status`.
 pub(crate) fn record_end(job: &ConcreteJob) -> String {
     let outputs = quoted(&outputs_of(job));
+    let check = if outputs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"# Without a declared output the job has failed, as it has in a local run: SLURM,
+# which knows only the exit code, must not start the jobs that need the file.
+if [ "$ox_status" -eq 0 ]; then
+    for ox_output in {outputs}; do
+        # Reading the directory makes an NFS client look for the file again.
+        [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
+        [ -e "$ox_output" ] || {{ echo "ox: output not produced: $ox_output" >&2; ox_status=1; }}
+    done
+fi
+"#
+        )
+    };
     format!(
-        r#"{{ echo "$ox_status $(date +%s)"; ox_stat {outputs}; }} > "$ox_dir/{ENDED}.part" 2> /dev/null || true
+        r#"{check}{{ echo "$ox_status $(date +%s)"; ox_stat {outputs}; }} > "$ox_dir/{ENDED}.part" 2> /dev/null || true
 mv -f "$ox_dir/{ENDED}.part" "$ox_dir/{ENDED}" 2> /dev/null || true
 "#
     )

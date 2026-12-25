@@ -1096,6 +1096,36 @@ shell = "cat a.txt > b.txt"
     assert_eq!(rows.len(), 2, "{rows:?}");
 }
 
+/// A command that ends well without its declared output has failed, as it has
+/// in a local run. SLURM knows only the exit code, and would otherwise start
+/// the job that needs the file (#73).
+#[test]
+fn a_job_that_does_not_write_its_output_fails() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "true"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#,
+    ));
+    let jobs = submit(&fake, &["b.txt"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "FAILED");
+    assert_eq!(fake.state(jobs["b"]), "CANCELLED by 1000");
+
+    fake.output(&["status"]);
+    let statuses = fake.statuses();
+    assert_eq!(statuses["a"], "failed", "{statuses:?}");
+    assert_eq!(statuses["b"], "cancelled", "{statuses:?}");
+    let logs = fake.output(&["logs", "a"]);
+    let said = String::from_utf8_lossy(&logs.stdout);
+    assert!(said.contains("output not produced: a.txt"), "{said}");
+}
+
 /// Rule 8: the staging directory is under the project unless the workflow
 /// says otherwise, and `~`, `$VAR` and `${VAR}` are expanded.
 #[test]

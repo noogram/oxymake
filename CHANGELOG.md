@@ -308,6 +308,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   singularity 3 otherwise starts the command in the home directory without a
   word, and the outputs land there. The wrapper now passes `--bind "$PWD"`,
   locally and on SLURM. Seen on Jean Zay with singularity 3.8.5 (#73).
+- **A SLURM job that does not write a declared output fails.** It counted as
+  completed when its command exited 0, and SLURM started the jobs that needed
+  the file. The job now checks its outputs, names the missing one in its log and
+  exits 1, as a local run does (#73).
 - **A SLURM job runs in the environment its rule declares, and its outputs are
   cached.** The job script wrapped nothing but `conda`, so the command ran
   outside the declared environment — or the job tried to install packages from
