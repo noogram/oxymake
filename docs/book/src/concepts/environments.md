@@ -78,7 +78,9 @@ environment = { conda = "my-pipeline.yaml" }
 
 OxyMake creates or updates a conda environment from the YAML specification,
 once per run, before the first job — several jobs updating one environment at
-the same time destroy it.
+the same time destroy it. conda takes about half a minute for this even when
+nothing changed; to avoid it, create the environment once and give its name or
+its path instead of the file.
 
 **The file gives the environment its name**, from its stem:
 `configs/my-pipeline.yaml` becomes the environment `my-pipeline`. Two projects
@@ -178,14 +180,18 @@ environment to the job. `docker`, and an image named by a URI, are refused
 before submission. The whole of it is in the
 [SLURM chapter](slurm-integration.md#environment-support-on-hpc).
 
-A GPU container needs `--nv`, which the wrapper does not add; ask for it, and
-for any other directory the container must see, through the rule's variables:
+The project directory is mounted in the container. A GPU container needs `--nv`,
+which the wrapper does not add; ask for it, and for any other directory the
+container must see, through the rule's variables:
 
 ```toml
 [rule.infer]
 environment = { apptainer = "images/torch.sif" }
 env = { APPTAINER_NV = "1", APPTAINER_BIND = "/work/data" }
 ```
+
+Singularity 3 reads only the same names in `SINGULARITY_` (`SINGULARITY_NV`,
+`SINGULARITY_BIND`).
 
 ## Environment Caching
 

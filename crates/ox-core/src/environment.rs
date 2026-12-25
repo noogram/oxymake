@@ -237,9 +237,11 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                 // A file is created or updated once, before the first job, by
                 // the step of `ox run` that prepares environments: several
                 // jobs updating one environment at the same time destroy it.
+                // No `--` before the shell: conda 24.5 takes it for the command
+                // (`--: command not found`); conda 26.11 accepts both forms.
                 let (flag, target) = conda_target(name);
                 plain(format!(
-                    "conda run --no-capture-output {flag} {} -- {} -c {}",
+                    "conda run --no-capture-output {flag} {} {} -c {}",
                     quote(target),
                     quote(how.shell),
                     quote(command),
@@ -309,8 +311,12 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
             } else {
                 how.container
             };
+            // The project directory is mounted by name. By itself the runner
+            // mounts the current directory only if its path is in the image or
+            // can be made there, and singularity 3 otherwise starts the command
+            // in the home directory without a word: the outputs land there.
             plain(format!(
-                "{runner} exec {} {} -c {}",
+                "{runner} exec --bind \"$PWD\" {} {} -c {}",
                 quote(image),
                 quote(how.shell),
                 quote(&inner()),
@@ -467,9 +473,7 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
                     // Not a creation: an environment the submitting host
                     // cannot enter is a mistake in the rule, not something to
                     // build here.
-                    steps: vec![PrepareStep::new(&[
-                        "conda", "run", flag, target, "--", "true",
-                    ])],
+                    steps: vec![PrepareStep::new(&["conda", "run", flag, target, "true"])],
                 }
             }
         }
@@ -535,7 +539,7 @@ mod tests {
                 EnvSpec::Apptainer {
                     image: "img.sif".into(),
                 },
-                "apptainer exec 'img.sif' '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
+                "apptainer exec --bind \"$PWD\" 'img.sif' '/bin/bash' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\nwork'",
             ),
         ] {
             let wrapped = wrap("work", Some(&env), &offline(SHELL)).unwrap();
@@ -642,7 +646,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             file.command,
-            "conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'work'"
+            "conda run --no-capture-output -n 'ml-env' '/bin/bash' -c 'work'"
         );
         assert!(!file.command.contains("env create"), "{file:?}");
         assert!(!file.command.contains("env update"), "{file:?}");
@@ -659,11 +663,11 @@ mod tests {
             wrap("work", Some(&env), &Wrap::here(SHELL))
                 .unwrap()
                 .command,
-            "conda run --no-capture-output -p '/work/envs/ml' -- '/bin/bash' -c 'work'"
+            "conda run --no-capture-output -p '/work/envs/ml' '/bin/bash' -c 'work'"
         );
         assert_eq!(
             preparation(&env).unwrap().steps[0].display(),
-            "conda run -p /work/envs/ml -- true"
+            "conda run -p /work/envs/ml true"
         );
         // `conda activate` takes a path as it takes a name.
         assert_eq!(
@@ -757,7 +761,7 @@ mod tests {
         );
         assert_eq!(
             prepared(EnvSpec::Conda { env: "ml".into() }),
-            (vec![], vec!["conda run -n ml -- true".to_string()])
+            (vec![], vec!["conda run -n ml true".to_string()])
         );
         // Not `conda env create --yes`, which removes the environment the
         // jobs still running are in and builds it again.

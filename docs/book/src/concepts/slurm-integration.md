@@ -179,13 +179,15 @@ Each submitted job gets `<staging_dir>/<run-id>/<job-id>/`:
 | `slurm-<id>.log` | SLURM | standard output and standard error, together |
 
 No `ox` process is alive while the job runs, so the job records what only it can
-see. A declared output the job did not write leaves no line, and a missing line is
-how the check knows it is missing. `started` and `ended` let a later command
-decide whether the outputs still belong to the inputs: it compares two observations of the same file reported by
-the same filesystem, never the clocks of two hosts. A completed job enters the
-cache only when `job.sh` still carries the definition the run would submit, the
-inputs match `started`, the outputs match `ended`, and the script applied the
-environment the rule declares.
+see. It also checks its own outputs: when the command ends well without a
+declared one, the log says `ox: output not produced: <path>`, the job fails with
+exit code 1, as it does in a local run, and SLURM does not start the jobs that
+need the file. `started` and `ended` let a later command decide whether the
+outputs still belong to the inputs: it compares two observations of the same
+file reported by the same filesystem, never the clocks of two hosts. A completed
+job enters the cache only when `job.sh` still carries the definition the run
+would submit, the inputs match `started`, the outputs match `ended`, and the
+script applied the environment the rule declares.
 
 This recognises a file by its **size and modification time**, which has two
 consequences:
@@ -456,6 +458,12 @@ done
 while [ -n "${ox_told:-}" ] && kill -0 $ox_told 2> /dev/null; do sleep 0.5; done
 
 # --- Record the outputs for ox ---
+if [ "$ox_status" -eq 0 ]; then
+    for ox_output in 'results/s01.parquet'; do
+        [ -e "$ox_output" ] || ls "$(dirname -- "$ox_output")" > /dev/null 2>&1 || true
+        [ -e "$ox_output" ] || { echo "ox: output not produced: $ox_output" >&2; ox_status=1; }
+    done
+fi
 { echo "$ox_status $(date +%s)"; ox_stat 'results/s01.parquet'; } > "$ox_dir/ended.part" 2> /dev/null || true
 mv -f "$ox_dir/ended.part" "$ox_dir/ended" 2> /dev/null || true
 exit "$ox_status"
@@ -878,7 +886,7 @@ and the job script itself resolves and downloads nothing.
 | `uv` project | `uv run -- true` | `uv run --no-sync --offline -- …` |
 | `uv` requirements `F` | `uv run --with-requirements F -- true` | `uv run --no-sync --offline --with-requirements F -- …` |
 | `conda` file | `conda env update -f F -n <name> --prune` | `conda activate <name>`, then the command |
-| `conda` name | `conda run -n <name> -- true`: it must be there | `conda activate <name>`, then the command |
+| `conda` name or path | `conda run -n <name> true`, or `-p <path>`: it must be there | `conda activate <name>`, then the command |
 | `apptainer` image | the file or sandbox directory is there | `apptainer exec`, or `singularity exec` on a site that has only that name |
 | `apptainer` with a URI | refused: pull the image to a file first | |
 | `docker` | refused: use `apptainer` | |
@@ -950,6 +958,14 @@ command then runs in the script's own shell. `set -u` is off around the
 activation because `conda activate` sources the activation scripts of the
 installed packages, and some of them read variables that are not set.
 
+The variables of the rule are set before the activation. Where the home
+directory is small, they say where conda keeps its environments and packages,
+for the preparation and for the job alike:
+
+```toml
+env = { CONDA_ENVS_DIRS = "/work/me/conda/envs", CONDA_PKGS_DIRS = "/work/me/conda/pkgs" }
+```
+
 A `conda` value that ends in `.yaml` or `.yml` names a file describing the
 environment. The preparation creates or updates an environment named after the
 file (`configs/ml-env.yaml` → `ml-env`) and the job activates that name.
@@ -968,6 +984,21 @@ first.
 ```bash
 apptainer pull pytorch.sif docker://pytorch/pytorch:latest
 ```
+
+The project directory is mounted in the container, and the command starts there.
+Any other directory it reads or writes is named by the rule, in
+`APPTAINER_BIND` — or in `SINGULARITY_BIND` with Singularity 3, which reads no
+other name:
+
+```toml
+env = { SINGULARITY_BIND = "/work/data" }
+```
+
+A site may run an image only from a directory it approves. On Jean Zay,
+`idrcontmgr cp pytorch.sif` copies the image to `$SINGULARITY_ALLOWED_DIR`; the
+rule then gives its absolute path there, because `ox` does not expand a variable
+in the name of an image. From anywhere else the job fails with `singularity
+image is not in an allowed configured path`.
 
 `docker` is refused on SLURM — there is no daemon to talk to on a compute node
 — and the message names `apptainer` as the way out. A `docker` rule is still

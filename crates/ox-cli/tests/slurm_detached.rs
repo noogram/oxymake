@@ -134,16 +134,22 @@ impl Fake {
     }
 
     /// A `conda` that records its call, answers `shell.bash hook` and
-    /// `env update`, and for `conda run` executes what follows `--`.
+    /// `env update`, and for `conda run` executes what follows its options.
+    /// Like conda 24.5, it takes a `--` there for the command itself.
     fn conda_stub(&self) {
         self.recording_stub(
             "conda",
             "case \"$1\" in\n\
              shell.bash) printf 'conda() { :; }\\n'; exit 0 ;;\n\
              env) exit 0 ;;\n\
+             run) shift ;;\n\
              esac\n\
-             while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
-             shift || true\nexec \"$@\"\n",
+             while :; do case \"$1\" in\n\
+             -n | -p) shift 2 ;;\n\
+             --no-capture-output) shift ;;\n\
+             --) echo '--: command not found' >&2; exit 127 ;;\n\
+             *) exec \"$@\" ;;\n\
+             esac; done\n",
         );
     }
 
@@ -1090,6 +1096,36 @@ shell = "cat a.txt > b.txt"
     assert_eq!(rows.len(), 2, "{rows:?}");
 }
 
+/// A command that ends well without its declared output has failed, as it has
+/// in a local run. SLURM knows only the exit code, and would otherwise start
+/// the job that needs the file (#73).
+#[test]
+fn a_job_that_does_not_write_its_output_fails() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+output = ["a.txt"]
+shell = "true"
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+"#,
+    ));
+    let jobs = submit(&fake, &["b.txt"]);
+    fake.run_job(jobs["a"]);
+    assert_eq!(fake.state(jobs["a"]), "FAILED");
+    assert_eq!(fake.state(jobs["b"]), "CANCELLED by 1000");
+
+    fake.output(&["status"]);
+    let statuses = fake.statuses();
+    assert_eq!(statuses["a"], "failed", "{statuses:?}");
+    assert_eq!(statuses["b"], "cancelled", "{statuses:?}");
+    let logs = fake.output(&["logs", "a"]);
+    let said = String::from_utf8_lossy(&logs.stdout);
+    assert!(said.contains("output not produced: a.txt"), "{said}");
+}
+
 /// Rule 8: the staging directory is under the project unless the workflow
 /// says otherwise, and `~`, `$VAR` and `${VAR}` are expanded.
 #[test]
@@ -1842,6 +1878,35 @@ shell = "cat in.txt > a.txt"
     );
 }
 
+/// singularity 3 starts a command in the home directory, without a word, when
+/// the current directory is not in the container, and the outputs land there.
+/// The project directory is mounted by name (#73).
+#[test]
+fn a_container_is_given_the_project_directory() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { apptainer = "image.sif" }
+shell = "cat in.txt > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.write("image.sif", "");
+    // Sees no directory of the host but those it is told to mount.
+    fake.recording_stub(
+        "apptainer",
+        "shift\ncd /\n\
+         while [ \"$1\" = --bind ]; do cd \"$2\"; shift 2; done\n\
+         shift\nexec \"$@\"\n",
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(fake.at("a.txt")).unwrap(), "seed");
+}
+
 /// An image named by a URI has to be pulled to a file first: the compute node
 /// has no route to the registry (#73).
 #[test]
@@ -1993,6 +2058,41 @@ shell = "cat in.txt > a.txt"
     assert!(
         prepared[0].contains("[cache=/work/uv-cache]"),
         "{prepared:?}"
+    );
+}
+
+/// A rule may say where conda keeps its environments, as is usual where the
+/// home directory is small. The preparation is given that variable, so the
+/// activation in the job has to see it too, or it looks for the environment
+/// elsewhere and the job dies there (#73).
+#[test]
+fn the_activation_sees_the_variables_the_rule_declares() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.a]
+input = ["in.txt"]
+output = ["a.txt"]
+environment = { conda = "ml" }
+env = { CONDA_ENVS_DIRS = "/work/envs" }
+shell = "printf '%s' \"$CONDA_PREFIX\" > a.txt"
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.recording_stub(
+        "conda",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_PREFIX=\"$CONDA_ENVS_DIRS/$2\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(fake.at("a.txt")).unwrap(),
+        "/work/envs/ml"
     );
 }
 

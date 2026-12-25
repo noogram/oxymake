@@ -1492,13 +1492,13 @@ mod tests {
             (Some(EnvSpec::System), "python train.py"),
             (
                 Some(EnvSpec::Conda { env: "ml".into() }),
-                "conda run --no-capture-output -n 'ml' -- '/bin/bash' -c 'python train.py'",
+                "conda run --no-capture-output -n 'ml' '/bin/bash' -c 'python train.py'",
             ),
             (
                 Some(EnvSpec::Conda {
                     env: "configs/ml-env.yaml".into(),
                 }),
-                "conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'python train.py'",
+                "conda run --no-capture-output -n 'ml-env' '/bin/bash' -c 'python train.py'",
             ),
             (
                 Some(EnvSpec::Docker {
@@ -1530,7 +1530,7 @@ mod tests {
                 Some(EnvSpec::Apptainer {
                     image: "image.sif".into(),
                 }),
-                "apptainer exec 'image.sif' '/bin/bash' -c 'python train.py'",
+                "apptainer exec --bind \"$PWD\" 'image.sif' '/bin/bash' -c 'python train.py'",
             ),
         ] {
             let (cmd, vars) = resolve_environment("python train.py", &environment, shell).unwrap();
@@ -1588,7 +1588,7 @@ mod tests {
         // first job, by the step of `ox run` that prepares environments.
         assert_eq!(
             cmd,
-            "conda run --no-capture-output -n 'env' -- '/bin/bash' -c 'python train.py'"
+            "conda run --no-capture-output -n 'env' '/bin/bash' -c 'python train.py'"
         );
     }
 
@@ -1603,7 +1603,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            cmd.starts_with("conda run --no-capture-output -n 'environment' --"),
+            cmd.starts_with("conda run --no-capture-output -n 'environment' '/bin/bash' -c "),
             "{cmd}"
         );
     }
@@ -1619,7 +1619,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            cmd.starts_with("conda run --no-capture-output -n 'ml-env' --"),
+            cmd.starts_with("conda run --no-capture-output -n 'ml-env' '/bin/bash' -c "),
             "{cmd}"
         );
     }
