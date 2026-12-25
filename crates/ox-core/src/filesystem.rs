@@ -36,8 +36,13 @@ pub const JOURNAL_ENV: &str = "OX_SQLITE_JOURNAL";
 /// Filesystem types that are served over a network, so that a database on
 /// one of them is reachable from more than one host.
 ///
-/// Anything absent from this list is treated as local, which is what every
-/// release before this one assumed everywhere.
+/// These are the names the **Linux** kernel writes in
+/// `/proc/self/mountinfo`; macOS spells several of them differently
+/// (`smbfs`, `afpfs`) and does not need the list at all, because `statfs`
+/// states outright whether the mount is local.
+///
+/// Anything absent from this list is treated as local on Linux, which is
+/// what every release before this one assumed everywhere.
 const NETWORK_FILESYSTEMS: &[&str] = &[
     "nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "beegfs", "ceph", "afs", "panfs", "9p",
 ];
@@ -175,11 +180,18 @@ impl NetworkFilesystem {
     }
 }
 
-/// The mount option an operator has to ask for to get locks on `kind`.
+/// What an operator has to ask the site for to get locks on `kind`.
+///
+/// `nolock` and `local_lock` are not the answer on NFS: with either of them
+/// the lock *succeeds*, on this node alone — they explain a warning, not a
+/// refusal. A refused lock on NFS is `ENOLCK`, which is the lock service,
+/// not a mount option.
 fn lock_mount_advice(kind: &str) -> &'static str {
     match kind {
         "lustre" => "ask for it to be mounted with the `flock` option",
-        "nfs" | "nfs4" => "ask for it to be mounted without `nolock` and without `local_lock`",
+        "nfs" | "nfs4" => {
+            "ask the site to check that the lock service (`lockd`, `statd`) is running,              or to mount it with NFS version 4, which carries its own locks"
+        }
         _ => "ask the site how to enable file locks on it",
     }
 }
@@ -289,24 +301,29 @@ pub fn journal_for_filesystem(fs: Option<&NetworkFilesystem>) -> JournalMode {
 /// explain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqliteFailure {
-    /// `SQLITE_IOERR`, which covers the lock and unlock sub-codes.
-    Io,
+    /// A lock call the filesystem refused: the extended codes
+    /// `SQLITE_IOERR_LOCK`, `_RDLOCK`, `_UNLOCK` and
+    /// `_CHECKRESERVEDLOCK`, and nothing else.
+    ///
+    /// Not plain `SQLITE_IOERR`: SQLite answers a full quota, a stale
+    /// handle or a server that went away with `SQLITE_IOERR_WRITE`,
+    /// `_READ` or `_FSYNC`, which say nothing about locks.
+    LockRefused,
     /// `SQLITE_BUSY` or `SQLITE_LOCKED`.
     Busy,
-    /// Anything else.
+    /// Anything else, an I/O error on a read or a write included.
     Other,
 }
 
 /// Whether a failure is SQLite saying it could not lock the file.
 ///
-/// An I/O error is: a filesystem that serves no lock answers the lock call
-/// with one. Busy or locked is ordinary contention — two processes taking
-/// turns is what locks are for — unless the mount options say there is no
-/// lock to contend for, in which case it is the same failure by another
-/// code.
+/// A refused lock call is one. Busy or locked is ordinary contention — two
+/// processes taking turns is what locks are for — unless the mount options
+/// say there is no lock to contend for, in which case it is the same failure
+/// by another code.
 pub fn is_missing_lock_failure(fs: &NetworkFilesystem, failure: SqliteFailure) -> bool {
     match failure {
-        SqliteFailure::Io => true,
+        SqliteFailure::LockRefused => true,
         SqliteFailure::Busy => fs.lock_scope(LockKind::Fcntl) == LockScope::Absent,
         SqliteFailure::Other => false,
     }
@@ -389,8 +406,11 @@ fn canonical_existing(path: &Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn probe(path: &Path) -> Option<NetworkFilesystem> {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    parse_mountinfo(&mountinfo, path)
+    // Bytes, not a string: one mount point that is not UTF-8 would make
+    // `read_to_string` fail on the whole file and turn the detection off for
+    // every path, including the one we are asked about.
+    let mountinfo = std::fs::read("/proc/self/mountinfo").ok()?;
+    parse_mountinfo(&String::from_utf8_lossy(&mountinfo), path)
 }
 
 /// macOS has no `/proc`: `statfs` reports whether the mount is local, and
@@ -411,10 +431,9 @@ fn probe(path: &Path) -> Option<NetworkFilesystem> {
     if buf.f_flags & (libc::MNT_LOCAL as u32) != 0 {
         return None;
     }
+    // No name filter here: the flag has already said the mount is not local,
+    // and the names macOS uses are not the ones in NETWORK_FILESYSTEMS.
     let kind = c_array_to_string(&buf.f_fstypename)?.to_ascii_lowercase();
-    if !NETWORK_FILESYSTEMS.contains(&kind.as_str()) {
-        return None;
-    }
     Some(NetworkFilesystem {
         kind,
         mount_point: PathBuf::from(c_array_to_string(&buf.f_mntonname)?),
@@ -523,9 +542,12 @@ fn unescape_octal(field: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // `get` and not a slice: a backslash before a multi-byte character
+        // would cut it, and this function takes any text, not only what the
+        // kernel wrote.
         if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && let Ok(code) = u8::from_str_radix(&field[i + 1..i + 4], 8)
+            && let Some(digits) = field.get(i + 1..i + 4)
+            && let Ok(code) = u8::from_str_radix(digits, 8)
         {
             out.push(code);
             i += 4;
@@ -756,7 +778,7 @@ mod tests {
 
     #[test]
     fn the_lock_failure_message_names_the_filesystem_path_and_option() {
-        for (kind, option) in [("lustre", "flock"), ("nfs4", "local_lock")] {
+        for (kind, option) in [("lustre", "flock"), ("nfs4", "lockd")] {
             let fs = NetworkFilesystem {
                 kind: kind.into(),
                 mount_point: PathBuf::from("/scratch"),
@@ -771,6 +793,39 @@ mod tests {
             assert!(msg.contains("/scratch/p/.oxymake/state.db"), "{msg}");
             assert!(msg.contains(option), "{msg}");
         }
+    }
+
+    #[test]
+    fn an_escape_that_cuts_a_character_does_not_panic() {
+        // The kernel escapes every backslash, so this cannot come from
+        // `/proc`; the function is public and takes any text.
+        assert_eq!(unescape_octal("/mnt/\\abé"), "/mnt/\\abé");
+        assert_eq!(unescape_octal("/mnt/é\\"), "/mnt/é\\");
+        assert_eq!(unescape_octal("/mnt/a\\04"), "/mnt/a\\04");
+        // A real escape still works, and a multi-byte name survives.
+        assert_eq!(unescape_octal("/mnt/é\\040b"), "/mnt/é b");
+    }
+
+    #[test]
+    fn only_a_refused_lock_counts_as_a_missing_lock() {
+        let fs = NetworkFilesystem {
+            kind: "lustre".into(),
+            mount_point: PathBuf::from("/scratch"),
+            options: vec!["flock".into()],
+        };
+        assert!(is_missing_lock_failure(&fs, SqliteFailure::LockRefused));
+        // A full quota or a server that went away is an I/O error too, and
+        // must not send the operator to ask for a mount option.
+        assert!(!is_missing_lock_failure(&fs, SqliteFailure::Other));
+        // Busy on a mount that serves locks is ordinary contention.
+        assert!(!is_missing_lock_failure(&fs, SqliteFailure::Busy));
+
+        let lockless = NetworkFilesystem {
+            options: Vec::new(),
+            ..fs.clone()
+        };
+        assert_eq!(lockless.lock_scope(LockKind::Fcntl), LockScope::Absent);
+        assert!(is_missing_lock_failure(&lockless, SqliteFailure::Busy));
     }
 
     #[test]

@@ -94,9 +94,6 @@ impl CacheHitStatus {
 /// any existing `manifest.json` is migrated automatically.
 pub struct CacheStore {
     conn: Connection,
-    /// The journal the database is actually on; a conversion out of WAL
-    /// that another process blocked leaves it in WAL.
-    journal_mode: JournalMode,
     /// Kept for legacy migration detection.
     cache_dir: PathBuf,
     /// How output files are validated against cache entries.
@@ -153,16 +150,26 @@ fn set_journal_mode(
 }
 
 /// How `err` reads to the filesystem layer.
+///
+/// Only the four extended codes SQLite reserves for a refused lock call say
+/// that the filesystem serves no lock; plain `SQLITE_IOERR` covers a full
+/// quota, a stale handle and a server that went away, which a mount option
+/// would not cure.
 fn failure_kind(err: &rusqlite::Error) -> SqliteFailure {
     let rusqlite::Error::SqliteFailure(err, _) = err else {
         return SqliteFailure::Other;
     };
-    match err.code {
-        rusqlite::ErrorCode::SystemIoFailure => SqliteFailure::Io,
-        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
-            SqliteFailure::Busy
-        }
-        _ => SqliteFailure::Other,
+    match err.extended_code {
+        rusqlite::ffi::SQLITE_IOERR_LOCK
+        | rusqlite::ffi::SQLITE_IOERR_RDLOCK
+        | rusqlite::ffi::SQLITE_IOERR_UNLOCK
+        | rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK => SqliteFailure::LockRefused,
+        _ => match err.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                SqliteFailure::Busy
+            }
+            _ => SqliteFailure::Other,
+        },
     }
 }
 
@@ -251,10 +258,8 @@ impl CacheStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|e| CacheError::Manifest(format!("sqlite read-only open: {e}")))?;
-        let journal_mode = current_journal_mode(&conn).unwrap_or(JournalMode::Wal);
         Ok(Self {
             conn,
-            journal_mode,
             cache_dir,
             validation,
             input_memo: HashMap::new(),
@@ -269,10 +274,9 @@ impl CacheStore {
 
         // WAL shares memory between the processes that open the database,
         // which a network filesystem does not provide between hosts, so a
-        // cache on one takes the rollback journal instead.
-        let fs = ox_core::filesystem::network_filesystem(&db_path);
-        let wanted = ox_core::filesystem::journal_override()?
-            .unwrap_or_else(|| ox_core::filesystem::journal_for_filesystem(fs.as_ref()));
+        // cache on one takes the rollback journal instead. One function
+        // answers for both databases; `OX_SQLITE_JOURNAL` decides instead.
+        let (wanted, fs) = ox_core::filesystem::journal_for_path(&db_path)?;
 
         let mut conn = Connection::open(&db_path)
             .map_err(|e| sqlite_error("sqlite open", e, &db_path, fs.as_ref()))?;
@@ -284,7 +288,7 @@ impl CacheStore {
         conn.busy_timeout(std::time::Duration::from_secs(30))
             .map_err(|e| sqlite_error("sqlite busy_timeout", e, &db_path, fs.as_ref()))?;
 
-        let journal_mode = set_journal_mode(&conn, wanted, &db_path, fs.as_ref())?;
+        set_journal_mode(&conn, wanted, &db_path, fs.as_ref())?;
         if let Some(fs) = fs.as_ref() {
             // Locks that stop at the node keep two processes of this host
             // apart and nothing else, so only one host may use the project.
@@ -337,22 +341,12 @@ impl CacheStore {
 
         let mut store = Self {
             conn,
-            journal_mode,
             cache_dir,
             validation,
             input_memo: HashMap::new(),
         };
         store.migrate_json_if_needed()?;
         Ok(store)
-    }
-
-    /// The journal this connection is on.
-    ///
-    /// Not always the one the filesystem asks for: a conversion out of WAL
-    /// that another process blocked leaves the database in WAL until the
-    /// next opening.
-    pub fn journal_mode(&self) -> JournalMode {
-        self.journal_mode
     }
 
     /// Migrate a legacy `manifest.json` into SQLite if it exists.
@@ -1281,6 +1275,55 @@ impl CacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network filesystem that serves locks, for the classification tests.
+    fn lustre_with_flock() -> ox_core::filesystem::NetworkFilesystem {
+        ox_core::filesystem::NetworkFilesystem {
+            kind: "lustre".into(),
+            mount_point: std::path::PathBuf::from("/scratch"),
+            options: vec!["rw".into(), "flock".into()],
+        }
+    }
+
+    fn sqlite_failure(result_code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(result_code),
+            Some("disk I/O error".into()),
+        )
+    }
+
+    #[test]
+    fn a_refused_lock_names_the_filesystem_and_a_write_error_does_not() {
+        let fs = lustre_with_flock();
+        let path = std::path::Path::new("/scratch/p/.oxymake/state.db");
+
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_RDLOCK,
+            rusqlite::ffi::SQLITE_IOERR_LOCK,
+            rusqlite::ffi::SQLITE_IOERR_UNLOCK,
+            rusqlite::ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
+        ] {
+            let classified = sqlite_error("sqlite open", sqlite_failure(code), path, Some(&fs));
+            assert!(
+                matches!(classified, CacheError::NoFileLocks { .. }),
+                "{code:#x} must read as a refused lock, got {classified:?}"
+            );
+        }
+
+        // A full quota, a stale handle or a server that went away is an I/O
+        // error too, and a mount option would not cure it.
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_READ,
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+        ] {
+            let classified = sqlite_error("sqlite open", sqlite_failure(code), path, Some(&fs));
+            assert!(
+                matches!(classified, CacheError::Manifest(_)),
+                "{code:#x} must stay the plain error, got {classified:?}"
+            );
+        }
+    }
 
     /// Deterministic valid ContentHash from a test label (64 hex chars).
     fn ch(label: &str) -> ContentHash {
