@@ -1855,7 +1855,7 @@ shell = "cat in.txt > b.txt"
     for job in ["a", "b"] {
         let script = fs::read_to_string(fake.job_dir(job).join("job.sh")).unwrap();
         assert!(
-            script.contains("uv run --offline --with-requirements"),
+            script.contains("uv run --no-sync --offline --with-requirements"),
             "{job}: {script}"
         );
         assert!(!script.contains("uv pip install"), "{job}: {script}");
@@ -1882,7 +1882,12 @@ shell = "printf '%s' \"$CONDA_DEFAULT_ENV\" > a.txt"
     // activation script does.
     fake.recording_stub(
         "conda",
-        "if [ \"$1\" = shell.bash ]; then\n           printf 'conda() { export CONDA_DEFAULT_ENV=\"$2${NOT_SET_ANYWHERE}\"; }\\n'\n         fi\nexit 0\n",
+        concat!(
+            "if [ \"$1\" = shell.bash ]; then\n",
+            "printf 'conda() { export CONDA_DEFAULT_ENV=\"$2${NOT_SET_ANYWHERE}\"; }\\n'\n",
+            "fi\n",
+            "exit 0\n",
+        ),
     );
     fake.flag("auto_run", true);
     let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
