@@ -224,6 +224,27 @@ fn absent_outcome<T>(end: Option<T>, ran: bool, is_task: bool, cli: bool) -> Abs
     }
 }
 
+/// What to say when SLURM accepted a submission that could not be recorded.
+///
+/// A job `state.db` does not know can neither be cancelled nor adopted by the
+/// next run, so the message names what SLURM holds as one `sbatch` left it,
+/// and the single `scancel` that takes it back: for an array, the array
+/// itself and not its tasks one by one (#75).
+fn unrecorded(unit: &job_array::Unit, submitted: &SubmissionId, failure: &str) -> SlurmError {
+    let what = if unit.is_array() {
+        format!(
+            "the {} jobs of rule '{}' as array {submitted}",
+            unit.tasks.len(),
+            unit.rule
+        )
+    } else {
+        format!("{} as job {submitted}", unit.tasks[0].job)
+    };
+    SlurmError::SubmitFailed(format!(
+        "SLURM accepted {what}, which could not be recorded: {failure}; cancel it with 'scancel {submitted}'"
+    ))
+}
+
 /// What `sbatch` said of an array it refused, and what to do about it.
 ///
 /// Every task counts as a job against the limits a site sets on how many one
@@ -1132,20 +1153,7 @@ impl Executor for SlurmExecutor {
                         log_path: job_staging.join(job_script::log_name(slurm_job_id)),
                     })
                     .collect();
-                on_submitted(&submissions).map_err(|e| {
-                    let what = if unit.is_array() {
-                        format!(
-                            "the {} tasks of rule '{}' as array {submitted}",
-                            unit.tasks.len(),
-                            unit.rule
-                        )
-                    } else {
-                        format!("{} as job {submitted}", unit.tasks[0].job)
-                    };
-                    SlurmError::SubmitFailed(format!(
-                        "SLURM accepted {what}, which could not be recorded: {e}; cancel it with 'scancel {submitted}'"
-                    ))
-                })?;
+                on_submitted(&submissions).map_err(|e| unrecorded(unit, &submitted, &e))?;
             }
 
             for ((task, slurm_job_id), (_, script_path, _)) in
@@ -1257,6 +1265,45 @@ fn record_to_job_result(
 
 #[cfg(test)]
 mod tests {
+    /// A submission SLURM accepted that `state.db` could not record: the
+    /// message names what one `sbatch` left behind, and the single `scancel`
+    /// that takes it back — for an array, the array and not its tasks (#75).
+    #[test]
+    fn a_submission_that_could_not_be_recorded_names_one_scancel() {
+        use super::{SubmissionId, unrecorded};
+        use crate::job_array::{Task, Unit};
+        use ox_core::model::{JobId, RuleName};
+
+        let unit = Unit {
+            rule: RuleName::from("sweep"),
+            tasks: (0..3)
+                .map(|index| Task {
+                    job: JobId::from(format!("sweep-{index}").as_str()),
+                    index,
+                })
+                .collect(),
+            after: Vec::new(),
+            corresponds_to: None,
+        };
+        let said = unrecorded(&unit, &SubmissionId::of_job(36), "database is locked").to_string();
+        assert!(
+            said.contains("the 3 jobs of rule 'sweep' as array 36"),
+            "{said}"
+        );
+        assert!(said.contains("scancel 36"), "{said}");
+        assert!(
+            !said.contains("36_"),
+            "one scancel, not one per task: {said}"
+        );
+
+        let alone = Unit {
+            tasks: vec![unit.tasks[0].clone()],
+            ..unit
+        };
+        let said = unrecorded(&alone, &SubmissionId::of_job(36), "database is locked").to_string();
+        assert!(said.contains("sweep-0 as job 36"), "{said}");
+    }
+
     /// A job SLURM no longer answers for: its own end record settles it
     /// whatever the interface, and without one only the CLI declares it lost
     /// — through `slurmrestd` a job just accepted may not show yet (#70).

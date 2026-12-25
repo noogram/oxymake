@@ -233,7 +233,8 @@ impl Fake {
         }
     }
 
-    /// Accept no more than `jobs` submissions in all.
+    /// Accept no more than `jobs` jobs in all, every task of an array
+    /// counting as one.
     fn submission_limit(&self, jobs: usize) {
         self.write("slurm/limit", &jobs.to_string());
     }
@@ -540,10 +541,6 @@ if [ -e "$F/down" ]; then
     echo "sbatch: error: Batch job submission failed: Unable to contact slurm controller" >&2
     exit 1
 fi
-if [ -e "$F/limit" ] && [ "$(ls "$F/jobs" | wc -l)" -ge "$(cat "$F/limit")" ]; then
-    echo "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy" >&2
-    exit 1
-fi
 # Hold the submission open until the test releases it, so a second `ox` can
 # start while this one is between its first sbatch and its last. Bounded: a
 # killed `ox` must not leave this script spinning for ever.
@@ -560,6 +557,19 @@ array=$(sed -n 's/^#SBATCH --array=//p' "$script" | head -1)
 array=${array#\"}
 array=${array%\"}
 array=${array%\%*}
+# Every task of an array counts as a job against what the site takes at once,
+# so an array over the limit is refused whole.
+if [ -e "$F/limit" ]; then
+    tasks=1
+    if [ -n "$array" ]; then
+        IFS=',' read -ra COUNT <<< "$array"
+        tasks=${#COUNT[@]}
+    fi
+    if [ $(( $(ls "$F/jobs" | wc -l) + tasks )) -gt "$(cat "$F/limit")" ]; then
+        echo "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy" >&2
+        exit 1
+    fi
+fi
 out=$(sed -n 's/^#SBATCH --output=//p' "$script" | head -1)
 out=${out#\"}
 out=${out%\"}
@@ -4005,6 +4015,13 @@ fn an_array_cancelled_before_it_started_is_read_as_cancelled() {
         assert_eq!(statuses[job], "cancelled", "{job}: {status}");
     }
     assert_eq!(status["jobs"]["cancelled"], 3, "{status}");
+    // Read from the row accounting holds for the range, which only a question
+    // about the array, with `--array`, ever returns.
+    let asked = fake.calls("sacct");
+    assert!(
+        asked.iter().any(|call| call.contains("--array")),
+        "the array itself must be asked about: {asked:?}"
+    );
 }
 
 /// A sweep the site will not take at once: every task of an array counts as a
@@ -4013,8 +4030,8 @@ fn an_array_cancelled_before_it_started_is_read_as_cancelled() {
 #[test]
 fn an_array_the_site_refuses_says_that_each_task_counts() {
     let fake = sweep_project(SWEEP, &["a", "b", "c"]);
-    // The site takes no further job: every task of the array counts as one.
-    fs::write(fake.at("slurm/limit"), "0").unwrap();
+    // Two jobs is what the site takes at once; the sweep is an array of three.
+    fake.submission_limit(2);
     let output = run_sweep(&fake, &["a", "b", "c"], &[]);
     assert!(!output.status.success(), "{}", stderr(&output));
     let message = stderr(&output);
@@ -4023,6 +4040,21 @@ fn an_array_the_site_refuses_says_that_each_task_counts() {
         "{message}"
     );
     assert!(message.contains("enabled = false"), "{message}");
+    assert!(fake.submissions().is_empty(), "{:?}", fake.submissions());
+
+    // What that setting does: one `sbatch` per job fills what the site takes,
+    // and the run that follows submits the rest (#68).
+    fake.write(
+        "Oxymakefile.toml",
+        &sweep_workflow(
+            &["a", "b", "c"],
+            "[executor.slurm.job_array]\nenabled = false\n",
+            SWEEP,
+        ),
+    );
+    let again = run_sweep(&fake, &["a", "b", "c"], &[]);
+    assert!(!again.status.success(), "{}", stderr(&again));
+    assert_eq!(fake.submissions().len(), 2, "{:?}", fake.submissions());
 }
 
 /// `[executor.slurm.job_array] enabled = false` keeps one `sbatch` per job.
