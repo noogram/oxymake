@@ -114,7 +114,28 @@ pub struct SlurmExecutorToml {
     /// Shortest time, in seconds, between two questions one `ox` process asks
     /// SLURM about the jobs of a run.
     pub poll_interval: Option<u64>,
+    /// `[executor.slurm.job_array]`.
+    pub job_array: Option<SlurmJobArrayToml>,
 }
+
+/// `[executor.slurm.job_array]`: how a sweep of one rule reaches SLURM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlurmJobArrayToml {
+    /// Whether the instances of one rule are submitted as one job array.
+    /// Absent is on.
+    pub enabled: Option<bool>,
+    /// How many tasks of one array may run at once (`--array=0-N%max`).
+    pub max_concurrent: Option<u32>,
+}
+
+/// The `[executor.slurm]` keys the guide once documented and the executor
+/// never read, with what replaces each. A workflow in format 1 is warned
+/// about them; format 2 refuses them by name.
+pub(crate) const REPLACED_SLURM_KEYS: [(&str, &str); 3] = [
+    ("max_submit", "job_array.max_concurrent"),
+    ("poll_interval_min", "poll_interval"),
+    ("poll_interval_max", "poll_interval"),
+];
 
 /// A named profile — a bundle of CLI-equivalent flag overrides.
 ///
@@ -244,6 +265,18 @@ struct RawSlurmExecutor {
     #[serde(default)]
     omit_flags: Vec<String>,
     poll_interval: Option<toml::Value>,
+    job_array: Option<RawJobArray>,
+    // Read only to say what replaces them; see `REPLACED_SLURM_KEYS`.
+    max_submit: Option<toml::Value>,
+    poll_interval_min: Option<toml::Value>,
+    poll_interval_max: Option<toml::Value>,
+}
+
+/// A raw `[executor.slurm.job_array]` as it appears in TOML.
+#[derive(Debug, Deserialize)]
+struct RawJobArray {
+    enabled: Option<bool>,
+    max_concurrent: Option<toml::Value>,
 }
 
 /// A raw profile as it appears in TOML.
@@ -489,7 +522,7 @@ fn parse_workflow_inner(
         .collect();
 
     let profiles = parse_profiles(raw.profile);
-    let executor_config = parse_executor_config(raw.executor)?;
+    let (executor_config, replaced_keys) = parse_executor_config(raw.executor)?;
 
     let includes: Vec<PathBuf> = raw
         .include
@@ -583,6 +616,20 @@ fn parse_workflow_inner(
                 "{}: format_version = 1: {} ignored; resource classes require format_version = 2 in this file",
                 file_path.display(),
                 ignored.join(", ")
+            );
+            tracing::warn!("{warning}");
+            warnings.push(warning);
+        }
+        // Keys the guide once documented and the executor never read. They
+        // were ignored in silence; now they say what replaces them.
+        for key in &replaced_keys {
+            let (_, replacement) = REPLACED_SLURM_KEYS
+                .iter()
+                .find(|(name, _)| name == key)
+                .expect("a replaced key has a replacement");
+            let warning = format!(
+                "{}: [executor.slurm] {key} is not read; use {replacement} instead",
+                file_path.display()
             );
             tracing::warn!("{warning}");
             warnings.push(warning);
@@ -799,16 +846,30 @@ fn resolve_resource_classes(workflow: &mut Workflow) -> Result<(), ParseError> {
 // Config parsing
 // ---------------------------------------------------------------------------
 
-fn parse_executor_config(raw: Option<RawExecutorTable>) -> Result<ExecutorConfig, ParseError> {
+/// The executor configuration, and the keys of `REPLACED_SLURM_KEYS` the
+/// file holds: the caller says what replaces them.
+fn parse_executor_config(
+    raw: Option<RawExecutorTable>,
+) -> Result<(ExecutorConfig, Vec<&'static str>), ParseError> {
     let raw = match raw {
         Some(r) => r,
-        None => return Ok(ExecutorConfig::default()),
+        None => return Ok((ExecutorConfig::default(), Vec::new())),
     };
+    let mut replaced = Vec::new();
     let slurm = match raw.slurm {
         None => None,
         Some(rs) => {
             for entry in &rs.omit_flags {
                 validate_omit_flag(entry)?;
+            }
+            for (key, present) in [
+                ("max_submit", rs.max_submit.is_some()),
+                ("poll_interval_min", rs.poll_interval_min.is_some()),
+                ("poll_interval_max", rs.poll_interval_max.is_some()),
+            ] {
+                if present {
+                    replaced.push(key);
+                }
             }
             Some(SlurmExecutorToml {
                 mode: rs.mode,
@@ -821,10 +882,39 @@ fn parse_executor_config(raw: Option<RawExecutorTable>) -> Result<ExecutorConfig
                 extra_flags: rs.extra_flags,
                 omit_flags: rs.omit_flags,
                 poll_interval: parse_poll_interval(rs.poll_interval)?,
+                job_array: parse_job_array(rs.job_array)?,
             })
         }
     };
-    Ok(ExecutorConfig { slurm })
+    Ok((ExecutorConfig { slurm }, replaced))
+}
+
+/// `max_concurrent` is a whole number of tasks, at least one: a cap of none
+/// would let no task of the array run at all.
+fn parse_job_array(raw: Option<RawJobArray>) -> Result<Option<SlurmJobArrayToml>, ParseError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| ParseError::InvalidField {
+        field: "executor.slurm.job_array.max_concurrent".into(),
+        reason,
+    };
+    let max_concurrent = match raw.max_concurrent {
+        None => None,
+        Some(value) => {
+            let tasks = value
+                .as_integer()
+                .ok_or_else(|| invalid(format!("expected a whole number of tasks, got {value}")))?;
+            match u32::try_from(tasks) {
+                Ok(tasks) if tasks >= 1 => Some(tasks),
+                _ => return Err(invalid(format!("expected at least 1 task, got {tasks}"))),
+            }
+        }
+    };
+    Ok(Some(SlurmJobArrayToml {
+        enabled: raw.enabled,
+        max_concurrent,
+    }))
 }
 
 /// A day. Beyond it the backoff ceiling and the deadlines computed from it
@@ -2630,6 +2720,7 @@ poll_interval = 15
                 extra_flags: vec!["--exclusive".into(), "--gres=gpu:1".into()],
                 omit_flags: vec!["--mem".into(), "--mem-per-cpu".into()],
                 poll_interval: Some(15),
+                job_array: None,
             })
         );
     }
@@ -2684,6 +2775,93 @@ poll_interval = 15
             parse_workflow(toml, Path::new("test.toml")).is_ok(),
             "a long option name alone is accepted"
         );
+    }
+
+    /// `[executor.slurm.job_array]`: whether a sweep of one rule becomes one
+    /// job array, and how many of its tasks may run at once (#75).
+    #[test]
+    fn a_job_array_is_on_by_default_and_may_cap_its_tasks() {
+        let toml = "[executor.slurm.job_array]\nenabled = false\nmax_concurrent = 4\n";
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(
+            wf.executor_config.slurm.unwrap().job_array,
+            Some(SlurmJobArrayToml {
+                enabled: Some(false),
+                max_concurrent: Some(4),
+            })
+        );
+        // Neither key is required, and the table may be left out whole.
+        let toml = "[executor.slurm.job_array]\n";
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(
+            wf.executor_config.slurm.unwrap().job_array,
+            Some(SlurmJobArrayToml {
+                enabled: None,
+                max_concurrent: None,
+            })
+        );
+    }
+
+    /// `max_concurrent` is a whole number of tasks, at least one. Anything
+    /// else is a mistake the operator must see when the file is read (#75).
+    #[test]
+    fn the_cap_on_an_array_is_a_whole_number_of_tasks() {
+        for entry in ["0", "-1", "1.5", "\"4\"", "true"] {
+            let toml = format!("[executor.slurm.job_array]\nmax_concurrent = {entry}\n");
+            let error = parse_workflow(&toml, Path::new("test.toml"))
+                .expect_err(&format!("{entry} was accepted"))
+                .to_string();
+            assert!(error.contains("max_concurrent"), "{entry}: {error}");
+        }
+        let toml = "[executor.slurm.job_array]\nmax_concurrent = 1\n";
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(
+            wf.executor_config
+                .slurm
+                .unwrap()
+                .job_array
+                .unwrap()
+                .max_concurrent,
+            Some(1)
+        );
+    }
+
+    /// In format 2 the same keys are refused, by the name of what replaces
+    /// them rather than as unknown ones (#75).
+    #[test]
+    fn a_key_that_is_not_read_is_refused_by_the_name_of_its_replacement() {
+        for (key, replacement) in REPLACED_SLURM_KEYS {
+            let toml = format!(
+                "format_version = \"2\"\nox_version = \">=0.7.0\"\n\n[executor.slurm]\n{key} = 4\n"
+            );
+            let error = parse_workflow(&toml, Path::new("test.toml"))
+                .expect_err(&format!("{key} was accepted"))
+                .to_string();
+            assert!(error.contains(key), "{key}: {error}");
+            assert!(error.contains(replacement), "{key}: {error}");
+        }
+        // The table that replaces `max_submit` is itself a key of the schema.
+        let toml = "format_version = \"2\"\nox_version = \">=0.7.0\"\n\n                    [executor.slurm.job_array]\nenabled = true\nmax_concurrent = 2\n";
+        assert!(parse_workflow(toml, Path::new("test.toml")).is_ok());
+    }
+
+    /// The keys the guide documented and the executor never read say what
+    /// replaces them. In format 1 that is a warning, and the value is still
+    /// ignored (#75).
+    #[test]
+    fn a_key_that_is_not_read_warns_and_names_its_replacement() {
+        let toml =
+            "[executor.slurm]\nmax_submit = 4\npoll_interval_min = 2\npoll_interval_max = 9\n";
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        let said = wf.warnings.join("\n");
+        for (key, replacement) in REPLACED_SLURM_KEYS {
+            assert!(said.contains(key), "{key}: {said}");
+            assert!(said.contains(replacement), "{key}: {said}");
+        }
+        // None of them reaches the executor.
+        let slurm = wf.executor_config.slurm.unwrap();
+        assert_eq!(slurm.poll_interval, None);
+        assert_eq!(slurm.job_array, None);
     }
 
     #[test]
