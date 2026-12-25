@@ -63,6 +63,22 @@ fn is_image_uri(image: &str) -> bool {
     image.contains("://")
 }
 
+/// `--project <parent>` for a preparation command, as [`uv_project`] gives it
+/// to a shell command.
+fn project_argv(project: Option<&String>) -> Vec<String> {
+    project
+        .map(Path::new)
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| {
+            vec![
+                "--project".to_string(),
+                parent.to_string_lossy().into_owned(),
+            ]
+        })
+        .unwrap_or_default()
+}
+
 /// uv looks for a project from the working directory upwards, so a project
 /// file in a sub-directory is not found and the command runs outside it. When
 /// the rule names one, the directory is passed; the working directory is
@@ -373,19 +389,23 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
         EnvSpec::Uv {
             project,
             requirements: Some(req),
-        } => Preparation {
-            paths: project.iter().chain([req]).cloned().collect(),
+        } => {
             // Resolved and downloaded into uv's cache, where the job finds it
-            // again with `--offline --with-requirements`.
-            steps: vec![PrepareStep::new(&[
-                "uv",
-                "run",
-                "--with-requirements",
-                req,
-                "--",
-                "true",
-            ])],
-        },
+            // again with `--offline --with-requirements`, and the project is
+            // named here as it is in the command.
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            argv.extend(project_argv(project.as_ref()));
+            argv.extend([
+                "--with-requirements".to_string(),
+                req.clone(),
+                "--".to_string(),
+                "true".to_string(),
+            ]);
+            Preparation {
+                paths: project.iter().chain([req]).cloned().collect(),
+                steps: vec![PrepareStep { argv }],
+            }
+        }
         EnvSpec::Uv {
             project,
             requirements: None,
@@ -396,15 +416,7 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
             // `uv run -- true` is what the local executor does before a
             // command, and it leaves the environment as the rule found it.
             let mut argv = vec!["uv".to_string(), "run".to_string()];
-            if let Some(parent) = project
-                .as_ref()
-                .map(Path::new)
-                .and_then(Path::parent)
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                argv.push("--project".into());
-                argv.push(parent.to_string_lossy().into_owned());
-            }
+            argv.extend(project_argv(project.as_ref()));
             argv.push("--".into());
             argv.push("true".into());
             Preparation {
@@ -526,6 +538,14 @@ mod tests {
         assert_eq!(
             preparation(&env).unwrap().steps[0].display(),
             "uv run --project env -- true"
+        );
+        // A requirements file beside that project names it too.
+        assert_eq!(
+            preparation(&uv(Some("env/pyproject.toml"), Some("env/req.txt")))
+                .unwrap()
+                .steps[0]
+                .display(),
+            "uv run --project env --with-requirements env/req.txt -- true"
         );
         // A project file in the working directory is not named, as before.
         assert_eq!(
