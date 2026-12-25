@@ -454,31 +454,35 @@ fn parse_alloc_tres(s: &str) -> AllocatedResources {
     if s.is_empty() {
         return AllocatedResources::default();
     }
-    let mut allocated = AllocatedResources {
-        gpus: Some(0),
-        ..AllocatedResources::default()
-    };
+    let mut allocated = AllocatedResources::default();
     // `gres/gpu=N` is the total and `gres/gpu:<type>=N` the same GPUs by
-    // type, so a site that prints both must not count them twice. Sites that
-    // print only the typed form need their types summed.
-    let mut typed_gpus = 0;
-    let mut total_gpus = None;
+    // type, so a site that prints both must not count them twice; a site that
+    // prints only types has its types summed. No `gres/gpu` key at all is a
+    // job allocated none, which is known and zero, while a count that cannot
+    // be read leaves the figure unknown.
+    let (mut total_seen, mut total) = (false, None);
+    let (mut typed_seen, mut typed) = (false, Some(0));
     for item in s.split(',') {
         let Some((key, value)) = item.split_once('=') else {
             continue;
         };
-        let Ok(count) = value.trim().parse::<u64>() else {
-            continue;
-        };
+        let count = value.trim().parse::<u64>().ok();
         match key.trim() {
-            "cpu" => allocated.cpus = Some(count),
-            "billing" => allocated.billing = Some(count),
-            "gres/gpu" => total_gpus = Some(count),
-            typed if typed.starts_with("gres/gpu:") => typed_gpus += count,
+            "cpu" => allocated.cpus = count,
+            "billing" => allocated.billing = count,
+            "gres/gpu" => (total_seen, total) = (true, count),
+            typed_key if typed_key.starts_with("gres/gpu:") => {
+                typed_seen = true;
+                typed = typed.zip(count).map(|(sum, count)| sum + count);
+            }
             _ => {}
         }
     }
-    allocated.gpus = Some(total_gpus.unwrap_or(typed_gpus));
+    allocated.gpus = match (total_seen, typed_seen) {
+        (true, _) => total,
+        (false, true) => typed,
+        (false, false) => Some(0),
+    };
     allocated
 }
 
@@ -592,9 +596,25 @@ mod tests {
     /// typed and untyped `gres/gpu` of one job are one GPU, not two.
     #[test]
     fn allocation_rows_of_a_real_site_give_cpu_time_and_resources() {
-        let records = parse_sacct(
-            "2188713|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:17.101|             billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1\n             2188713.batch|COMPLETED|0:0|3092K|00:00:29|r1i2n5|1798093021|1798093050|00:17.101|             cpu=24,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1\n             2188713.extern|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:00:00|             billing=1,cpu=24,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1\n             331472|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00.112|             billing=1,cpu=2,energy=19593,mem=4000M,node=1\n             331472.batch|COMPLETED|0:0|3980K|00:01:03|r2i0n1|1798180000|1798180063|00:00.112|             cpu=2,mem=4000M,node=1\n             331472.extern|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00:00|             billing=1,cpu=2,mem=4000M,node=1",
-        );
+        let gpu = "billing=1,cpu=24,energy=12552,gres/gpu:h100=1,gres/gpu=1,mem=60000M,node=1";
+        let core = "billing=1,cpu=2,energy=19593,mem=4000M,node=1";
+        let rows = [
+            format!("2188713|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:17.101|{gpu}"),
+            format!(
+                "2188713.batch|COMPLETED|0:0|3092K|00:00:29|r1i2n5|1798093021|1798093050|00:17.101|{gpu}"
+            ),
+            format!(
+                "2188713.extern|COMPLETED|0:0||00:00:29|r1i2n5|1798093021|1798093050|00:00:00|{gpu}"
+            ),
+            format!("331472|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00.112|{core}"),
+            format!(
+                "331472.batch|COMPLETED|0:0|3980K|00:01:03|r2i0n1|1798180000|1798180063|00:00.112|{core}"
+            ),
+            format!(
+                "331472.extern|COMPLETED|0:0||00:01:03|r2i0n1|1798180000|1798180063|00:00:00|{core}"
+            ),
+        ];
+        let records = parse_sacct(&rows.join("\n"));
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].cpu_time, Some(Duration::from_millis(17_101)));
         assert_eq!(
@@ -656,12 +676,17 @@ mod tests {
                 billing: None,
             }
         );
-        // A key with no count says nothing about that resource.
+        // A count that cannot be read says nothing about that resource:
+        // unknown, not zero.
         assert_eq!(
             parse_alloc_tres("cpu=,gres/gpu=x,node=1"),
+            AllocatedResources::default()
+        );
+        assert_eq!(
+            parse_alloc_tres("cpu=4,gres/gpu:a100=2,gres/gpu:v100=x,node=1"),
             AllocatedResources {
-                cpus: None,
-                gpus: Some(0),
+                cpus: Some(4),
+                gpus: None,
                 billing: None,
             }
         );

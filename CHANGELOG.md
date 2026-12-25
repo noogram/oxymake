@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ox history` says how many GPU and CPU hours a run used.** `sacct` is now
+  asked for `AllocTRES` and `TotalCPU`, so each SLURM job records the CPUs, the
+  GPUs and the site's billing unit it was allocated, and how long it held them.
+  `ox history --json` reports `cpu_hours`, `gpu_hours`, `billing_hours` and
+  `hours_unknown` for a run, `ox history --run-id ID --json` the same three
+  hours for each job, and the text output adds one `used:` line under a run
+  that has any. A figure the source does not report is `null`, never zero, and
+  a site's own accounting remains the reference: CPU hours follow the unit the
+  site counts in, threads on a site with simultaneous multithreading and cores
+  elsewhere. Jobs a time limit or a cancellation stopped count their hours like
+  any other, and `ox status` now reads the accounting of a job `ox cancel`
+  stopped, which fills in the node it ran on as well (#74).
+
 ### Breaking changes
 
 - **A rule's resources now override `[executor.slurm] extra_flags`.**

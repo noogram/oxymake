@@ -83,7 +83,7 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                     })
                 })
                 .collect();
-            let usage = db.run_usage(&run.id).unwrap_or_default();
+            let usage = db.run_usage(&run.id)?;
             let obj = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "run_id": run.id,
@@ -141,7 +141,7 @@ fn list_runs(db: &ox_state::db::StateDb, json: bool, theme: &ox_render::Theme) -
                 note
             );
 
-            if let Some(line) = used_line(&db.run_usage(&run.id).unwrap_or_default()) {
+            if let Some(line) = used_line(&db.run_usage(&run.id)?) {
                 println!("  {line}");
             }
 
@@ -260,7 +260,7 @@ fn show_run_detail(
                 exit_styled
             );
         }
-        if let Some(line) = used_line(&db.run_usage(run_id).unwrap_or_default()) {
+        if let Some(line) = used_line(&db.run_usage(run_id)?) {
             println!();
             println!("  {line}");
         }
@@ -283,10 +283,21 @@ fn hours(resources: Option<u64>, alloc_ms: Option<u64>) -> Option<f64> {
     Some(resources? as f64 * alloc_ms? as f64 / MS_PER_HOUR)
 }
 
-/// At most one decimal, with a trailing `.0` dropped.
+/// Two significant digits below one hour, one decimal below a hundred, whole
+/// hours above: a minute on two threads is 0.033 h, and printing it as 0 would
+/// say a small run used nothing.
 fn format_hours(hours: f64) -> String {
-    let text = format!("{hours:.1}");
-    text.strip_suffix(".0").unwrap_or(&text).to_string()
+    if hours >= 100.0 {
+        format!("{hours:.0}")
+    } else if hours >= 1.0 {
+        format!("{hours:.1}")
+    } else if hours > 0.0 {
+        // The first significant digit sits at the first non-zero decimal.
+        let decimals = ((-hours.log10().floor()) as usize + 1).min(9);
+        format!("{hours:.decimals$}")
+    } else {
+        "0".to_string()
+    }
 }
 
 /// What a run used, for a reader: `used: 12.4 GPU h, 298 CPU h (site count:

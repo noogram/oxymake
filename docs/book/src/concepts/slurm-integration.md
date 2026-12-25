@@ -1184,6 +1184,53 @@ persistence; verification on a live cluster remains with a cluster operator
 ([#69](https://github.com/noogram/oxymake/issues/69)).
 
 
+## Allocated hours in run history
+
+A compute centre bills in GPU hours and CPU hours, so history records what
+SLURM allocated to each job and how long the allocation was held. `sacct` is
+asked for `AllocTRES` and `TotalCPU` beside the columns above, and the
+allocation row gives three figures per job:
+
+| Figure | Source | Meaning |
+|---|---|---|
+| `gpu_hours` | `gres/gpu` | GPUs of every type together, times the elapsed time |
+| `cpu_hours` | `cpu` | CPUs **in the unit the site counts**, times the elapsed time |
+| `billing_hours` | `billing` | the site's own charging unit, times the elapsed time |
+
+`cpu` counts hardware threads on a site with simultaneous multithreading and
+cores on a site without: one core with `--hint=nomultithread` appears as
+`cpu=2` on a site whose nodes have two threads per core. OxyMake cannot know a
+site's ratio, so it reports the count as it is given and calls it CPU hours.
+`billing=` is what the site actually charges — one for one core and one for
+one GPU on such a site — and is reported next to the other two for that
+reason. **A site's own accounting remains the reference**: exclusive nodes,
+billing weights and reservations are decided there, not here.
+
+`gres/gpu:<type>=N` is the same GPU as `gres/gpu=N`, counted by type; the two
+are never added together, and a site that prints only types has its types
+summed. A job allocated no GPU has `gpu_hours` zero, which is a measurement.
+
+**What is not known.** A figure accounting does not report is `null`, never
+zero. That is the case for a job read only from the queue (`squeue`, on a
+cluster with no `slurmdbd`, or a job too recent for accounting) and for one
+submitted through `slurmrestd`, whose job endpoint reports neither the elapsed
+time nor the allocation. `ox history --json` counts those jobs in
+`hours_unknown` for the run. A mixed run — one where a rule sets
+`executor = "local"` — ends its SLURM jobs in the executor rather than through
+`ox status`, and records their CPU time but not their allocation, so its jobs
+count in `hours_unknown` as well.
+
+**Which jobs count.** Every job that ended, whatever its outcome: a job its
+time limit cut short, or one `ox cancel` stopped, held its allocation and used
+its hours. A job served from the cache used nothing in the run that found it
+cached and is left out, and a job an later run adopted is counted once, in the
+run that recorded its end. Because a cancellation is terminal at once, nothing
+would otherwise ask SLURM about such a job again: the next `ox status`,
+`ox cancel` or `ox run` reads its accounting one more time, fills in its node
+and its hours, and leaves its recorded state alone. Accounting lags `scancel`
+by a few seconds, which is why `ox cancel` does not wait for it.
+
+
 ## Stopping remote follow
 
 With `--follow`, the first Ctrl+C or `SIGTERM` stops the client promptly with

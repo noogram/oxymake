@@ -22,7 +22,9 @@ use ox_exec_slurm::job_script::unapplied_environment;
 use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::slurm_cli::SacctRecord;
 use ox_exec_slurm::{SlurmConfig, SlurmError, SlurmExecutor, status_parser};
-use ox_state::db::{JobUsage, RemoteJobSubmission, StateDb, SubmissionEnd, SubmissionOutcome};
+use ox_state::db::{
+    CancelledSubmission, JobUsage, RemoteJobSubmission, StateDb, SubmissionEnd, SubmissionOutcome,
+};
 
 use super::ray_records::append_events;
 use super::run::{job_definition, upstream_closure};
@@ -124,25 +126,11 @@ impl EndedJob {
     /// job its time limit or a cancellation stopped used its hours too.
     /// Absent when neither SLURM nor the job said anything about its end.
     fn usage(&self) -> Option<JobUsage> {
-        let record = self.record.as_ref()?;
-        let millis = |duration: std::time::Duration| duration.as_millis() as u64;
-        Some(JobUsage {
-            alloc_cpus: record.allocated.cpus,
-            alloc_gpus: record.allocated.gpus,
-            alloc_billing: record.allocated.billing,
-            alloc_ms: record.elapsed.map(millis),
-            cpu_time_ms: record.cpu_time.map(millis),
-            node: self.node(),
-            started_at: record.started_at,
-            completed_at: record.ended_at,
-        })
+        Some(usage_of(self.record.as_ref()?))
     }
 
     fn node(&self) -> Option<String> {
-        let node = &self.record.as_ref()?.node;
-        // What `sacct` prints for a job that never reached a node — a
-        // cancellation, or a dependent SLURM killed.
-        (!node.is_empty() && node != "None assigned").then(|| node.clone())
+        node_of(self.record.as_ref()?)
     }
 
     fn event(&self) -> Event {
@@ -179,6 +167,29 @@ impl EndedJob {
             stderr_tail: None,
         }
     }
+}
+
+/// What SLURM says one allocation used.
+fn usage_of(record: &SacctRecord) -> JobUsage {
+    let millis = |duration: std::time::Duration| duration.as_millis() as u64;
+    JobUsage {
+        alloc_cpus: record.allocated.cpus,
+        alloc_gpus: record.allocated.gpus,
+        alloc_billing: record.allocated.billing,
+        alloc_ms: record.elapsed.map(millis),
+        cpu_time_ms: record.cpu_time.map(millis),
+        node: node_of(record),
+        started_at: record.started_at,
+        completed_at: record.ended_at,
+    }
+}
+
+/// The node an allocation was placed on. What `sacct` prints for a job that
+/// never reached one — a cancellation, or a dependent SLURM killed — is not
+/// a node.
+fn node_of(record: &SacctRecord) -> Option<String> {
+    let node = &record.node;
+    (!node.is_empty() && node != "None assigned").then(|| node.clone())
 }
 
 /// The directory of a submitted job, found through its log.
@@ -352,11 +363,12 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
                 .filter(|job| job.status == JobStatus::Completed)
                 .map(|job| (job.submission.job_id.clone(), job))
         };
-        // The node, though, is recorded for every job that ended: it is the
-        // first thing one looks for after a failure on a cluster.
-        let nodes = jobs
+        // The node and the hours, though, belong to every job that ended: a
+        // job a time limit or a cancellation stopped used its hours, and the
+        // node is the first thing one looks for after a failure.
+        let usage: HashMap<String, JobUsage> = jobs
             .iter()
-            .filter_map(|job| Some((job.submission.job_id.clone(), job.node()?)))
+            .filter_map(|job| Some((job.submission.job_id.clone(), job.usage()?)))
             .collect();
         db.record_synced_job_history(
             &run,
@@ -372,16 +384,8 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
             &completed()
                 .filter_map(|(id, job)| Some((id, job.peak_memory_bytes()?)))
                 .collect(),
-            &HashMap::new(),
-            &nodes,
+            &usage,
         )?;
-        // The hours an allocation used belong to every job that ended, not
-        // only to the ones that completed, and the row has to exist first.
-        for job in &jobs {
-            if let Some(usage) = job.usage() {
-                db.record_job_usage(&run, &job.submission.job_id, &usage)?;
-            }
-        }
         events.insert(run, jobs.iter().map(|job| job.event()).collect());
     }
     Ok(events)
@@ -411,16 +415,10 @@ fn any_address(jobs: &BTreeMap<Option<String>, Vec<RemoteJobSubmission>>) -> boo
     jobs.keys().any(Option::is_some)
 }
 
-/// Jobs `ox cancel` ended whose accounting OxyMake never read, by the
-/// address they were submitted to. Nothing else asks SLURM about them again:
-/// their rows are terminal, so `in_flight` leaves them out.
-fn awaiting_usage(db: &StateDb) -> Result<BTreeMap<Option<String>, Vec<RemoteJobSubmission>>> {
-    let mut jobs: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for job in db.cancelled_submissions_without_usage("slurm")? {
-        jobs.entry(job.address.clone()).or_default().push(job);
-    }
-    Ok(jobs)
-}
+/// How long a cancelled row is still asked about. Accounting keeps a job for
+/// months, but a site that has none — or that forgot the job — would
+/// otherwise be asked at every command for ever.
+const USAGE_MAX_AGE: u64 = 30 * 24 * 3600;
 
 /// Record what the jobs `ox cancel` ended used, once SLURM answers for them.
 ///
@@ -428,20 +426,18 @@ fn awaiting_usage(db: &StateDb) -> Result<BTreeMap<Option<String>, Vec<RemoteJob
 /// are written. A job SLURM still runs — a cancellation it has not applied
 /// yet — is left for the next reading, and so is one accounting does not
 /// answer for: nothing was learned, and nothing is written.
-async fn complete_usage(
-    db: &StateDb,
-    executor: &SlurmExecutor,
-    submissions: &[RemoteJobSubmission],
-) -> Result<()> {
-    let ids: Vec<u32> = submissions
+async fn complete_usage(db: &StateDb, cancelled: &[CancelledSubmission]) -> Result<()> {
+    let ids: Vec<u32> = cancelled
         .iter()
         .filter_map(|job| job.submission_id.parse().ok())
         .collect();
+    // These jobs went through `sacct`, so no token is involved.
+    let executor = executor_at(None, &Credential::Cli);
     let Ok(records) = executor.observe(&ids).await else {
         return Ok(());
     };
-    for submission in submissions {
-        let Ok(slurm_job_id) = submission.submission_id.parse::<u32>() else {
+    for job in cancelled {
+        let Ok(slurm_job_id) = job.submission_id.parse::<u32>() else {
             continue;
         };
         let Some(record) = records.get(&slurm_job_id) else {
@@ -450,15 +446,36 @@ async fn complete_usage(
         if !status_parser::is_terminal(&record.state) {
             continue;
         }
-        let ended = EndedJob::new(
-            submission.clone(),
-            slurm_job_id,
-            Some(record.clone()),
-            trace_of(submission),
-        );
-        if let Some(usage) = ended.usage() {
-            db.record_job_usage(&submission.run_id, &submission.job_id, &usage)?;
+        db.record_job_usage(&job.run_id, &job.job_id, &usage_of(record))?;
+    }
+    Ok(())
+}
+
+/// Write the history row of each SLURM job a cancellation has just ended.
+///
+/// `ox cancel` does not wait for accounting, which lags `scancel` by a few
+/// seconds, so the row it writes has neither node nor hours; a later reading
+/// completes it. The row has to exist now all the same: a run that submits
+/// the job again takes its `jobs` row over, and the hours of the cancelled
+/// attempt belong to the run that recorded it. Idempotent.
+pub(super) fn record_cancelled(db: &StateDb, cancelled: &[String]) -> Result<()> {
+    let cancelled: HashSet<&str> = cancelled.iter().map(String::as_str).collect();
+    let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for job in db.remote_job_submissions()? {
+        if job.executor == "slurm" && cancelled.contains(job.job_id.as_str()) {
+            runs.entry(job.run_id).or_default().push(job.job_id);
         }
+    }
+    for (run, jobs) in runs {
+        db.record_synced_job_history(
+            &run,
+            &jobs,
+            "slurm",
+            ox_state::host::hostname(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )?;
     }
     Ok(())
 }
@@ -505,9 +522,9 @@ pub(super) fn reconcile(db: &StateDb, file: impl FnOnce() -> FileToken) -> Resul
         unread: BTreeMap::new(),
     };
     let submitted = in_flight(db)?;
-    let awaiting = awaiting_usage(db)?;
+    let awaiting = db.cancelled_submissions_without_usage("slurm", USAGE_MAX_AGE)?;
     if !submitted.is_empty() || !awaiting.is_empty() {
-        let file = file_token_if_needed(any_address(&submitted) || any_address(&awaiting), file);
+        let file = file_token_if_needed(any_address(&submitted), file);
         let jwt = slurm_jwt_is_set();
         let live = &mut reconciled.live;
         let unread = &mut reconciled.unread;
@@ -527,15 +544,9 @@ pub(super) fn reconcile(db: &StateDb, file: impl FnOnce() -> FileToken) -> Resul
                     append_events(Path::new(EVENTS_DIR), &run, &events).await;
                 }
             }
-            // The hours of cancelled jobs are read after the jobs in flight:
-            // an address no token may be sent to is simply skipped, since
-            // those rows are terminal and block nothing.
-            for (address, jobs) in awaiting {
-                let credential = credential(address.as_deref(), &file, jwt);
-                if credential == Credential::Refused {
-                    continue;
-                }
-                complete_usage(db, &executor_at(address, &credential), &jobs).await?;
+            // The hours of cancelled jobs are read after the jobs in flight.
+            if !awaiting.is_empty() {
+                complete_usage(db, &awaiting).await?;
             }
             anyhow::Ok(())
         })?;

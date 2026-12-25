@@ -455,6 +455,20 @@ for a detached run. Zero, missing accounting, and the `squeue` fallback leave
 memory `null`, and so does SLURM REST; times then come from the end record the
 job wrote in its own directory.
 
+`cpu_hours`, `gpu_hours` and `billing_hours` are what SLURM allocated to the
+job times how long the allocation was held (`AllocTRES` × `Elapsed`), in
+hours, JSON-only. `ox history --json` reports the same three keys summed over
+a run, plus `hours_unknown`, the number of its started jobs whose allocation
+was never read; the text output adds one line under a run that has any, such
+as `used: 12.4 GPU h, 298 CPU h (site count: 12.4)`. CPU hours follow the unit
+the site counts in — threads on a site with simultaneous multithreading, cores
+elsewhere — and `billing_hours` is the site's own charging unit; a site's own
+accounting remains the reference. A figure the source does not report is
+`null`, never zero: that is the case for a job read only from `squeue` or
+through `slurmrestd`, and for the SLURM jobs of a mixed run, all of which
+count in `hours_unknown`. See
+[SLURM integration](../concepts/slurm-integration.md#allocated-hours-in-run-history).
+
 Local cold launches on Linux and macOS record the child's `wait4` RSS in
 history, rounded up to MiB. This includes already-reaped descendants but
 is not a simultaneous process-tree total; background or daemonised work can

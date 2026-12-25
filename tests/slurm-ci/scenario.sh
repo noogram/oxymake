@@ -130,6 +130,20 @@ history_sums() {
         "\([.[] | select(.completed_at == null)] | length)"' 2> /dev/null
 }
 
+# The CPU hours ox recorded for one job, over every run of the project. A job
+# the second run took over has its row in the run that saw its end.
+cpu_hours_of() {
+    local runs run rows=''
+    runs=$( (cd "$1" && "$OX" history --json 2> /dev/null) | jq -r '.run_id' 2> /dev/null)
+    for run in $runs; do
+        rows="$rows$( (cd "$1" && "$OX" history --run-id "$run" --json 2> /dev/null) )
+"
+    done
+    jq -rs --arg job "$2" \
+        '[.[] | select(.job_id == $job and .cpu_hours != null) | .cpu_hours] | first // empty' \
+        2> /dev/null <<< "$rows"
+}
+
 # How far along a state is. ox is read before SLURM, so ox may be behind it but
 # never ahead, except for the seconds accounting takes to follow the controller.
 rank_ox() {
@@ -393,6 +407,35 @@ elif [ -n "$node_problem" ]; then
     ko node-recorded "$node_problem"
 else
     ok node-recorded
+fi
+
+# The CPU hours of each unit the second run saw end, against accounting's own
+# CPUTimeRAW, which is allocated CPUs times elapsed seconds (#74). The two must
+# agree to the second: ox divides the same product by 3600.
+hours_problem=''
+hours_checked=0
+for pair in $(jqr "$ended" '.units[]? | select(.submission_id != null and .cache_hit != true) | "\(.submission_id):\(.job_id)"'); do
+    sub=${pair%%:*}
+    job=${pair#*:}
+    raw=$(sacct -X -n -P -j "$sub" -o CPUTimeRAW 2> /dev/null | head -1)
+    got=$(cpu_hours_of "$GRAPH" "$job")
+    hours_checked=$((hours_checked + 1))
+    if [ -z "$raw" ] || [ -z "$got" ]; then
+        hours_problem="ox says '$got' CPU hours for job $job, accounting CPUTimeRAW '$raw'"
+        break
+    fi
+    if ! awk -v raw="$raw" -v got="$got" \
+        'BEGIN { d = got * 3600 - raw; exit !(raw > 0 && d < 1 && d > -1) }'; then
+        hours_problem="ox says $got CPU hours for job $job, accounting CPUTimeRAW $raw"
+        break
+    fi
+done
+if [ "$hours_checked" -eq 0 ]; then
+    ko cpu-hours-match-accounting "no unit that ended in the run carries a submission id"
+elif [ -n "$hours_problem" ]; then
+    ko cpu-hours-match-accounting "$hours_problem"
+else
+    ok cpu-hours-match-accounting
 fi
 
 # =================================================================================
