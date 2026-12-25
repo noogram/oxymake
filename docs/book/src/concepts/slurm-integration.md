@@ -212,13 +212,13 @@ Plainly, before you plan a campaign around this:
   that completed on a compute node is computed when a later `ox` command reads
   its outputs, not on the node. For large outputs on a shared filesystem that
   read is the slow part of the next `ox run`.
-- **Environments are not applied in job scripts**, apart from `conda`.
-  `docker`, `apptainer`, `nix` and `uv` — both a project and a requirements
-  file — have no effect: the command runs in the job's own environment.
-  `ox run` warns once per rule, and those jobs are never cached, so they are
-  submitted again on every run
-  ([#73](https://github.com/noogram/oxymake/issues/73)). See
-  [Environments the SLURM backend does not apply](#environments-the-slurm-backend-does-not-apply).
+- **An environment is prepared before submission, and entered in the job.**
+  `ox run` resolves and downloads what a rule's environment needs on the
+  submitting host, once per distinct environment, and the job script then runs
+  the command inside it without resolving anything: a compute node with no
+  route to the network is the normal case. A missing or refused environment
+  stops the run before the first `sbatch`. See
+  [Environments on HPC](#environment-support-on-hpc).
 - **A time limit is a failure.** Nothing requeues a `TIMEOUT` job and `retries`
   is not applied on SLURM
   ([#72](https://github.com/noogram/oxymake/issues/72)).
@@ -387,10 +387,10 @@ executor does:
 
 # --- Environment setup ---
 set -euo pipefail
-# Conda environment
-module load conda 2>/dev/null || true
+set +u
 eval "$(conda shell.bash hook)"
-conda activate ml-env
+conda activate 'ml-env'
+set -u
 
 # --- Working directory ---
 cd "/data/projects/my-pipeline"
@@ -822,17 +822,68 @@ differences are worth planning for:
   memory does not, so `ox history` shows `-` (`null` in JSON) for it. Times are
   not read from the endpoint either, but a job that wrote its own end record
   supplies its start, end and elapsed time from there.
-- **An empty environment.** Unlike `sbatch`, which inherits the submitter's
-  shell environment, the REST API starts with none; OxyMake injects a default
-  `PATH` and `HOME` so scripts find basic utilities.
+- **An empty environment.** Unlike `sbatch`, which propagates the submitter's
+  shell environment (`--export=ALL`, its default), the REST API starts with
+  none; OxyMake injects a default `PATH` (`/usr/local/bin:/usr/bin:/bin`) and
+  `HOME` so scripts find basic utilities. A site that provides `uv` or `conda`
+  through `module load` therefore reaches a `sbatch` job — load the module in
+  the shell that runs `ox run` — but not a `slurmrestd` one: there, name the
+  directories and variables the module sets in the rule's own `env` table, or
+  give the tool by absolute path.
 
 
 ## Environment Support on HPC
 
-### Conda / module system
+A rule's `environment` is applied on SLURM the way it is applied locally: the
+command runs inside it. What differs is where the work of getting there
+happens. Compute nodes on many sites — Jean Zay among them — have no internet
+access, while the submitting host has one and shares the project and the home
+directory with the nodes. So `ox run` prepares each distinct environment of the
+jobs it is about to submit, on the submitting host, before the first `sbatch`,
+and the job script itself resolves and downloads nothing.
 
-HPC clusters use `module load` for software management. OxyMake generates the
-matching setup:
+| Declared | Prepared before submission | In the job |
+|---|---|---|
+| `uv` project | `uv sync` | `uv run --no-sync --offline -- …` |
+| `uv` requirements `F` | `uv run --with-requirements F -- true` | `uv run --offline --with-requirements F -- …` |
+| `conda` file | the environment is created or updated from it | `conda activate <name>`, then the command |
+| `conda` name | the environment is there | `conda activate <name>`, then the command |
+| `apptainer` image file | the file is there | `apptainer exec`, or `singularity exec` on a site that has only that name |
+| `apptainer` with a URI | refused: pull the image to a file first | |
+| `docker` | refused: use `apptainer` | |
+| `nix` | `nix develop EXPR -c true` | `nix develop --offline EXPR -c …` |
+
+`ox run` prints one line per environment it prepares, on standard error:
+
+```
+Preparing the uv project for rule 'train'
+```
+
+Two rules that declare the same environment prepare it once. A run whose jobs
+are all cache hits prepares nothing. A preparation that fails names the rule,
+the environment and the command, and nothing is submitted:
+
+```
+Error: nothing was submitted: preparing the uv requirements of requirements.txt
+for rule 'train' failed. The command was 'uv run --with-requirements
+requirements.txt -- true', run in /work/project, and it said: exit code 2 /
+error: Distribution not found
+```
+
+Because the job now runs inside the environment its cache key names, its
+outputs are cached like any other job's.
+
+### The tool itself has to be on `PATH`
+
+OxyMake does not load modules for you, and the job script no longer carries
+`module load uv || true` or `module load conda || true`. A site that provides
+`uv`, `conda`, `apptainer` or `nix` through a module system loads it **in the
+shell that runs `ox run`**: `sbatch` propagates that environment to the job by
+default (`--export=ALL`), so the same tool is found on the compute node. With
+`slurmrestd` it does not — see
+[Mode 2: REST API](#mode-2-rest-api-slurmrestd) above.
+
+### Conda
 
 ```toml
 [rule.train.environment]
@@ -840,53 +891,50 @@ conda = "torch-env"
 ```
 
 ```bash
-module load conda 2>/dev/null || true
+set +u
 eval "$(conda shell.bash hook)"
-conda activate torch-env
+conda activate 'torch-env'
+set -u
 ```
 
-`conda activate` changes the script's own shell, so it takes effect. It is the
-only environment that does. A `uv` environment with a `requirements` file emits
-`uv pip install -r <file>` without creating or activating a virtual environment
-to install into, so the rule's command does not run in the environment the rule
-declares; it is treated as unapplied, like the others below, until
-[#73](https://github.com/noogram/oxymake/issues/73).
+conda is the one environment that is entered rather than wrapped around: the
+command then runs in the script's own shell, with nothing between the
+scheduler's signals and the program. `set -u` is off around the activation
+because `conda activate` sources the activation scripts of the installed
+packages, and some of them read variables that are not set.
 
-### Environments the SLURM backend does not apply
+A `conda` value that ends in `.yaml` or `.yml` names a file describing the
+environment. The preparation creates or updates an environment named after the
+file (`configs/ml-env.yaml` → `ml-env`) and the job activates that name.
 
-> **Known limitation**
-> ([#73](https://github.com/noogram/oxymake/issues/73)). `docker`, `apptainer`,
-> `nix` and `uv` — a project and a requirements file alike — have no effect on
-> a SLURM job. The command runs in the environment of the job itself.
-
-The local executor wraps the command (`docker run`, `apptainer exec`, `nix
-develop -c`, `uv run`); the SLURM job script does not. A `docker` or
-`apptainer` environment assigns `OXYMAKE_CONTAINER_CMD` in the script, and
-nothing expands it; `nix` emits no setup at all; a `uv` project emits only
-`module load uv`, so the interpreter on `PATH` is unchanged. A `uv`
-requirements file emits `uv pip install -r <file>` with no `uv venv` and no
-activation, so the packages go wherever `uv` finds an environment — or the
-install fails outright when it finds none — and either way the command does not
-run in the environment the rule names.
-
-Because the cache key covers the declared environment, a job that ran outside
-its environment must not be stored under a key that says otherwise. So such a
-job is **not cached**: `ox run --executor slurm` warns once per rule, and the
-job is submitted again on every run, even after it succeeds.
-
-```
-Warning: rule 'inference' declares a docker environment that SLURM job scripts
-do not apply: its command runs in the environment of the job, and its outputs
-are not cached
-```
-
-Until the backend applies these environments, put the invocation in the rule
-command itself on SLURM, which both caches and isolates correctly:
+### Containers
 
 ```toml
-[rule.inference]
-shell = "apptainer exec /shared/images/pytorch-24.01.sif python infer.py"
+[rule.inference.environment]
+apptainer = "/shared/images/pytorch-24.01.sif"
 ```
+
+The image must be a file the compute nodes can read. An image named by a URI
+(`docker://…`, `library://…`) is refused before submission: pull it to a file
+first.
+
+```bash
+apptainer pull pytorch.sif docker://pytorch/pytorch:latest
+```
+
+`docker` is refused on SLURM — there is no daemon to talk to on a compute node
+— and the message names `apptainer` as the way out. A `docker` rule is still
+run locally by a rule-level `executor = "local"`, and by `ox run --executor
+local`.
+
+### Signals through a wrapper
+
+`ox` sends a job's grace signal to the command (see
+[Submit, disconnect, resume](#submit-disconnect-resume)). A wrapper sits
+between the two, so it has to pass the signal on. `uv run` 0.12.0 does, for `USR1` and `TERM`; `conda` is
+entered rather than wrapped, so nothing is in the way there. For `apptainer
+exec` and `nix develop -c`, check your own versions before relying on a
+checkpoint-on-signal rule.
 
 
 ## Shared Filesystem Constraint
@@ -1134,7 +1182,8 @@ procedure.
 | **state.db on a shared filesystem** | Supported: the databases take a rollback journal there, and `ox run` says so. A mount with no file locks makes them fail to open, naming what to ask the site for — a SLURM run stops, a local run goes on without cache or history; one whose locks stop at the node warns, so use a single login node ([#71](https://github.com/noogram/oxymake/issues/71)). |
 | **`staging_dir` the compute nodes cannot read** | The default is inside the project; point it elsewhere if the project is not shared. |
 | **An unset variable in `staging_dir`** | `$VAR` is expanded and an unset name is an error before submission — not a directory named `$VAR`. |
-| **Containers and interpreters on HPC** | Every environment but `conda` is **not applied** — `docker`, `apptainer`, `nix`, and `uv` whether it names a project or a requirements file — and such jobs are never cached. Put the `apptainer exec …` or `uv run …` invocation in the rule command. |
+| **The tool of an environment is not on the node** | `ox` does not load modules: load the one that provides `uv`, `conda`, `apptainer` or `nix` in the shell that runs `ox run`, which `sbatch` propagates. With `slurmrestd`, name what the module sets in the rule's `env`. |
+| **An image named by a URI, or a `docker` environment** | Refused before submission. Pull the image to a `.sif` file and name the file; on SLURM use `apptainer`, not `docker`. |
 | **Rewriting an input with the same size and time** | A job's record compares size and modification time, so such a change is invisible to it. |
 | **Job name too long** | Truncated automatically to 255 bytes. |
 | **mem + mem_per_cpu conflict** | OxyMake validates mutual exclusion at submission time with a clear error. |

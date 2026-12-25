@@ -428,9 +428,11 @@ and two concurrent sessions execute a job once. See the
 - **Environments**: `environment =` specs are delegated as command wrappers
   (`uv run`, `conda run`, `docker run`, `nix develop -c`, `apptainer exec`) —
   the named tool must be on `PATH`; OxyMake does not create, cache, or
-  isolate environments itself (see Known limitations). Wrapping is applied by
-  the **local executor only**: on SLURM, `docker`/`apptainer`/`nix` specs are
-  not applied and `uv` is applied only partially
+  isolate environments itself (see Known limitations). On SLURM the same
+  wrappers apply, with the resolving and downloading done on the submitting
+  host before the first `sbatch`, so the job script works on a compute node
+  with no route to the network; `docker` and an image named by a URI are
+  refused there
 - **Distributed**: SLURM executor, Ray executor (`--executor slurm`, `--executor ray`)
 - **Remote cache**: shared-directory backend via `ox-cache-remote`
   (atomic store, content re-verification on fetch, one computation entry per

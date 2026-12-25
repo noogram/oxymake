@@ -44,7 +44,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).
 
+- **A SLURM job script no longer loads a module for the tool of an
+  environment.** `module load conda || true` and `module load uv || true` are
+  gone from the generated script. A site that provides `conda`, `uv`,
+  `apptainer` or `nix` through a module system must now load it in the shell
+  that runs `ox run`: `sbatch` propagates that environment to the job by
+  default (`--export=ALL`), and `ox run` needs the tool on its own `PATH`
+  anyway, to prepare the environment before submitting. With `slurmrestd`,
+  which carries an explicit environment rather than the submitter's, name what
+  the module sets in the rule's `env` table (#73).
+- **`docker` and an image named by a URI are refused on SLURM.** A job that
+  declared `docker = "…"` used to be submitted with a warning and run outside
+  the image; `ox run --executor slurm` now stops before the first `sbatch` and
+  names the rule. An `apptainer` value that is a URI (`docker://…`) is refused
+  the same way: pull the image to a file first. Both remain legal for the
+  local executor and for a rule with `executor = "local"` (#73).
+
 ### Added
+
+- **`ox run --executor slurm` prepares the environment a rule declares, before
+  the first submission.** Compute nodes on many sites, Jean Zay among them,
+  have no internet access, while the submitting host has one and shares the
+  project and the home directory with them. So the resolving and downloading
+  happens there, once per distinct environment of the jobs about to be
+  submitted — `uv sync` for a project, `uv run --with-requirements F -- true`
+  for a requirements file, a create-or-update for a `conda` file, `nix develop
+  EXPR -c true`, the existence of the file an `apptainer` image names — and the
+  job script then runs the command inside the environment with nothing left to
+  resolve (`uv run --no-sync --offline`, `uv run --offline
+  --with-requirements`, `nix develop --offline`, `apptainer exec`, or
+  `singularity exec` on a site that has only that name). A failure stops the
+  run before the first `sbatch` and names the rule, the environment and the
+  command; `ox run` prints one line per environment it prepares. A run whose
+  jobs are all cache hits prepares nothing (#73).
 
 - **A project on a shared filesystem is supported.** `state.db` and `cache.db`
   read the kind of filesystem they are on and take SQLite's rollback journal
@@ -224,6 +256,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`conda run` is given an option it has.** The local executor ran
+  `conda run --no-banner …`, which conda refuses (`unrecognized arguments`,
+  exit code 2), so a rule with a `conda` environment never ran locally at all.
+  It now runs `conda run --no-capture-output -n <name> …`: without that option
+  `conda run` holds the command's output until it ends (#73).
+- **A SLURM job runs in the environment its rule declares, and its outputs are
+  cached.** The job script wrapped nothing but `conda`, so the command ran
+  outside the declared environment — or the job tried to install packages from
+  a node with no network. Such jobs were announced with a warning and never
+  cached, so they were submitted again on every run. The script now enters the
+  environment, and these jobs are cached like any other. A `conda` value naming
+  a YAML file used to be activated as if it were an environment name, which
+  fails; the environment the file describes is now created before submission
+  and activated by its own name (#73).
 - `ox status` reads SLURM whatever `staging_dir` is set to, and shows a job as
   running or as queued with its SLURM job ID. It used to leave every job of a
   detached run `pending` for ever, whatever the cluster said (#68).

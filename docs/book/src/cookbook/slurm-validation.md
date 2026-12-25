@@ -249,7 +249,8 @@ rm -rf .oxymake data *.txt two-hosts
 | `Warning: failed to read SLURM` | Neither `sacct` nor `squeue` answered. `ox status` then shows what it last recorded. |
 | `ox status` says `failed` for a job `sacct -j` does not list | Accounting does not keep the job, and it was stopped before it could write its own record in `staging_dir`. |
 | `warning: not caching job …` | A tracked input or output changed after the job recorded it, so the job runs again. On Lustre, timestamps without a fraction of a second are expected and allowed for. |
-| A containerised rule is never cached | `docker`, `apptainer`, `nix` and `uv` environments are not applied by SLURM job scripts, and such jobs are deliberately not cached. Put the `apptainer exec …` call in the rule command. |
+| `nothing was submitted: preparing …` | The environment a rule declares could not be made ready on the submitting host. The message names the rule, the environment and the command; run that command by hand to see the rest. |
+| `nothing was submitted: rule … is not a file on this host` | An `apptainer` image a rule names is not there. A compute node cannot fetch it, so it has to be pulled to a file first. |
 
 
 ## What this does not cover
