@@ -124,6 +124,7 @@
 pub mod atomic_output;
 pub mod dag;
 pub mod disk_writer;
+pub mod environment;
 pub mod error;
 pub mod event;
 pub mod filesystem;

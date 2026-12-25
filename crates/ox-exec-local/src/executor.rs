@@ -387,7 +387,7 @@ threads = {threads}"#,
 /// Returns `true` if the conda `env` value looks like a YAML file spec
 /// (ends with `.yaml` or `.yml`) rather than a named environment.
 fn is_conda_file_spec(env: &str) -> bool {
-    env.ends_with(".yaml") || env.ends_with(".yml")
+    ox_core::environment::is_conda_file(env)
 }
 
 /// Resolve a job's environment specification into a command wrapper.
@@ -395,107 +395,24 @@ fn is_conda_file_spec(env: &str) -> bool {
 /// Returns the (possibly wrapped) command string and any extra environment
 /// variables that should be injected into the child process.
 ///
-/// - `None` / `System` — pass through unchanged.
-/// - `Conda { env }` — wrap with `conda run -n <env>` for named envs, or
-///   `conda env create -f <file>` + `conda run` for YAML file specs.
-/// - `Docker { image }` — wrap with `docker run --rm <image>`.
-/// - `Uv { project, requirements }` — wrap with
-///   `uv run [--with-requirements <req>]`; a project file is discovered by uv
-///   itself and never passed on the command line.
-/// - `Nix { expr }` — wrap with `nix develop <expr> -c`.
-/// - `Apptainer { image }` — wrap with `apptainer exec <image>`.
+/// The wrapper itself lives in [`ox_core::environment`], shared with the SLURM
+/// backend, which asks it for the same commands with network access off (#73).
+/// Here the command runs on this host, which has one: a wrapper may resolve
+/// and download what the environment needs.
 fn resolve_environment(
     command: &str,
     env: &Option<EnvSpec>,
     shell: &str,
 ) -> Result<(String, Vec<(String, String)>), ExecLocalError> {
-    match env {
-        None | Some(EnvSpec::System) => Ok((command.to_string(), vec![])),
-        Some(EnvSpec::Conda { env: env_val }) => {
-            if is_conda_file_spec(env_val) {
-                // File-based: create the environment from the YAML spec if it
-                // doesn't already exist, then run the command inside it.
-                // We derive a stable env name from the file stem so repeated
-                // runs reuse the same environment.
-                let env_name = std::path::Path::new(env_val)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("oxymake_env");
-                let wrapped = format!(
-                    "conda env create -f {} -n {} --yes 2>/dev/null || \
-                     conda env update -f {} -n {} --prune; \
-                     conda run --no-capture-output -n {} -- {} -c {}",
-                    shell_escape(env_val),
-                    shell_escape(env_name),
-                    shell_escape(env_val),
-                    shell_escape(env_name),
-                    shell_escape(env_name),
-                    shell_escape(shell),
-                    shell_escape(command),
-                );
-                Ok((wrapped, vec![]))
-            } else {
-                // Named environment: activate directly via `conda run`.
-                let wrapped = format!(
-                    "conda run --no-capture-output -n {} -- {} -c {}",
-                    shell_escape(env_val),
-                    shell_escape(shell),
-                    shell_escape(command),
-                );
-                Ok((wrapped, vec![]))
-            }
-        }
-        Some(EnvSpec::Docker { image }) => {
-            // Wrap the command inside a Docker container.  `--rm` ensures
-            // the container is cleaned up after exit.
-            let wrapped = format!(
-                "docker run --rm {} {} -c {}",
-                shell_escape(image),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Uv { requirements, .. }) => {
-            // Wrap the command with `uv run` so it executes inside a
-            // uv-managed Python environment.  If a requirements file is
-            // specified, pass it via `--with-requirements` so uv installs
-            // dependencies before running.  `uv run` has no `-r` flag.
-            let req_flag = match requirements {
-                Some(req) => format!(" --with-requirements {}", shell_escape(req)),
-                None => String::new(),
-            };
-            let wrapped = format!(
-                "uv run{req_flag} -- {} -c {}",
-                shell_escape(shell),
-                shell_escape(command)
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Nix { expr }) => {
-            // Wrap the command with `nix develop` so it executes inside a
-            // Nix-defined development environment.  The `-c` flag passes
-            // the command to run inside the devshell.
-            let wrapped = format!(
-                "nix develop {} -c {} -c {}",
-                shell_escape(expr),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-        Some(EnvSpec::Apptainer { image }) => {
-            // Wrap the command inside an Apptainer (formerly Singularity)
-            // container.  `exec` runs the command and exits.
-            let wrapped = format!(
-                "apptainer exec {} {} -c {}",
-                shell_escape(image),
-                shell_escape(shell),
-                shell_escape(command),
-            );
-            Ok((wrapped, vec![]))
-        }
-    }
+    let wrapped = ox_core::environment::wrap(
+        command,
+        env.as_ref(),
+        &ox_core::environment::Wrap::here(shell),
+    )
+    .map_err(|refused| ExecLocalError::UnsupportedExecution(refused.to_string()))?;
+    // Nothing this host runs needs a line before the command.
+    debug_assert!(wrapped.prelude.is_empty());
+    Ok((wrapped.command, vec![]))
 }
 
 fn resolve_job_environment(
