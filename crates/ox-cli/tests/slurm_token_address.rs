@@ -266,6 +266,47 @@ async fn cancel_never_records_a_job_it_could_not_ask_slurm_to_cancel() {
     assert!(in_flight(project).is_empty(), "{said}");
 }
 
+/// A run nothing may be asked about has no status to give: naming it is an
+/// error, as when SLURM cannot be read at all, and not a list of pending jobs
+/// with exit code 0. The run at the file's own address still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_of_a_run_at_an_unreadable_address_is_an_error() {
+    let (dir, theirs, ours) = two_clusters().await;
+    let project = dir.path();
+    let status = |job: &str| {
+        let run = run_of(project, job);
+        ox(
+            project,
+            &["status", "-f", "ours.toml", "--run", &run, "--json"],
+            None,
+        )
+    };
+
+    let unread = status("theirs");
+    let said = printed(&unread);
+    assert!(!unread.status.success(), "{said}");
+    assert!(said.contains("run_remote_unavailable"), "{said}");
+    assert!(said.contains(&theirs.uri()), "{said}");
+
+    let read = status("ours");
+    assert!(read.status.success(), "{}", printed(&read));
+    assert_eq!(
+        tokens_asking(&ours, 43).await,
+        vec!["token-ours".to_string()]
+    );
+    assert!(tokens_asking(&theirs, 42).await.is_empty());
+}
+
+/// The run that submitted `job`.
+fn run_of(project: &Path, job: &str) -> String {
+    rusqlite::Connection::open(project.join(".oxymake/state.db"))
+        .unwrap()
+        .query_row("SELECT run_id FROM jobs WHERE id = ?1", [job], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
 /// The jobs state.db still has as pending or running, by name.
 fn in_flight(project: &Path) -> Vec<String> {
     let db = rusqlite::Connection::open(project.join(".oxymake/state.db")).unwrap();

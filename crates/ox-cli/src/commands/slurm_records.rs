@@ -206,6 +206,18 @@ pub(super) struct FileToken {
     pub token_cmd: Option<String>,
 }
 
+impl FileToken {
+    /// The same for a command that names `address` as well. A file that names
+    /// none lends its command to every address already: naming one must not
+    /// take the others away.
+    pub fn naming_also(mut self, address: Option<&str>) -> Self {
+        if !self.addresses.is_empty() {
+            self.addresses.extend(address.map(Into::into));
+        }
+        self
+    }
+}
+
 /// What may authenticate a read of the jobs recorded at one address.
 #[derive(Debug, PartialEq)]
 enum Credential<'a> {
@@ -945,10 +957,7 @@ mod tests {
     /// token, as the new ones are submitted with it (#70).
     #[test]
     fn a_run_reads_the_address_its_own_command_named() {
-        let both = FileToken {
-            addresses: vec!["http://a:6820".into(), "http://b:6820".into()],
-            token_cmd: Some("mint".into()),
-        };
+        let both = file(Some("http://a:6820"), Some("mint")).naming_also(Some("http://b:6820"));
         for address in ["http://a:6820", "http://b:6820"] {
             assert_eq!(
                 credential(Some(address), &both, false),
@@ -959,5 +968,18 @@ mod tests {
             credential(Some("http://c:6820"), &both, false),
             Credential::Refused
         );
+    }
+
+    /// A file that names no address lends its command to any of them, and
+    /// `--slurm-api` does not narrow that (#70).
+    #[test]
+    fn an_address_on_the_command_line_does_not_narrow_a_file_that_names_none() {
+        let anywhere = file(None, Some("mint")).naming_also(Some("http://b:6820"));
+        for address in ["http://b:6820", "http://c:6820"] {
+            assert_eq!(
+                credential(Some(address), &anywhere, false),
+                Credential::Command("mint")
+            );
+        }
     }
 }

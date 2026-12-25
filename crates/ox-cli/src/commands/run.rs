@@ -2031,17 +2031,19 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let EarlierJobs { live, completed } = slurm_records::earlier_jobs(
         &state_db_path,
         &job_graph,
-        || slurm_records::FileToken {
+        || {
             // `--slurm-api` is the operator naming an address for this
             // command: a run submits to it with the file's token, so the jobs
             // it already left there are read with that token too. `ox status`
             // and `ox cancel` have no such option and are unchanged.
-            addresses: slurm_toml
-                .and_then(|s| s.api_url.clone())
-                .into_iter()
-                .chain(args.slurm_api.clone())
-                .collect(),
-            token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
+            slurm_records::FileToken {
+                addresses: slurm_toml
+                    .and_then(|s| s.api_url.clone())
+                    .into_iter()
+                    .collect(),
+                token_cmd: slurm_toml.and_then(|s| s.token_cmd.clone()),
+            }
+            .naming_also(args.slurm_api.as_deref())
         },
         args.executor == "slurm",
     )?;
