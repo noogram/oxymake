@@ -441,6 +441,41 @@ fn resolve_job_environment(
 ///
 /// For `uv` environments, produces `["uv", "run", ..., "python3", "script.py"]`.
 /// For no environment, just `["python3", "script.py"]`.
+/// The key a warm worker is pooled under: one per environment, and two
+/// environments that differ in any way get two keys.
+///
+/// A worker is started *inside* the environment — since #73 that includes the
+/// project directory `--project` names — so a key that several environments
+/// share would send one rule's calls into another rule's project. The value is
+/// hashed because it names a file: `a/b.txt` and `a_b.txt` are two files.
+fn warm_env_key(environment: Option<&EnvSpec>) -> String {
+    let Some(environment) = environment else {
+        return "system".to_string();
+    };
+    let short = |kind: &str, value: &str| {
+        let digest = blake3::hash(value.as_bytes()).to_hex();
+        format!("{kind}_{}", &digest[..16])
+    };
+    match environment {
+        EnvSpec::System => "system".to_string(),
+        EnvSpec::Uv {
+            project,
+            requirements,
+        } => short(
+            "uv",
+            &format!(
+                "{}\u{0}{}",
+                project.as_deref().unwrap_or(""),
+                requirements.as_deref().unwrap_or("")
+            ),
+        ),
+        EnvSpec::Conda { env } => short("conda", env),
+        EnvSpec::Docker { image } => short("docker", image),
+        EnvSpec::Nix { expr } => short("nix", expr),
+        EnvSpec::Apptainer { image } => short("apptainer", image),
+    }
+}
+
 fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<String> {
     use ox_core::model::EnvSpec;
     let script = script_path.display().to_string();
@@ -964,23 +999,7 @@ impl Executor for LocalExecutor {
                 if let Some(ref pool) = self.worker_pool
                     && wrapper_job.env.is_empty()
                 {
-                    // Derive a stable environment key for worker pooling.
-                    let env_key = match &wrapper_job.environment {
-                        Some(ox_core::model::EnvSpec::Uv {
-                            requirements: Some(r),
-                            ..
-                        }) => {
-                            format!("uv_{}", r.replace(['/', '.'], "_"))
-                        }
-                        Some(ox_core::model::EnvSpec::Uv {
-                            requirements: None, ..
-                        }) => "uv_default".to_string(),
-                        Some(other) => format!("{other:?}")
-                            .chars()
-                            .filter(|c| c.is_alphanumeric() || *c == '_')
-                            .collect(),
-                        None => "system".to_string(),
-                    };
+                    let env_key = warm_env_key(wrapper_job.environment.as_ref());
                     let warmup_script = crate::call_mode::generate_warmup_script_with_mode(
                         wrapper_job,
                         pool.mode(),
@@ -1674,6 +1693,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmd, "uv run -- '/bin/bash' -c 'echo hi'");
+    }
+
+    /// A warm worker runs inside the environment, project directory included,
+    /// so two environments must never share one key (#73).
+    #[test]
+    fn two_environments_never_share_a_warm_worker() {
+        let key = |env: Option<EnvSpec>| warm_env_key(env.as_ref());
+        let uv = |project: Option<&str>, requirements: Option<&str>| {
+            Some(EnvSpec::Uv {
+                project: project.map(str::to_string),
+                requirements: requirements.map(str::to_string),
+            })
+        };
+        let keys = [
+            key(None),
+            key(Some(EnvSpec::System)),
+            key(uv(Some("pyproject.toml"), None)),
+            key(uv(Some("env/pyproject.toml"), None)),
+            key(uv(Some("env_pyproject.toml"), None)),
+            key(uv(None, Some("req.txt"))),
+            key(uv(Some("env/pyproject.toml"), Some("req.txt"))),
+            key(Some(EnvSpec::Conda { env: "a".into() })),
+            key(Some(EnvSpec::Conda { env: "b".into() })),
+        ];
+        // No environment and the system environment are the same thing.
+        assert_eq!(keys[0], "system");
+        assert_eq!(keys[1], "system");
+        let distinct: std::collections::BTreeSet<&String> = keys[1..].iter().collect();
+        assert_eq!(distinct.len(), keys.len() - 1, "{keys:?}");
     }
 
     /// uv looks for a project from the working directory upwards, so a warm
