@@ -21,6 +21,17 @@ use crate::job_options::JobOptions;
 /// it (`sbatch(1)`).
 pub const DEFAULT_MAX_ARRAY_SIZE: usize = 1001;
 
+/// The most tasks an array paired by `aftercorr` may have.
+///
+/// The controller gives that many waiting tasks of such an array a record of
+/// their own (`correspond_after_task_cnt`, which a site may raise but not
+/// lower), and tests each against its own upstream task. The others it tests
+/// as a whole, against the whole upstream array: they wait for all of it, and
+/// once it is forgotten (`MinJobAge`) they start, even the one whose upstream
+/// failed (`_split_job_on_schedule` and `_test_job_dependency_common`,
+/// `src/slurmctld/job_scheduler.c`).
+const MAX_PAIRED_TASKS: usize = 10;
+
 /// `[executor.slurm.job_array]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobArrayConfig {
@@ -114,10 +125,12 @@ impl Unit {
 ///
 /// - either they wait for exactly the same jobs — one training then its
 ///   evaluations is the usual case, and the array carries that one
-///   `afterok:` — possibly for none, which is the plain sweep;
-/// - or each waits for one task of a single upstream array, at an index of
-///   its own, and for the same other jobs besides: the array takes the
-///   upstream's indexes and `aftercorr:` pairs them.
+///   `afterok:`, on a task when the training is one of a sweep — possibly for
+///   none, which is the plain sweep;
+/// - or, for a job no other waits with, each waits for one task of a single
+///   upstream array, at an index of its own, and for the same other jobs
+///   besides: the array takes the upstream's indexes and `aftercorr:` pairs
+///   them, [`MAX_PAIRED_TASKS`] at a time.
 ///
 /// Everything else keeps one `sbatch` per job, with `afterok:<array>_<i>`
 /// where the upstream is a task.
@@ -126,6 +139,7 @@ pub fn plan(candidates: &[Candidate], config: &JobArrayConfig) -> Vec<Unit> {
         .max_array_size
         .unwrap_or(DEFAULT_MAX_ARRAY_SIZE)
         .max(1);
+    let alike = Alike::among(candidates);
     let mut units: Vec<Unit> = Vec::new();
     // Each job already planned: the unit that holds it, and its index in it.
     let mut placed: HashMap<JobId, (usize, u32)> = HashMap::new();
@@ -136,7 +150,7 @@ pub fn plan(candidates: &[Candidate], config: &JobArrayConfig) -> Vec<Unit> {
             continue;
         }
         let (unit, members) = if config.enabled {
-            group(candidates, &taken, &placed, &units, seed, longest)
+            group(candidates, &alike, &taken, &placed, &units, seed, longest)
         } else {
             (alone(&candidates[seed]), vec![seed])
         };
@@ -147,6 +161,45 @@ pub fn plan(candidates: &[Candidate], config: &JobArrayConfig) -> Vec<Unit> {
         units.push(unit);
     }
     units
+}
+
+/// The candidates that may share an array as they are: of one rule, with one
+/// option list, waiting for exactly the same jobs. None of them can wait for
+/// another, since it would then wait for itself.
+struct Alike {
+    /// The positions of each group, in order.
+    groups: Vec<Vec<usize>>,
+    /// The group of each candidate.
+    group_of: Vec<usize>,
+}
+
+impl Alike {
+    fn among(candidates: &[Candidate]) -> Self {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_of = Vec::with_capacity(candidates.len());
+        let mut known: HashMap<(&RuleName, BTreeSet<&JobId>), Vec<usize>> = HashMap::new();
+        for (position, candidate) in candidates.iter().enumerate() {
+            let waits = candidate.after.iter().collect();
+            let same_waits = known.entry((&candidate.rule, waits)).or_default();
+            let group = same_waits
+                .iter()
+                .copied()
+                .find(|&group| candidates[groups[group][0]].options == candidate.options)
+                .unwrap_or_else(|| {
+                    groups.push(Vec::new());
+                    same_waits.push(groups.len() - 1);
+                    groups.len() - 1
+                });
+            groups[group].push(position);
+            group_of.push(group);
+        }
+        Self { groups, group_of }
+    }
+
+    /// The candidates like the one at `position`, itself included.
+    fn like(&self, position: usize) -> &[usize] {
+        &self.groups[self.group_of[position]]
+    }
 }
 
 /// The unit of a job submitted on its own.
@@ -196,6 +249,7 @@ fn shape<'a>(
 /// order of its tasks.
 fn group(
     candidates: &[Candidate],
+    alike: &Alike,
     taken: &[bool],
     placed: &HashMap<JobId, (usize, u32)>,
     units: &[Unit],
@@ -203,47 +257,66 @@ fn group(
     longest: usize,
 ) -> (Unit, Vec<usize>) {
     let first = &candidates[seed];
-    let (paired, rest) = shape(&first.after, placed, units);
-    let mut members = vec![(seed, paired.map_or(0, |(_, index, _)| index))];
-    let mut indexes: BTreeSet<u32> = members.iter().map(|&(_, index)| index).collect();
+    // Jobs that wait for the same thing, numbered as they come.
+    let members: Vec<(usize, u32)> = alike
+        .like(seed)
+        .iter()
+        .copied()
+        .filter(|&position| !taken[position])
+        .take(longest)
+        .zip(0..)
+        .collect();
+    if members.len() > 1 {
+        return array(
+            candidates,
+            members,
+            first.after.iter().cloned().collect(),
+            None,
+        );
+    }
 
+    let (Some((upstream, index, job)), rest) = shape(&first.after, placed, units) else {
+        return (alone(first), vec![seed]);
+    };
+    let mut members = vec![(seed, index)];
+    let mut indexes = BTreeSet::from([index]);
     for other in seed + 1..candidates.len() {
-        if members.len() >= longest {
+        if members.len() >= longest.min(MAX_PAIRED_TASKS) {
             break;
         }
         let candidate = &candidates[other];
-        if taken[other] || candidate.rule != first.rule || candidate.options != first.options {
+        if taken[other]
+            || candidate.rule != first.rule
+            || candidate.options != first.options
+            || alike.like(other).len() > 1
+        {
             continue;
         }
-        let (its_paired, its_rest) = shape(&candidate.after, placed, units);
-        if its_rest != rest {
+        // Its own task of the same upstream array gives it its index.
+        let (Some((same, index, _)), its_rest) = shape(&candidate.after, placed, units) else {
             continue;
-        }
-        let index = match (paired, its_paired) {
-            // Its own task of the same upstream array gives it its index.
-            (Some((array, _, _)), Some((same, index, _))) if same == array => {
-                if index as usize >= longest || !indexes.insert(index) {
-                    continue;
-                }
-                index
-            }
-            // Jobs that wait for the same thing, numbered as they come.
-            (None, None) => {
-                let index = members.len() as u32;
-                indexes.insert(index);
-                index
-            }
-            _ => continue,
         };
-        members.push((other, index));
+        if same == upstream && its_rest == rest && indexes.insert(index) {
+            members.push((other, index));
+        }
     }
-
     if members.len() == 1 {
         return (alone(first), vec![seed]);
     }
     members.sort_by_key(|&(_, index)| index);
+    let job = job.clone();
+    array(candidates, members, rest, Some(job))
+}
+
+/// The array of the candidates at these positions, each with its index.
+fn array(
+    candidates: &[Candidate],
+    members: Vec<(usize, u32)>,
+    after: BTreeSet<JobId>,
+    corresponds_to: Option<JobId>,
+) -> (Unit, Vec<usize>) {
     let unit = Unit {
-        rule: first.rule.clone(),
+        rule: candidates[members[0].0].rule.clone(),
         tasks: members
             .iter()
             .map(|&(position, index)| Task {
@@ -251,8 +324,8 @@ fn group(
                 index,
             })
             .collect(),
-        after: rest.into_iter().collect(),
-        corresponds_to: paired.map(|(_, _, job)| job.clone()),
+        after: after.into_iter().collect(),
+        corresponds_to,
     };
     (
         unit,
@@ -395,6 +468,112 @@ mod tests {
                 "setup:setup@0 after=[]",
                 "a:a-1@0,a-2@1 after=[]",
                 "b:b-1@0,b-2@1 after=[setup] aftercorr=a-1",
+            ]
+        );
+    }
+
+    /// SLURM follows ten waiting tasks of a paired array one by one, and the
+    /// rest as a whole: a longer sweep is several arrays, each paired with the
+    /// same one upstream.
+    #[test]
+    fn a_paired_sweep_is_cut_where_slurm_stops_following_each_task() {
+        let mut jobs: Vec<Candidate> = (0..23)
+            .map(|n| candidate(&format!("a-{n:02}"), "a", &[]))
+            .collect();
+        jobs.extend((0..23).map(|n| {
+            let upstream = format!("a-{n:02}");
+            candidate(&format!("b-{n:02}"), "b", &[upstream.as_str()])
+        }));
+        let units = plan(&jobs, &JobArrayConfig::default());
+        let sizes: Vec<usize> = units.iter().map(|unit| unit.tasks.len()).collect();
+        assert_eq!(sizes, [23, 10, 10, 3]);
+        for unit in &units[1..] {
+            assert!(unit.after.is_empty(), "{:?}", unit.after);
+            let array = unit.corresponds_to.as_ref().expect("a paired array");
+            assert!(units[0].jobs().any(|job| job == array), "{array}");
+            for task in &unit.tasks {
+                let n = task.index;
+                assert_eq!(task.job.as_str(), format!("b-{n:02}"));
+                assert_eq!(units[0].tasks[n as usize].job.as_str(), format!("a-{n:02}"));
+            }
+        }
+        // A site that takes fewer tasks per array still has the last word.
+        let config = JobArrayConfig {
+            max_array_size: Some(4),
+            ..JobArrayConfig::default()
+        };
+        assert!(
+            plan(&jobs, &config)
+                .iter()
+                .all(|unit| unit.tasks.len() <= 4)
+        );
+    }
+
+    /// Two trainings of one sweep, each with its own evaluations: one array of
+    /// evaluations per training, not one array of two per evaluation.
+    #[test]
+    fn jobs_that_wait_for_the_same_task_are_one_array() {
+        let jobs = vec![
+            candidate("t-1", "train", &[]),
+            candidate("t-2", "train", &[]),
+            candidate("e-1-a", "eval", &["t-1"]),
+            candidate("e-2-a", "eval", &["t-2"]),
+            candidate("e-1-b", "eval", &["t-1"]),
+            candidate("e-2-b", "eval", &["t-2"]),
+            candidate("e-1-c", "eval", &["t-1"]),
+            candidate("e-2-c", "eval", &["t-2"]),
+        ];
+        assert_eq!(
+            shown(&plan(&jobs, &JobArrayConfig::default())),
+            [
+                "train:t-1@0,t-2@1 after=[]",
+                "eval:e-1-a@0,e-1-b@1,e-1-c@2 after=[t-1]",
+                "eval:e-2-a@0,e-2-b@1,e-2-c@2 after=[t-2]",
+            ]
+        );
+    }
+
+    /// Of a sweep whose trainings have one evaluation or several, those with
+    /// one are paired and the others are an array each.
+    #[test]
+    fn a_job_that_others_wait_with_is_not_paired() {
+        let jobs = vec![
+            candidate("t-1", "train", &[]),
+            candidate("t-2", "train", &[]),
+            candidate("t-3", "train", &[]),
+            candidate("e-1", "eval", &["t-1"]),
+            candidate("e-2-a", "eval", &["t-2"]),
+            candidate("e-2-b", "eval", &["t-2"]),
+            candidate("e-3", "eval", &["t-3"]),
+        ];
+        assert_eq!(
+            shown(&plan(&jobs, &JobArrayConfig::default())),
+            [
+                "train:t-1@0,t-2@1,t-3@2 after=[]",
+                "eval:e-1@0,e-3@2 after=[] aftercorr=t-1",
+                "eval:e-2-a@0,e-2-b@1 after=[t-2]",
+            ]
+        );
+    }
+
+    /// A job that waits for a task of each of two arrays pairs with neither.
+    #[test]
+    fn a_job_that_waits_for_two_tasks_is_submitted_alone() {
+        let jobs = vec![
+            candidate("m-1", "model", &[]),
+            candidate("m-2", "model", &[]),
+            candidate("d-1", "data", &[]),
+            candidate("d-2", "data", &[]),
+            candidate("e-1", "eval", &["m-1", "d-1"]),
+            candidate("e-2", "eval", &["m-2", "d-2"]),
+        ];
+        assert_eq!(
+            shown(&plan(&jobs, &JobArrayConfig::default())),
+            [
+                "model:m-1@0,m-2@1 after=[]",
+                "data:d-1@0,d-2@1 after=[]",
+                "eval:e-1@0 after=[d-1,m-1]",
+                "eval:e-2@0 after=[d-2,m-2]",
             ]
         );
     }

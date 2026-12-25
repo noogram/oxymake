@@ -79,26 +79,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A sweep of one rule is submitted as one SLURM job array.** Several
-  instances of one rule, submitted in the same run with the same `sbatch`
-  options, now go to SLURM as a single `sbatch --array`, within the site's
-  `MaxArraySize` (read from `scontrol show config`). Jobs join one array when
-  they wait for exactly the same jobs — a training then its evaluations, or
-  nothing at all, which is the plain sweep — or when each waits for one task of
-  a single upstream array, which `aftercorr:` pairs task for task, the
-  upstream's indexes and their holes included. Everything else keeps one
-  `sbatch` per job, with `afterok:<array>_<index>` where the upstream is a
-  task. Nothing else about a job changes: each task keeps its own directory,
-  `job.sh`, `started`, `ended`, log, `state.db` row and cache entry, so
-  `ox status`, `ox logs` and `ox cancel` work on one task, cancelling one
-  leaves the others, and a later run submits again only the tasks that failed.
-  A rule that declares `resume` may be submitted in an array. Turn arrays off
-  with `[executor.slurm.job_array] enabled = false`, and cap how many tasks run
-  at once with `max_concurrent`. `--slurm-api` keeps one submission per job. A
-  site that limits how many jobs one may submit at once counts every task of an
-  array, and refuses an array over that limit whole: the message `ox` prints
-  then says so, and names the setting that submits the rule one job at a time
-  (#75).
+- **A sweep of one rule is submitted as one SLURM job array.** Several instances
+  of one rule, submitted in the same run with the same `sbatch` options, now go
+  to SLURM as a single `sbatch --array`, within the site's `MaxArraySize` (read
+  from `scontrol show config`). Jobs join one array when they wait for exactly
+  the same jobs — a training then its evaluations, or nothing at all, which is
+  the plain sweep — or when each waits for a task of its own in one upstream
+  array, which `aftercorr:` pairs task for task, the upstream's indexes and
+  their holes included. The paired arrays have ten tasks at most, the number
+  SLURM follows one by one: beyond it, a task whose upstream failed could start.
+  Everything else keeps one `sbatch` per job, with `afterok:<array>_<index>`
+  where the upstream is a task. Nothing else about a job changes: each task
+  keeps its own directory, `job.sh`, `started`, `ended`, log, `state.db` row and
+  cache entry, so `ox status`, `ox logs` and `ox cancel` work on one task,
+  cancelling one leaves the others, and a later run submits again only the tasks
+  that failed. A rule that declares `resume` may be submitted in an array. Turn
+  arrays off with `[executor.slurm.job_array] enabled = false`, and cap how many
+  tasks of each array run at once with `max_concurrent`. `--slurm-api` keeps one
+  submission per job. A site that limits how many jobs one may submit at once
+  counts every task of an array, and refuses an array over that limit whole: the
+  message `ox` prints then says so, and names the setting that submits the rule
+  one job at a time (#75).
 - **A rule can say how many executions a SLURM job may use, so that work longer
   than one allocation resumes instead of being lost.**
   `resume = { attempts = 10, notice = "5m" }` beside a `time` resource bounds

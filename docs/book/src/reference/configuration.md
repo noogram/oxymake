@@ -59,7 +59,7 @@ these keys:
 | `token_cmd` | none | Command whose stdout is the `slurmrestd` JWT, for the address this file names |
 | `poll_interval` | `30` | Seconds, 1 to 86 400: the shortest time between two questions one `ox` process asks SLURM. It grows to four times that while no job changes state |
 | `job_array.enabled` | `true` | Whether a sweep of one rule is submitted as one job array |
-| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1 |
+| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1. A sweep cut into several arrays may run that many for each |
 
 `--partition`, `--account`, `--qos` and `--slurm-api` on `ox run` override the
 file. In `staging_dir`, a leading `~` and each `$NAME` or `${NAME}` is replaced

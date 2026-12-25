@@ -389,10 +389,15 @@ and
 
 - either they wait for exactly the same jobs — one training then its
   evaluations is the usual case, and the array carries that one `afterok:` —
-  possibly for none, which is the plain sweep;
-- or each waits for one task of a single upstream array: the array takes the
+  possibly for none, which is the plain sweep. When the trainings are a sweep
+  themselves, the evaluations of each are one array;
+- or each waits for a task of its own in one upstream array: the array takes the
   upstream's indexes, holes included, and `aftercorr:` pairs them task for
-  task. Jobs they all wait for besides are added as `afterok:`.
+  task. Jobs they all wait for besides are added as `afterok:`. These arrays
+  have ten tasks at most, and a longer sweep makes several: SLURM follows ten
+  waiting tasks of such an array one by one (`correspond_after_task_cnt`) and
+  the others as a whole, and once it has forgotten the upstream array it starts
+  those others, even the one whose own upstream failed.
 
 Everything else keeps one `sbatch` per job, with `afterok:<array>_<index>`
 where the upstream is a task of an array. An array needs at least two jobs, and
@@ -404,6 +409,10 @@ The submission identifier of a task is `<array>_<index>`, which is what
 `--dependency=afterok:` all take as it is. So `ox status`, `ox logs` and
 `ox cancel` work on one task: cancelling one leaves the others, and a run that
 follows submits again only the tasks that failed.
+
+Cancel a task with `ox cancel` rather than `scancel`: it cancels the jobs that
+wait for the task as well. SLURM keeps no record of a task that `scancel` removes
+from an array before it starts, and may then start the jobs that waited for it.
 
 ```text
 #!/bin/bash
@@ -1333,7 +1342,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd`, for the address this file names |
 | `poll_interval` | `30` | Seconds between two questions to SLURM, 1 to 86 400 |
 | `job_array.enabled` | `true` | Whether a sweep of one rule is submitted as one [job array](#job-arrays) |
-| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1 |
+| `job_array.max_concurrent` | none | How many tasks of one array may run at once (the `%<n>` of `--array`); at least 1. A sweep cut into several arrays may run that many for each |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
 
