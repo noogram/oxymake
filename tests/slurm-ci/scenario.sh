@@ -1346,6 +1346,75 @@ else
     fi
 fi
 
+# --- two sweeps paired task for task, longer than SLURM follows one by one -------
+# Under `aftercorr` the controller looks at ten waiting tasks of an array one by
+# one, and at the rest of it as a whole. Once it has forgotten the upstream array
+# (MinJobAge), nothing holds that rest any more: the task whose own upstream
+# failed would run as well, on whatever file the failure left behind.
+PAIRDIR=$WORK/array-pair
+project "$PAIRDIR"
+mkdir -p "$PAIRDIR/in"
+pair_targets=""
+for sample in a b c d e f g h i j k l; do
+    printf '%s\n' "$sample" > "$PAIRDIR/in/$sample.txt"
+    pair_targets="$pair_targets out/$sample.txt"
+done
+# The last of the twelve tasks upstream writes its file and then fails.
+cat >> "$PAIRDIR/Oxymakefile.toml" <<'TOML'
+[rule.pairfirst]
+input = ["in/{sample}.txt"]
+output = ["mid/{sample}.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+mkdir -p mid
+cp {input} {output}
+if [ "$SLURM_ARRAY_TASK_ID" = 11 ]; then echo {sample} > failed; exit 1; fi
+"""
+
+[rule.pairsecond]
+input = ["mid/{sample}.txt"]
+output = ["out/{sample}.txt"]
+resources = { cpus = 2, mem_mb = 128, time = "0:05:00" }
+shell = "mkdir -p out && cp {input} {output}"
+TOML
+# One of the node's two CPUs is held, and every task downstream asks for both:
+# none starts before the controller has forgotten the array upstream.
+holder=$(sbatch --parsable --job-name=holder --cpus-per-task=1 --mem=64M --time=0:15:00 \
+    --output=/dev/null --wrap "sleep 900" 2> /dev/null)
+until_true 120 is_state "$holder" RUNNING || echo "   the job that holds a CPU did not start"
+pair_before=$(next_id)
+# shellcheck disable=SC2086 # each word is a target
+(cd "$PAIRDIR" && "$OX" run $pair_targets --executor slurm > run.log 2>&1)
+pair_first=$(job_named "$pair_before" pairfirst || true)
+pair_held=no
+if [ -n "$pair_first" ] && until_true 400 forgotten "$pair_first" &&
+    is_state "$holder" RUNNING && [ ! -e "$PAIRDIR/out" ]; then
+    pair_held=yes
+fi
+scancel "$holder" 2> /dev/null
+until_true 300 queue_empty || echo "   the queue was not empty after 300 s"
+pair_failed=$(cat "$PAIRDIR/failed" 2> /dev/null)
+pair_states=$(units_say "$PAIRDIR" | tr ' ' '\n')
+if [ "$pair_held" = no ] || [ -z "$pair_failed" ]; then
+    for id in array-pair-failed-upstream array-pair-the-others-ran; do
+        ko "$id" "array '$pair_first' was not forgotten with a failed task ('$pair_failed') before the next started: $(tail -3 "$PAIRDIR/run.log" | tr '\n' ' ')"
+    done
+else
+    if [ ! -e "$PAIRDIR/out/$pair_failed.txt" ] &&
+        [ "$(grep -c '^pairsecond=cancelled$' <<< "$pair_states")" = 1 ]; then
+        ok array-pair-failed-upstream
+    else
+        ko array-pair-failed-upstream \
+            "the task after the failed one ($pair_failed) ran: $(ls "$PAIRDIR/out" 2> /dev/null | tr '\n' ' '), states $(sort <<< "$pair_states" | uniq -c | tr '\n' ' ')"
+    fi
+    pair_ran=$(grep -c '^pairsecond=completed$' <<< "$pair_states")
+    if [ "$pair_ran" = 11 ]; then
+        ok array-pair-the-others-ran
+    else
+        ko array-pair-the-others-ran "$pair_ran of the 11 tasks whose upstream succeeded completed"
+    fi
+fi
+
 # =================================================================================
 # 8. The same work through slurmrestd.
 # =================================================================================
