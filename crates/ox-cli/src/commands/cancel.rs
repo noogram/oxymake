@@ -76,7 +76,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     // Jobs that have ended are not cancelled. When SLURM cannot say, the
     // attempt to cancel below decides.
-    if let Err(error) = slurm_records::reconcile(&db, || slurm_records::token_cmd(&args.file)) {
+    if let Err(error) = slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
         eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
     }
 
@@ -95,7 +95,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     // so selecting any member also cancels its active siblings.
     let selected = super::ray_remote::stop_selected(&db, selected)?;
     let slurm_cancelled =
-        slurm_records::cancel(&db, &selected, || slurm_records::token_cmd(&args.file))?;
+        slurm_records::cancel(&db, &selected, || slurm_records::file_token(&args.file))?;
     let cancelled_ids = db.cancel_job_ids(&selected)?;
     slurm_records::close_runs(&db)?;
 

@@ -251,8 +251,8 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
         }
     }
     // Whatever the target run: jobs of any run may still be with SLURM.
-    let slurm_jobs = match slurm_records::reconcile(&db, || slurm_records::token_cmd(&args.file)) {
-        Ok(jobs) => jobs,
+    let slurm_jobs = match slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
+        Ok(reconciled) => reconciled.live,
         Err(error) => {
             let reason = format!("{error:#}");
             if let Some(rid) = args.run.as_deref()

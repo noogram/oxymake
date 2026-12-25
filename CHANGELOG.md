@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not accuracy: the end of a job that takes two seconds is seen up to 30
   seconds after it happens. On a cluster of one's own, set
   `poll_interval = 5` — or lower — in `[executor.slurm]` (#70).
+- **A `token_cmd` is no longer sent to an address its own file does not name.**
+  `ox status`, `ox cancel` and `ox run` read every SLURM run of the project,
+  whichever workflow file is on the command line, and they used to mint a token
+  with that file's `token_cmd` for every recorded `api_url`. A file's
+  `token_cmd` now authenticates only an address the file names, or any address
+  when the file names none; for another address `SLURM_JWT` is used if it is
+  set, and otherwise that address is not asked at all and the command names it.
+  The runs at every other address are still read, and a run whose own jobs sit
+  at an unreadable address stops instead of running under them. `--slurm-api`
+  follows the same rule on submission (#70).
 - **A rule's `mem_gb` is now sent to SLURM**, as `--mem`. It used to be ignored,
   so a job ran with the memory of the partition. On a site that refuses this
   option, set `omit_flags = ["--mem"]` in `[executor.slurm]` (#70).

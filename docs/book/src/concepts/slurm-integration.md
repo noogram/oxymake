@@ -772,6 +772,16 @@ The token comes from `token_cmd` if that key is set and its command prints
 something; otherwise from `SLURM_JWT`; otherwise requests go unauthenticated.
 `token_cmd` is run once, when the executor is built.
 
+**A `token_cmd` belongs to the address its own file names.** A project may hold
+several workflow files, each with its own `api_url`, and `ox status`,
+`ox cancel` and `ox run` read every run of the project whichever file is on the
+command line. A file's `token_cmd` is therefore used for a recorded address
+only when the file names no `api_url` or names that one; for another address
+`SLURM_JWT` is used if it is set, and otherwise that address is not asked at
+all and the command says which one it was. The runs at every other address are
+still read. `--slurm-api` follows the same rule: pointing it at another server
+does not send it the token the file mints.
+
 ```bash
 # Obtain a token for the current user (valid 1 hour)
 scontrol token lifespan=3600
@@ -939,7 +949,7 @@ extra_flags = ["--mail-type=FAIL", "--mail-user=user@lab.edu"]
 | `extra_flags` | `[]` | Additional `#SBATCH` flags. An entry is read as `sbatch` reads the line — words, then options in any spelling (`-C x`, `--constraint=x`), several per entry if you like — and it is configuration, so a rule overrides whichever options of the [resource table](#resource-mapping) it names. Any other option still reaches the script as written |
 | `omit_flags` | `[]` | SLURM options never sent, on either path; long names only, as in `["--mem"]` |
 | `api_url` | none | `slurmrestd` URL; setting it selects REST mode |
-| `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd` |
+| `token_cmd` | none | Command whose standard output is the JWT for `slurmrestd`, for the address this file names |
 | `poll_interval` | `30` | Seconds between two questions to SLURM, at least 1 |
 
 `ox run --partition`, `--account`, `--qos` and `--slurm-api` override the file.
