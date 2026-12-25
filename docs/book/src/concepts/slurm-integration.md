@@ -614,7 +614,10 @@ named token such as `api_slots` is a legitimate resource that the local
 scheduler counts and `--resource-budget` honours.
 
 **Mutual exclusion**: `--mem` and `--mem-per-cpu` cannot both be specified.
-OxyMake validates this at submission time and returns a clear error.
+Asking for both in one rule, or both in `[executor.slurm]`, stops the run before
+anything is submitted. Across the two levels there is no conflict: a rule's
+memory replaces whichever spelling the configuration used, as it replaces any
+other option of the table.
 
 `ox run --dry-run --executor slurm` prints the options of each job, and the
 `dry_run_job` event of `--json` carries them as `slurm_options`:

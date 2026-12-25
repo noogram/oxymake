@@ -107,8 +107,10 @@ pub struct JobOptions {
     /// `nomultithread` can be expressed, so [`compute`] refuses another value
     /// when, and only when, the run submits through `slurmrestd`.
     pub hint: Option<String>,
-    /// `extra_flags` entries with no option of their own here. The script
-    /// carries them verbatim; `slurmrestd` cannot be told about them.
+    /// The options of `extra_flags` this module carries no field for, each
+    /// with the words that follow it, written so `sbatch` reads them back
+    /// unchanged. The script carries them; `slurmrestd` cannot be told about
+    /// them, and the run says so once.
     pub unmapped_flags: Vec<String>,
 }
 
@@ -760,9 +762,9 @@ impl JobOptions {
     }
 
     /// The options as `sbatch` arguments: every directive of
-    /// [`JobOptions::directives`], then the `extra_flags` entries this module
-    /// carries no option for, verbatim — the script is all they reach. Used
-    /// for the `#SBATCH` lines and for `ox run --dry-run`.
+    /// [`JobOptions::directives`], then [`JobOptions::unmapped_flags`] — the
+    /// script is all those reach. Used for the `#SBATCH` lines and for
+    /// `ox run --dry-run`.
     pub fn as_flags(&self) -> Vec<String> {
         let mut flags: Vec<String> = self
             .directives()
@@ -931,7 +933,11 @@ mod tests {
             assert_eq!(time_minutes(text, "time").unwrap(), 0, "{text}");
         }
         for bad in ["", "soon", "1:2:3:4", "2:90"] {
-            assert!(time_minutes(bad, "time").is_err(), "{bad} must be refused");
+            // Refusing an option's value is not a resource conflict (#70).
+            assert!(
+                matches!(time_minutes(bad, "time"), Err(SlurmError::InvalidOption(_))),
+                "{bad} must be refused as an invalid option"
+            );
         }
     }
 

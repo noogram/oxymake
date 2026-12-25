@@ -12,10 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rule can choose its SLURM account, node feature and threading: `account`,
   `constraint` and `hint` join the keys a rule's `resources` accepts, with the
   same precedence as `partition` and `qos` — the rule overrides
-  `[executor.slurm]`. `hint` accepts only `"nomultithread"`, the one hint
-  `slurmrestd` can be given. A workflow can therefore prepare data on CPU nodes
-  and train on GPU nodes of a named generation, charged to different accounts
-  (#70).
+  `[executor.slurm]`. `hint` takes any value `sbatch` takes; a run submitting
+  through `slurmrestd` accepts only `"nomultithread"`, the one hint that API can
+  be given. A workflow can therefore prepare data on CPU nodes and train on GPU
+  nodes of a named generation, charged to different accounts (#70).
 - A rule's resources now reach SLURM through `slurmrestd` as well. A job is
   submitted with one option list, computed once from the configuration and then
   the rule; the job script writes it as `#SBATCH` directives and a REST request
@@ -43,8 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this way is silent and `--dry-run` does not show it (#70).
 - A SLURM run (`ox run --executor slurm`) refuses a resource value it cannot
   turn into an option before submitting anything, instead of dropping it: a
-  memory size or time limit it cannot read, a `hint` other than
-  `"nomultithread"`, or a value holding a line break (#70).
+  memory size or time limit it cannot read, a value holding a line break, or —
+  with `api_url` only — a `hint` other than `"nomultithread"` (#70).
+- `mem_gb`, the memory key the format reference recommends, now reaches SLURM as
+  `--mem` in gibibytes, a fraction allowed, where a SLURM run used to ignore it.
+  It counts among the mutually exclusive memory keys (#70).
+- A job with no time limit is submitted as one: `time = 0`, `"UNLIMITED"` and
+  `"INFINITE"` all mean no limit, written `--time=UNLIMITED` on the script and
+  as an infinite `time_limit` through `slurmrestd` (#70).
 - A SLURM run can be submitted, left, and resumed. `ox run --executor slurm`
   returns once the jobs are with the cluster, and nothing has to stay alive on
   the login node. `ox status`, `ox cancel` and the next `ox run` each ask SLURM
