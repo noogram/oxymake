@@ -444,28 +444,47 @@ fn resolve_job_environment(
 fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<String> {
     use ox_core::model::EnvSpec;
     let script = script_path.display().to_string();
+    // uv looks for a project from the working directory upwards, so one in a
+    // sub-directory has to be named, here as in the wrapper (#73).
+    let project = |project: &Option<String>| -> Vec<String> {
+        project
+            .as_deref()
+            .map(std::path::Path::new)
+            .and_then(std::path::Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| {
+                vec![
+                    "--project".to_string(),
+                    parent.to_string_lossy().into_owned(),
+                ]
+            })
+            .unwrap_or_default()
+    };
     match &job.environment {
         Some(EnvSpec::Uv {
+            project: declared,
             requirements: Some(req),
-            ..
-        }) => vec![
-            "uv".into(),
-            "run".into(),
-            "--with-requirements".into(),
-            req.clone(),
-            "--".into(),
-            "python3".into(),
-            script,
-        ],
+        }) => {
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            argv.extend(project(declared));
+            argv.extend([
+                "--with-requirements".to_string(),
+                req.clone(),
+                "--".to_string(),
+                "python3".to_string(),
+                script,
+            ]);
+            argv
+        }
         Some(EnvSpec::Uv {
-            requirements: None, ..
-        }) => vec![
-            "uv".into(),
-            "run".into(),
-            "--".into(),
-            "python3".into(),
-            script,
-        ],
+            project: declared,
+            requirements: None,
+        }) => {
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            argv.extend(project(declared));
+            argv.extend(["--".to_string(), "python3".to_string(), script]);
+            argv
+        }
         _ => vec!["python3".into(), script],
     }
 }
@@ -1463,9 +1482,7 @@ mod tests {
                 Some(EnvSpec::Conda {
                     env: "configs/ml-env.yaml".into(),
                 }),
-                "conda env create -f 'configs/ml-env.yaml' -n 'ml-env' --yes 2>/dev/null || \
-                 conda env update -f 'configs/ml-env.yaml' -n 'ml-env' --prune; \
-                 conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'python train.py'",
+                "conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'python train.py'",
             ),
             (
                 Some(EnvSpec::Docker {
@@ -1551,10 +1568,12 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'env.yaml'"));
-        assert!(cmd.contains("-n 'env'"));
-        assert!(cmd.contains("conda env update -f 'env.yaml'"));
-        assert!(cmd.contains("conda run --no-capture-output -n 'env'"));
+        // The environment the file describes is made ready once, before the
+        // first job, by the step of `ox run` that prepares environments.
+        assert_eq!(
+            cmd,
+            "conda run --no-capture-output -n 'env' -- '/bin/bash' -c 'python train.py'"
+        );
     }
 
     #[test]
@@ -1567,8 +1586,10 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'environment.yml'"));
-        assert!(cmd.contains("-n 'environment'"));
+        assert!(
+            cmd.starts_with("conda run --no-capture-output -n 'environment' --"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -1581,8 +1602,10 @@ mod tests {
             ox_core::model::DEFAULT_SHELL,
         )
         .unwrap();
-        assert!(cmd.contains("conda env create -f 'configs/ml-env.yaml'"));
-        assert!(cmd.contains("-n 'ml-env'"));
+        assert!(
+            cmd.starts_with("conda run --no-capture-output -n 'ml-env' --"),
+            "{cmd}"
+        );
     }
 
     #[test]

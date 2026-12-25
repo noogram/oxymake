@@ -21,8 +21,8 @@ use ox_core::event::EventBus;
 use ox_core::hashing::{hash_kv_map, update_field, update_opt_field};
 use ox_core::job_graph::JobGraph;
 use ox_core::model::{
-    ConcreteJob, ContentHash, Event, ExecutionBlock, GateId, JobId, OutputRef, ResourceValue,
-    RunReason,
+    ConcreteJob, ContentHash, EnvSpec, Event, ExecutionBlock, GateId, JobId, OutputRef,
+    ResourceValue, RunReason,
 };
 use ox_core::resolver::ResolveRequest;
 use ox_core::resource::{TOKEN_SCALE, TokenAmount, normalize_resources};
@@ -2089,7 +2089,6 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             paths.push(path.clone());
                         }
                         if let Some(environment) = &job.environment {
-                            use ox_core::model::EnvSpec;
                             match environment {
                                 EnvSpec::Uv {
                                     project,
@@ -2402,20 +2401,30 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         );
     }
 
-    // The environments of the jobs about to be submitted, made ready here, on
-    // the submitting host, before the first `sbatch`: the job scripts resolve
-    // and download nothing, because the compute nodes of many sites have no
-    // route to the network (#73). Only the jobs this run submits, and only
-    // once per distinct environment; a job a local override keeps here is
-    // prepared by the local executor as it always was.
-    if args.executor == "slurm" {
+    // The environments made ready here, on the submitting host, before the
+    // first job: a job that goes to SLURM runs on a compute node, and the
+    // nodes of many sites have no route to the network, so its script resolves
+    // and downloads nothing. A conda environment described by a YAML file is
+    // prepared here whatever the executor, because several jobs creating or
+    // updating one environment at the same time destroy it. Every other
+    // environment of a job that stays on this host is still prepared by the
+    // local executor's own wrapper, as before (#73).
+    {
         let to_prepare: Vec<&ConcreteJob> = job_graph
             .topological_order()
             .unwrap_or_default()
             .into_iter()
             .filter(|id| !skip_jobs.contains(*id) && !live.contains_key(*id))
             .filter_map(|id| job_graph.get_job(id))
-            .filter(|job| job.executor.as_deref() != Some("local"))
+            .filter(|job| {
+                let to_slurm = args.executor == "slurm" && job.executor.as_deref() != Some("local");
+                to_slurm
+                    || matches!(
+                        &job.environment,
+                        Some(EnvSpec::Conda { env })
+                            if ox_core::environment::is_conda_file(env)
+                    )
+            })
             .collect();
         environments::prepare(&to_prepare, &project_dir)?;
     }

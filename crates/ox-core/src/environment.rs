@@ -7,7 +7,9 @@
 //! there the wrapper resolves nothing, and whatever the environment needs is
 //! made ready before submission, by [`preparation`] (#73).
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::model::EnvSpec;
 
@@ -42,6 +44,9 @@ pub fn is_conda_file(env: &str) -> bool {
 /// The name of the conda environment a rule declares: the value itself when
 /// it names an environment, and the file stem when it names a YAML file, so
 /// that repeated runs reuse the environment the file describes.
+///
+/// Two rules whose files have the same name therefore share one environment,
+/// whatever directory each file is in.
 pub fn conda_env_name(env: &str) -> &str {
     if is_conda_file(env) {
         Path::new(env)
@@ -53,24 +58,41 @@ pub fn conda_env_name(env: &str) -> &str {
     }
 }
 
-/// Whether an image reference names a file or a registry to pull from.
+/// Whether an image reference names a path or a registry to pull from.
 fn is_image_uri(image: &str) -> bool {
     image.contains("://")
 }
 
+/// uv looks for a project from the working directory upwards, so a project
+/// file in a sub-directory is not found and the command runs outside it. When
+/// the rule names one, the directory is passed; the working directory is
+/// unchanged either way.
+fn uv_project(project: Option<&String>) -> String {
+    project
+        .map(Path::new)
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| format!(" --project {}", quote(&parent.to_string_lossy())))
+        .unwrap_or_default()
+}
+
 /// How the container runner is spelled here: `apptainer`, or `singularity`
-/// on a site that has only the older name. Read on the host that generates
-/// the command, which for a SLURM run is the submitting host.
+/// on a site that has only the older name. Read from `PATH` once per process,
+/// and only for a rule that names a container.
 pub fn container_command() -> &'static str {
-    fn on_path(program: &str) -> bool {
-        std::env::var_os("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
-    }
-    if !on_path("apptainer") && on_path("singularity") {
-        "singularity"
-    } else {
-        "apptainer"
-    }
+    static FOUND: OnceLock<&'static str> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        fn on_path(program: &str) -> bool {
+            std::env::var_os("PATH").is_some_and(|path| {
+                std::env::split_paths(&path).any(|dir| dir.join(program).exists())
+            })
+        }
+        if !on_path("apptainer") && on_path("singularity") {
+            "singularity"
+        } else {
+            "apptainer"
+        }
+    })
 }
 
 /// How to wrap a command in the environment its rule declares.
@@ -82,8 +104,8 @@ pub struct Wrap<'a> {
     /// wrapper is told to stay offline, and the environment is prepared
     /// before the command is sent there.
     pub offline: bool,
-    /// What [`container_command`] found, or `apptainer` where the question
-    /// does not arise.
+    /// The container runner to use, or empty to ask [`container_command`]
+    /// when the rule actually names a container.
     pub container: &'a str,
 }
 
@@ -94,6 +116,15 @@ impl<'a> Wrap<'a> {
             shell,
             offline: false,
             container: "apptainer",
+        }
+    }
+
+    /// A wrapper for a command that will run where nothing can be resolved.
+    pub fn offline(shell: &'a str) -> Self {
+        Self {
+            shell,
+            offline: true,
+            container: "",
         }
     }
 }
@@ -112,13 +143,17 @@ pub struct Wrapped {
 
 /// The options a generated job script sets for itself, kept for a command a
 /// wrapper hands to a shell of its own: without them a line that fails in the
-/// middle of a wrapped command would no longer end the job.
+/// middle of a wrapped command would no longer end the job. Only for a shell
+/// that has them — a command written for `fish` or for `python` is left alone.
 fn keep_options(shell: &str) -> &'static str {
-    let bash_like = shell.ends_with("bash") || shell.ends_with("zsh");
-    if bash_like {
-        "set -euo pipefail\n"
-    } else {
-        "set -eu\n"
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell);
+    match name {
+        "bash" | "zsh" | "ksh" => "set -euo pipefail\n",
+        "sh" | "dash" => "set -eu\n",
+        _ => "",
     }
 }
 
@@ -160,20 +195,10 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                     ),
                     command: command.to_string(),
                 })
-            } else if is_conda_file(name) {
-                plain(format!(
-                    "conda env create -f {} -n {} --yes 2>/dev/null || \
-                     conda env update -f {} -n {} --prune; \
-                     conda run --no-capture-output -n {} -- {} -c {}",
-                    quote(name),
-                    quote(env_name),
-                    quote(name),
-                    quote(env_name),
-                    quote(env_name),
-                    quote(how.shell),
-                    quote(command),
-                ))
             } else {
+                // A file is created or updated once, before the first job, by
+                // the step of `ox run` that prepares environments: several
+                // jobs updating one environment at the same time destroy it.
                 plain(format!(
                     "conda run --no-capture-output -n {} -- {} -c {}",
                     quote(env_name),
@@ -198,20 +223,26 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                 quote(command),
             ))
         }
-        Some(EnvSpec::Uv { requirements, .. }) => {
-            // The project file is discovered by uv itself and never passed on
-            // the command line. Offline, nothing is resolved: `--no-sync`
-            // uses the virtual environment `uv sync` made before submission,
-            // and `--with-requirements` finds in the cache what the
-            // preparation resolved there.
+        Some(EnvSpec::Uv {
+            project,
+            requirements,
+        }) => {
+            // Offline, nothing is resolved: `--no-sync` uses the virtual
+            // environment the preparation made, and `--with-requirements`
+            // finds in the cache what the preparation resolved there. Without
+            // `--no-sync`, uv syncs a project it finds beside the
+            // requirements file, which offline it cannot.
             let flags = match (how.offline, requirements) {
                 (false, None) => String::new(),
                 (false, Some(req)) => format!(" --with-requirements {}", quote(req)),
                 (true, None) => " --no-sync --offline".into(),
-                (true, Some(req)) => format!(" --offline --with-requirements {}", quote(req)),
+                (true, Some(req)) => {
+                    format!(" --no-sync --offline --with-requirements {}", quote(req))
+                }
             };
             plain(format!(
-                "uv run{flags} -- {} -c {}",
+                "uv run{}{flags} -- {} -c {}",
+                uv_project(project.as_ref()),
                 quote(how.shell),
                 quote(&inner())
             ))
@@ -234,9 +265,13 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                         .into(),
                 });
             }
+            let runner = if how.container.is_empty() {
+                container_command()
+            } else {
+                how.container
+            };
             plain(format!(
-                "{} exec {} {} -c {}",
-                how.container,
+                "{runner} exec {} {} -c {}",
                 quote(image),
                 quote(how.shell),
                 quote(&inner()),
@@ -267,28 +302,40 @@ pub fn label(env: &EnvSpec) -> String {
     }
 }
 
+/// The declared variables the tool of an environment may read, so that two
+/// jobs share one preparation when their environment *and* these agree. A
+/// variable of the rule's own (`SEED = "{sample}"`) must not make one
+/// preparation per job.
+pub fn tool_variables(declared: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const PREFIXES: [&str; 6] = [
+        "UV_",
+        "CONDA_",
+        "NIX_",
+        "APPTAINER_",
+        "SINGULARITY_",
+        "XDG_",
+    ];
+    declared
+        .iter()
+        .filter(|(name, _)| {
+            matches!(name.as_str(), "PATH" | "HOME")
+                || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
 /// One command of a preparation, run on the submitting host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareStep {
     /// The program and its arguments, run without a shell.
     pub argv: Vec<String>,
-    /// A failure of this step is one of its expected outcomes — the
-    /// environment is already there — and does not stop the run.
-    pub optional: bool,
 }
 
 impl PrepareStep {
-    fn required(argv: &[&str]) -> Self {
+    fn new(argv: &[&str]) -> Self {
         Self {
             argv: argv.iter().map(|word| (*word).to_string()).collect(),
-            optional: false,
-        }
-    }
-
-    fn optional(argv: &[&str]) -> Self {
-        Self {
-            optional: true,
-            ..Self::required(argv)
         }
     }
 
@@ -302,8 +349,10 @@ impl PrepareStep {
 /// environment is sent to a node that cannot resolve or download anything.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Preparation {
-    /// A file the rule names, which must be there before submission.
-    pub file: Option<String>,
+    /// What the rule names and the host must already have. An Apptainer image
+    /// may be a directory (a sandbox), so these are checked for existence,
+    /// not for being files.
+    pub paths: Vec<String>,
     /// Commands to run, in order, in the project directory.
     pub steps: Vec<PrepareStep>,
 }
@@ -318,25 +367,17 @@ pub struct Preparation {
 pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
     // The refusals belong to the wrapper: asking it here keeps one answer to
     // the question of what a compute node can enter.
-    wrap(
-        "true",
-        Some(env),
-        &Wrap {
-            shell: "/bin/sh",
-            offline: true,
-            container: "apptainer",
-        },
-    )?;
+    wrap("true", Some(env), &Wrap::offline("/bin/sh"))?;
     Ok(match env {
         EnvSpec::System => Preparation::default(),
         EnvSpec::Uv {
+            project,
             requirements: Some(req),
-            ..
         } => Preparation {
-            file: Some(req.clone()),
+            paths: project.iter().chain([req]).cloned().collect(),
             // Resolved and downloaded into uv's cache, where the job finds it
             // again with `--offline --with-requirements`.
-            steps: vec![PrepareStep::required(&[
+            steps: vec![PrepareStep::new(&[
                 "uv",
                 "run",
                 "--with-requirements",
@@ -345,46 +386,64 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
                 "true",
             ])],
         },
-        EnvSpec::Uv { .. } => Preparation {
-            file: None,
-            // uv discovers the project file itself, here as in the job.
-            steps: vec![PrepareStep::required(&["uv", "sync"])],
-        },
+        EnvSpec::Uv {
+            project,
+            requirements: None,
+        } => {
+            // Not `uv sync`: it uninstalls what the project's extras put in
+            // the environment (`uv sync --extra gpu` then `uv sync` removes
+            // the extra), and on a GPU site that extra is often torch.
+            // `uv run -- true` is what the local executor does before a
+            // command, and it leaves the environment as the rule found it.
+            let mut argv = vec!["uv".to_string(), "run".to_string()];
+            if let Some(parent) = project
+                .as_ref()
+                .map(Path::new)
+                .and_then(Path::parent)
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                argv.push("--project".into());
+                argv.push(parent.to_string_lossy().into_owned());
+            }
+            argv.push("--".into());
+            argv.push("true".into());
+            Preparation {
+                paths: project.iter().cloned().collect(),
+                steps: vec![PrepareStep { argv }],
+            }
+        }
         EnvSpec::Conda { env: name } => {
             let env_name = conda_env_name(name);
             if is_conda_file(name) {
                 Preparation {
-                    file: Some(name.clone()),
-                    steps: vec![
-                        PrepareStep::optional(&[
-                            "conda", "env", "create", "-f", name, "-n", env_name, "--yes",
-                        ]),
-                        PrepareStep::required(&[
-                            "conda", "env", "update", "-f", name, "-n", env_name, "--prune",
-                        ]),
-                    ],
+                    paths: vec![name.clone()],
+                    // Not `conda env create --yes`, which removes an
+                    // environment that is already there and builds it again,
+                    // under the jobs still using it. `env update` creates a
+                    // missing environment and leaves an existing one in place.
+                    steps: vec![PrepareStep::new(&[
+                        "conda", "env", "update", "-f", name, "-n", env_name, "--prune",
+                    ])],
                 }
             } else {
                 Preparation {
-                    file: None,
+                    paths: vec![],
                     // Not a creation: a named environment the submitting host
                     // cannot enter is a mistake in the rule, not something to
                     // build here.
-                    steps: vec![PrepareStep::required(&[
+                    steps: vec![PrepareStep::new(&[
                         "conda", "run", "-n", env_name, "--", "true",
                     ])],
                 }
             }
         }
         EnvSpec::Apptainer { image } => Preparation {
-            file: Some(image.clone()),
+            paths: vec![image.clone()],
             steps: vec![],
         },
         EnvSpec::Nix { expr } => Preparation {
-            file: None,
-            steps: vec![PrepareStep::required(&[
-                "nix", "develop", expr, "-c", "true",
-            ])],
+            paths: vec![],
+            steps: vec![PrepareStep::new(&["nix", "develop", expr, "-c", "true"])],
         },
         // Refused above.
         EnvSpec::Docker { .. } => Preparation::default(),
@@ -399,9 +458,15 @@ mod tests {
 
     fn offline(shell: &str) -> Wrap<'_> {
         Wrap {
-            shell,
-            offline: true,
             container: "apptainer",
+            ..Wrap::offline(shell)
+        }
+    }
+
+    fn uv(project: Option<&str>, requirements: Option<&str>) -> EnvSpec {
+        EnvSpec::Uv {
+            project: project.map(str::to_string),
+            requirements: requirements.map(str::to_string),
         }
     }
 
@@ -417,18 +482,12 @@ mod tests {
     fn offline_wrappers_resolve_nothing() {
         for (env, expected) in [
             (
-                EnvSpec::Uv {
-                    project: Some("pyproject.toml".into()),
-                    requirements: None,
-                },
+                uv(Some("pyproject.toml"), None),
                 "uv run --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\nwork'",
             ),
             (
-                EnvSpec::Uv {
-                    project: None,
-                    requirements: Some("requirements.txt".into()),
-                },
-                "uv run --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\nwork'",
+                uv(None, Some("requirements.txt")),
+                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\nwork'",
             ),
             (
                 EnvSpec::Nix {
@@ -449,15 +508,56 @@ mod tests {
         }
     }
 
+    /// uv looks for a project from the working directory upwards, so one in a
+    /// sub-directory has to be named (#73).
     #[test]
-    fn a_shell_without_pipefail_keeps_the_options_it_has() {
-        let wrapped = wrap(
-            "work",
-            Some(&EnvSpec::Nix { expr: ".#d".into() }),
-            &offline("/bin/dash"),
-        )
-        .unwrap();
-        assert!(wrapped.command.contains("'set -eu\nwork'"), "{wrapped:?}");
+    fn a_uv_project_in_a_sub_directory_is_named() {
+        let env = uv(Some("env/pyproject.toml"), None);
+        assert_eq!(
+            wrap("work", Some(&env), &Wrap::here(SHELL))
+                .unwrap()
+                .command,
+            "uv run --project 'env' -- '/bin/bash' -c 'work'"
+        );
+        assert_eq!(
+            wrap("work", Some(&env), &offline(SHELL)).unwrap().command,
+            "uv run --project 'env' --no-sync --offline -- '/bin/bash' -c 'set -euo pipefail\nwork'"
+        );
+        assert_eq!(
+            preparation(&env).unwrap().steps[0].display(),
+            "uv run --project env -- true"
+        );
+        // A project file in the working directory is not named, as before.
+        assert_eq!(
+            wrap(
+                "work",
+                Some(&uv(Some("pyproject.toml"), None)),
+                &Wrap::here(SHELL)
+            )
+            .unwrap()
+            .command,
+            "uv run -- '/bin/bash' -c 'work'"
+        );
+    }
+
+    #[test]
+    fn a_shell_without_the_options_is_left_alone() {
+        for (shell, expected) in [
+            ("/bin/bash", "'set -euo pipefail\nwork'"),
+            ("/usr/bin/zsh", "'set -euo pipefail\nwork'"),
+            ("/bin/sh", "'set -eu\nwork'"),
+            ("/bin/dash", "'set -eu\nwork'"),
+            ("/usr/bin/fish", "'work'"),
+            ("python3", "'work'"),
+        ] {
+            let wrapped = wrap(
+                "work",
+                Some(&EnvSpec::Nix { expr: ".#d".into() }),
+                &offline(shell),
+            )
+            .unwrap();
+            assert!(wrapped.command.ends_with(expected), "{shell}: {wrapped:?}");
+        }
     }
 
     #[test]
@@ -475,6 +575,27 @@ mod tests {
             wrapped.prelude,
             "set +u\neval \"$(conda shell.bash hook)\"\nconda activate 'env'\nset -u\n"
         );
+    }
+
+    /// A conda file is created once by the preparation, not by every job that
+    /// declares it: several jobs updating one environment at the same time
+    /// destroy it. So the local command is the same for a file as for a name.
+    #[test]
+    fn a_conda_file_is_run_like_a_name() {
+        let file = wrap(
+            "work",
+            Some(&EnvSpec::Conda {
+                env: "configs/ml-env.yaml".into(),
+            }),
+            &Wrap::here(SHELL),
+        )
+        .unwrap();
+        assert_eq!(
+            file.command,
+            "conda run --no-capture-output -n 'ml-env' -- '/bin/bash' -c 'work'"
+        );
+        assert!(!file.command.contains("env create"), "{file:?}");
+        assert!(!file.command.contains("env update"), "{file:?}");
     }
 
     #[test]
@@ -525,55 +646,79 @@ mod tests {
         let prepared = |env: EnvSpec| {
             let prep = preparation(&env).unwrap();
             (
-                prep.file,
+                prep.paths,
                 prep.steps
                     .iter()
-                    .map(|step| (step.display(), step.optional))
+                    .map(PrepareStep::display)
                     .collect::<Vec<_>>(),
             )
         };
+        // Not `uv sync`: it uninstalls what an extra put in the environment.
         assert_eq!(
-            prepared(EnvSpec::Uv {
-                project: Some("pyproject.toml".into()),
-                requirements: None
-            }),
-            (None, vec![("uv sync".into(), false)])
+            prepared(uv(Some("pyproject.toml"), None)),
+            (
+                vec!["pyproject.toml".to_string()],
+                vec!["uv run -- true".to_string()]
+            )
         );
         assert_eq!(
-            prepared(EnvSpec::Uv {
-                project: None,
-                requirements: Some("req.txt".into())
-            }),
+            prepared(uv(None, Some("req.txt"))),
             (
-                Some("req.txt".into()),
-                vec![("uv run --with-requirements req.txt -- true".into(), false)]
+                vec!["req.txt".to_string()],
+                vec!["uv run --with-requirements req.txt -- true".to_string()]
             )
         );
         assert_eq!(
             prepared(EnvSpec::Apptainer {
                 image: "img.sif".into()
             }),
-            (Some("img.sif".into()), vec![])
+            (vec!["img.sif".to_string()], vec![])
         );
         assert_eq!(
             prepared(EnvSpec::Nix { expr: ".#d".into() }),
-            (None, vec![("nix develop .#d -c true".into(), false)])
+            (vec![], vec!["nix develop .#d -c true".to_string()])
         );
         assert_eq!(
             prepared(EnvSpec::Conda { env: "ml".into() }),
-            (None, vec![("conda run -n ml -- true".into(), false)])
+            (vec![], vec!["conda run -n ml -- true".to_string()])
         );
+        // Not `conda env create --yes`, which removes the environment the
+        // jobs still running are in and builds it again.
         assert_eq!(
             prepared(EnvSpec::Conda {
                 env: "env.yaml".into()
             }),
             (
-                Some("env.yaml".into()),
-                vec![
-                    ("conda env create -f env.yaml -n env --yes".into(), true),
-                    ("conda env update -f env.yaml -n env --prune".into(), false)
-                ]
+                vec!["env.yaml".to_string()],
+                vec!["conda env update -f env.yaml -n env --prune".to_string()]
             )
         );
+    }
+
+    /// A preparation reads the variables a tool of the environment may read,
+    /// and nothing else: a rule's own `SEED` must not make one preparation
+    /// per job (#73).
+    #[test]
+    fn only_the_variables_a_tool_reads_tell_two_preparations_apart() {
+        let declared = BTreeMap::from([
+            ("UV_CACHE_DIR".to_string(), "/work/cache".to_string()),
+            ("CONDA_PKGS_DIRS".to_string(), "/work/pkgs".to_string()),
+            ("APPTAINER_BIND".to_string(), "/scratch".to_string()),
+            ("SINGULARITY_NV".to_string(), "1".to_string()),
+            ("NIX_PATH".to_string(), "/nix".to_string()),
+            ("XDG_CACHE_HOME".to_string(), "/work/xdg".to_string()),
+            ("PATH".to_string(), "/opt/bin".to_string()),
+            ("HOME".to_string(), "/work/home".to_string()),
+            ("SEED".to_string(), "17".to_string()),
+            ("SAMPLE".to_string(), "s01".to_string()),
+        ]);
+        let read = tool_variables(&declared);
+        assert_eq!(read.len(), 8, "{read:?}");
+        assert_eq!(
+            read.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/work/cache")
+        );
+        assert!(!read.contains_key("SEED"), "{read:?}");
+        assert!(!read.contains_key("SAMPLE"), "{read:?}");
     }
 }

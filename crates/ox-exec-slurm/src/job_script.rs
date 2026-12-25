@@ -387,16 +387,9 @@ fn wrap(command: &str, job: &ConcreteJob) -> Result<environment::Wrapped, SlurmE
         .shell_executable
         .as_deref()
         .unwrap_or(ox_core::model::DEFAULT_SHELL);
-    environment::wrap(
-        command,
-        job.environment.as_ref(),
-        &Wrap {
-            shell,
-            offline: true,
-            container: environment::container_command(),
-        },
-    )
-    .map_err(|refused| SlurmError::SubmitFailed(format!("rule '{}' declares {refused}", job.rule)))
+    environment::wrap(command, job.environment.as_ref(), &Wrap::offline(shell)).map_err(|refused| {
+        SlurmError::SubmitFailed(format!("rule '{}' declares {refused}", job.rule))
+    })
 }
 
 #[cfg(test)]
@@ -769,7 +762,7 @@ mod tests {
                     project: None,
                     requirements: Some("requirements.txt".into()),
                 },
-                "uv run --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
+                "uv run --no-sync --offline --with-requirements 'requirements.txt' -- '/bin/bash' -c 'set -euo pipefail\npython train.py'",
             ),
             (
                 EnvSpec::Apptainer {
