@@ -240,44 +240,76 @@ mv -f "$ox_attempt.part" "$ox_attempt" 2> /dev/null || true
 /// How a job whose rule declares `resume` asks SLURM for another execution,
 /// and when: at once at the time limit, or once its command has ended after
 /// the notice ([`resume_or_end`]).
+///
+/// Whether the time limit is what stops the job is SLURM's own answer, not a
+/// comparison of clocks. `scancel` sends the same SIGTERM as the limit, and
+/// SLURM would accept to requeue a job it has cancelled; a limit lowered with
+/// `scontrol update` while the job runs leaves the end time in the job's
+/// environment where it was. The clock is the fallback, for a controller that
+/// does not answer at all.
 fn ask_again(resume: Resume) -> String {
     let attempts = resume.attempts;
+    // How close to the end a SIGUSR1 has to be to count as the notice. SLURM
+    // looks at a job every 30 s and sends it once `notice + 30 s` of the limit
+    // is left, so it may arrive up to a minute early. Further out than that it
+    // is someone asking for a checkpoint by hand, which the job does not end on.
+    let window = resume.notice.as_secs() + 90;
     format!(
         r#"ox_notice=
-ox_asked=
+ox_asked=0
 ox_requeued=
+# One task of an array has SLURM_JOB_ID equal to SLURM_ARRAY_JOB_ID, and
+# requeueing that number requeues every task of the array.
+ox_job=${{SLURM_JOB_ID:-}}
+[ -z "${{SLURM_ARRAY_TASK_ID:-}}" ] || ox_job="${{SLURM_ARRAY_JOB_ID:-$ox_job}}_$SLURM_ARRAY_TASK_ID"
+# Is it the time limit that ends this execution? Ask SLURM: it would accept to
+# requeue a job that was cancelled.
+ox_out_of_time() {{
+    local end job
+    job=$(trap '' TERM; exec scontrol show job "$ox_job" 2> /dev/null) || job=
+    case "$job" in
+        *Reason=TimeLimit*) ;;
+        *JobState=RUNNING*)
+            [ -z "$ox_term" ] || return 1
+            # A USR1 sent by hand long before the end is not the notice.
+            end=${{job##*EndTime=}}
+            end=${{end%%[[:space:]]*}}
+            # GNU date reads the time SLURM prints as it stands, BSD date is told its shape.
+            end=$(date -d "$end" +%s 2> /dev/null || date -j -f '%Y-%m-%dT%H:%M:%S' "$end" +%s 2> /dev/null) || return 0
+            [ $((end - $(date +%s))) -le {window} ]
+            ;;
+        *JobState=*) return 1 ;;
+        # No answer. A SIGTERM before the job's end time is `scancel`. Five seconds
+        # of tolerance for the clocks; with no end time to compare, do not ask.
+        *)
+            [ -n "$ox_term" ] || return 0
+            case "${{SLURM_JOB_END_TIME:-}}" in
+                '' | *[!0-9]*) return 1 ;;
+                *) [ "$ox_term" -ge $((SLURM_JOB_END_TIME - 5)) ] ;;
+            esac
+            ;;
+    esac
+}}
 ox_ask_again() {{
-    local job=${{SLURM_JOB_ID:-}}
-    [ -z "$ox_asked" ] || return 0
-    ox_asked=1
+    ox_out_of_time || return 0
+    # One command: a SIGTERM can come between a test and what follows it.
+    ! ((ox_asked++)) || return 0
     if [ "$OX_ATTEMPT" -ge {attempts} ]; then
         echo "ox: time limit reached, {attempts} attempts of {attempts} used" >&2
         return 0
     fi
-    # One task of an array has SLURM_JOB_ID equal to SLURM_ARRAY_JOB_ID, and
-    # requeueing that number requeues every task of the array.
-    [ -z "${{SLURM_ARRAY_TASK_ID:-}}" ] || job="${{SLURM_ARRAY_JOB_ID:-$job}}_$SLURM_ARRAY_TASK_ID"
     echo "ox: time limit reached after attempt $OX_ATTEMPT of {attempts}, asking SLURM to run this job again"
     # A SIGTERM that reached `scontrol` would pass for a refusal: an ignored
     # signal stays ignored through `exec`.
-    if (trap '' TERM; exec scontrol requeue "$job"); then
+    if (trap '' TERM; exec scontrol requeue "$ox_job"); then
         ox_requeued=1
     else
-        echo "ox: scontrol requeue $job failed: this job will not be resumed" >&2
+        echo "ox: scontrol requeue $ox_job failed: this job will not be resumed" >&2
     fi
 }}
-# Only a SIGTERM at the job's end time or later is the time limit. An earlier one
-# is `scancel`, and SLURM would accept to requeue a job it has cancelled. Five
-# seconds of tolerance for the clocks; with no end time to compare, do not ask.
-#
 # At the limit, ask at once: SLURM has already closed the job as TIMEOUT, whatever
 # its program still does, and it kills this script `KillWait` later.
-ox_limit() {{
-    case "${{SLURM_JOB_END_TIME:-}}" in
-        '' | *[!0-9]*) ;;
-        *) [ "$ox_term" -lt $((SLURM_JOB_END_TIME - 5)) ] || ox_ask_again ;;
-    esac
-}}
+ox_limit() {{ ox_ask_again; }}
 "#
     )
 }
@@ -732,9 +764,18 @@ mod tests {
             std::fs::create_dir_all(&bin).unwrap();
             let script = bin.join("scontrol");
             let calls = self.path("scontrol.log").display().to_string();
+            let state = self.path("state").display().to_string();
             std::fs::write(
                 &script,
-                format!("#!/bin/sh\n{before}\necho \"$*\" >> '{calls}'\n{after}\n"),
+                // `show job` is the script asking why the job is stopping. A
+                // test that wants an answer writes one in `state`; with none
+                // the controller says nothing, which is what sends the script
+                // back to the clock.
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = show ]; then cat '{state}' 2> /dev/null || exit 1; exit 0; fi\n\
+                     {before}\necho \"$*\" >> '{calls}'\n{after}\n"
+                ),
             )
             .unwrap();
             let mut mode = std::fs::metadata(&script).unwrap().permissions();
@@ -2551,6 +2592,9 @@ mod tests {
     enum Step {
         /// A signal, by name, to the script alone or to every process.
         Signal(&'static str, To, u64),
+        /// What `scontrol show job` answers from now on. `END` in the answer
+        /// stands for an end time [`Nested::remaining`] seconds from now.
+        Answers(&'static str, u64),
     }
 
     /// One case: a command, what the scheduler does to it, and what must be
@@ -2570,6 +2614,22 @@ mod tests {
         within: Duration,
         /// A program of the job may still be running when the script ends.
         leftovers: bool,
+        /// The rule declares `resume`, so the script asks SLURM why the job
+        /// is stopping. `limit` is how far the end time in the job's
+        /// environment is from now, `remaining` how far the one in SLURM's
+        /// answer is.
+        resumes: bool,
+        limit: i64,
+        remaining: i64,
+        /// The job SLURM must have been asked to requeue, `None` for a case
+        /// that must ask for nothing.
+        requeue: Option<&'static str>,
+        /// SLURM takes two seconds to answer, as a busy controller does.
+        slow: bool,
+        /// Asserted on a host without `/proc` as well, because the trap this
+        /// case turns on is in the command's own shell: there the script
+        /// signals that shell and walks nothing, which is the same answer.
+        without_proc: bool,
     }
 
     /// A case whose command is `bash inner.sh`, told once, which must leave
@@ -2596,6 +2656,12 @@ mod tests {
                 .collect(),
             within: Duration::from_secs(8),
             leftovers: false,
+            resumes: false,
+            limit: 0,
+            remaining: 0,
+            requeue: None,
+            slow: false,
+            without_proc: false,
         }
     }
 
@@ -2615,6 +2681,11 @@ mod tests {
             self
         }
 
+        fn status(mut self, status: i32) -> Self {
+            self.status = status;
+            self
+        }
+
         fn within(mut self, seconds: u64) -> Self {
             self.within = Duration::from_secs(seconds);
             self
@@ -2622,6 +2693,28 @@ mod tests {
 
         fn leftovers(mut self) -> Self {
             self.leftovers = true;
+            self
+        }
+
+        /// A rule that resumes, with what the clock in its environment says,
+        /// what SLURM's answer says, and the job it must ask to requeue.
+        fn resumes(mut self, limit: i64, remaining: i64, requeue: Option<&'static str>) -> Self {
+            self.resumes = true;
+            self.limit = limit;
+            self.remaining = remaining;
+            self.requeue = requeue;
+            // A job SLURM is about to run again records no end.
+            self.ended = requeue.is_none();
+            self
+        }
+
+        fn slow(mut self) -> Self {
+            self.slow = true;
+            self
+        }
+
+        fn without_proc(mut self) -> Self {
+            self.without_proc = true;
             self
         }
 
@@ -2633,10 +2726,57 @@ mod tests {
         /// kills a system binary copied out of its signature on sight.
         fn everywhere(&self) -> bool {
             !self.command.contains("uv run")
-                && self.steps.iter().all(|step| match step {
-                    Step::Signal(_, to, _) => *to == To::All,
-                })
+                && (self.without_proc
+                    || self.steps.iter().all(|step| match step {
+                        Step::Signal(_, to, _) => *to == To::All,
+                        // An answer is read by a case whose program the script
+                        // has to find under a shell of the command.
+                        Step::Answers(..) => false,
+                    }))
         }
+    }
+
+    /// SLURM's answer to `scontrol show job`, the three lines the script
+    /// reads: the state, the reason, and the end time it falls back on.
+    const AT_THE_LIMIT: &str = "JobId=4242 JobName=trial\n   \
+         JobState=COMPLETING Reason=TimeLimit Dependency=(null)\n   \
+         StartTime=x EndTime=END Deadline=N/A\n";
+    /// The same job, ending for another reason: `scancel`, or a limit lowered
+    /// under it.
+    const CANCELLED: &str = "JobId=4242 JobName=trial\n   \
+         JobState=COMPLETING Reason=None Dependency=(null)\n   \
+         StartTime=x EndTime=END Deadline=N/A\n";
+    /// The same job, still running: only its end time says whether a SIGUSR1
+    /// is the notice or someone's hand.
+    const STILL_RUNNING: &str = "JobId=4242 JobName=trial\n   \
+         JobState=RUNNING Reason=None Dependency=(null)\n   \
+         StartTime=x EndTime=END Deadline=N/A\n";
+
+    /// A `scontrol` that answers `show job` from the file the case wrote —
+    /// nothing, and a failure, until it has — and records a requeue as the
+    /// real one takes it.
+    const SCONTROL_STUB: &str = "#!/bin/sh\n\
+         if [ \"$1\" = show ]; then\n\
+         \x20   [ ! -e slow ] || sleep 2\n\
+         \x20   cat state 2> /dev/null || exit 1\n\
+         \x20   exit 0\n\
+         fi\n\
+         echo \"$*\" >> scontrol.log\n\
+         exit 0\n";
+
+    /// Seconds since the epoch as the local time SLURM writes in `EndTime`.
+    /// GNU `date` reads `@<epoch>`, BSD `date` reads `-r`.
+    fn local_time(epoch: i64) -> String {
+        for argument in [format!("-d@{epoch}"), format!("-r{epoch}")] {
+            let printed = std::process::Command::new("date")
+                .args([&argument, "+%FT%T"])
+                .output()
+                .expect("a date command is on PATH");
+            if printed.status.success() {
+                return String::from_utf8_lossy(&printed.stdout).trim().to_string();
+            }
+        }
+        panic!("no date command formats an epoch");
     }
 
     /// The process group of the test runner itself. Nothing may ever be
@@ -2714,12 +2854,41 @@ mod tests {
         write("list", "a\nb\nc\n");
         write_fake_uv(&bin, &dir);
         write_fake_srun(&bin);
+        if case.resumes {
+            let stub = bin.join("scontrol");
+            std::fs::write(&stub, SCONTROL_STUB).unwrap();
+            let mut mode = std::fs::metadata(&stub).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+            std::fs::set_permissions(&stub, mode).unwrap();
+        }
+        if case.slow {
+            write("slow", "");
+        }
         // After the fake `uv`, which writes a `run` of its own.
         for (name, body) in &case.files {
             write(name, body);
         }
 
-        let job = test_job(&case.name.replace(' ', "-"), &case.command);
+        let id = case.name.replace(' ', "-");
+        let mut job = test_job(&id, &case.command);
+        if case.resumes {
+            // The declared output nothing writes: it is what says that the
+            // work is unfinished once the notice has been given.
+            job = ox_core::job_graph::make_test_job(
+                &id,
+                &[],
+                &[&dir.join("out.txt").display().to_string()],
+            );
+            job.execution = ExecutionBlock::Shell {
+                command: case.command.clone(),
+            };
+            job.resume = Some(Resume {
+                attempts: 3,
+                notice: Duration::from_secs(60),
+            });
+            job.resources
+                .insert("time".into(), ResourceValue::Str("0:05:00".into()));
+        }
         let staging = dir.join("staging");
         std::fs::create_dir_all(staging.join(job.id.as_str())).unwrap();
         let script = generate(&job, &test_config(), &staging, &[], &dir).unwrap();
@@ -2742,6 +2911,14 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
+        if case.resumes {
+            command
+                .env(
+                    "SLURM_JOB_END_TIME",
+                    (i64::try_from(now()).unwrap() + case.limit).to_string(),
+                )
+                .env("SLURM_RESTART_COUNT", "0");
+        }
         // SLURM gives the batch script a process group of its own, and the
         // tests kill what is left of it as SLURM does.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -2769,6 +2946,11 @@ mod tests {
                 }
                 Step::Signal(signal, To::Script, pause) => {
                     kill_processes(signal, &[group]);
+                    std::thread::sleep(Duration::from_millis(*pause));
+                }
+                Step::Answers(answer, pause) => {
+                    let end = i64::try_from(now()).unwrap() + case.remaining;
+                    write("state", &answer.replace("END", &local_time(end)));
                     std::thread::sleep(Duration::from_millis(*pause));
                 }
             }
@@ -2808,6 +2990,14 @@ mod tests {
             let found = std::fs::read_to_string(dir.join(name)).ok();
             if found.as_deref() != body.as_deref() {
                 wrong.push(format!("{name} holds {found:?}, not {body:?}"));
+            }
+        }
+
+        if case.resumes {
+            let asked = std::fs::read_to_string(dir.join("scontrol.log")).ok();
+            let wanted = case.requeue.map(|job| format!("requeue {job}\n"));
+            if asked.as_deref() != wanted.as_deref() {
+                wrong.push(format!("asked scontrol {asked:?}, not {wanted:?}"));
             }
         }
 
@@ -3159,5 +3349,119 @@ mod tests {
     #[test]
     fn a_nested_script_saves_before_the_job_script_ends() {
         run_nested_cases(nested_cases());
+    }
+
+    /// A program that stops at the notice without writing its output: the
+    /// work is unfinished, so whether the job is resumed is the controller's
+    /// answer and nothing else.
+    const STOPS_AT_THE_NOTICE: &str =
+        "trap 'exit 0' USR1\ntouch ready\nwhile :; do sleep 0.2 || true; done\n";
+
+    /// One that takes the notice, works on, and then fails for a reason of
+    /// its own.
+    const FAILS_AFTER_THE_NOTICE: &str =
+        "trap : USR1\ntouch ready\nfor i in $(seq 10); do sleep 0.3 || true; done\nexit 7\n";
+
+    /// A program that saves at SIGTERM, for the cases about the limit itself.
+    const SAVES_AT_THE_LIMIT: &str = "python3 save.py\n";
+
+    fn asked_cases() -> Vec<Nested> {
+        let asked =
+            |name: &'static str, command: &str| nested(name, "", To::Script, &[]).command(command);
+        vec![
+            // Finding 4: the controller's answer decides, not the end time the
+            // job's environment names. A job cancelled, or one whose limit was
+            // lowered with `scontrol update`, moves the one and not the other,
+            // and SLURM would accept to requeue a job it has cancelled.
+            asked("the limit, with a stale end time", SAVES_AT_THE_LIMIT)
+                .resumes(3600, 0, Some("4242"))
+                .steps(vec![
+                    Step::Answers(AT_THE_LIMIT, 0),
+                    Step::Signal("TERM", To::Script, 0),
+                ]),
+            asked("cancelled, with a stale end time", SAVES_AT_THE_LIMIT)
+                .resumes(-10, 0, None)
+                .steps(vec![
+                    Step::Answers(CANCELLED, 0),
+                    Step::Signal("TERM", To::Script, 0),
+                ]),
+            // With no answer at all the clock decides, as it did before.
+            asked("no answer, at the end time", SAVES_AT_THE_LIMIT).resumes(-10, 0, Some("4242")),
+            asked("no answer, before the end time", SAVES_AT_THE_LIMIT).resumes(3600, 0, None),
+            // Finding 5: a SIGUSR1 counts as the notice only in the last
+            // minutes of the job. The controller still reports the job as
+            // running, so its end time is what tells the two apart.
+            asked("told, and it stops", STOPS_AT_THE_NOTICE)
+                .resumes(60, 60, Some("4242"))
+                .without_proc()
+                .steps(vec![
+                    Step::Answers(STILL_RUNNING, 0),
+                    Step::Signal("USR1", To::Script, 0),
+                    Step::Answers(STILL_RUNNING, 2000),
+                    Step::Signal("TERM", To::Script, 0),
+                ]),
+            asked(
+                "a SIGUSR1 long before the end, and it stops",
+                STOPS_AT_THE_NOTICE,
+            )
+            .resumes(7200, 7200, None)
+            .status(1)
+            .without_proc()
+            .steps(vec![
+                Step::Answers(STILL_RUNNING, 0),
+                Step::Signal("USR1", To::Script, 0),
+            ]),
+            asked(
+                "a SIGUSR1 long before the end, then a failure",
+                FAILS_AFTER_THE_NOTICE,
+            )
+            .resumes(7200, 7200, None)
+            .status(7)
+            .without_proc()
+            .steps(vec![
+                Step::Answers(STILL_RUNNING, 0),
+                Step::Signal("USR1", To::Script, 0),
+            ]),
+            // The notice arrived, and by the time the job asks the controller
+            // says it is ending for another reason: nothing is requeued, and
+            // the job records its end.
+            asked("told, and cancelled while it asks", STOPS_AT_THE_NOTICE)
+                .resumes(60, 60, None)
+                .status(1)
+                .without_proc()
+                .steps(vec![
+                    Step::Answers(CANCELLED, 0),
+                    Step::Signal("USR1", To::Script, 0),
+                ]),
+            // The other way round: the limit arrives while the controller is
+            // still answering the question the notice raised. One requeue.
+            asked(
+                "told, and the limit arrives while SLURM answers",
+                STOPS_AT_THE_NOTICE,
+            )
+            .resumes(60, 60, Some("4242"))
+            .slow()
+            .without_proc()
+            .within(12)
+            .steps(vec![
+                Step::Answers(STILL_RUNNING, 0),
+                Step::Signal("USR1", To::Script, 1000),
+                Step::Answers(AT_THE_LIMIT, 0),
+                Step::Signal("TERM", To::Script, 0),
+            ]),
+        ]
+    }
+
+    /// Why a job stops is SLURM's own answer — `scontrol show job`, and
+    /// `Reason=TimeLimit` in it — and not a comparison of the clock with the
+    /// end time the job's environment names. So a cancelled job is not
+    /// resumed even where that end time has passed, a job whose limit was
+    /// lowered while it ran is resumed even where it has not, and a SIGUSR1
+    /// sent by hand hours before the end is a request for a checkpoint: an
+    /// ordinary failure after one is a failure, not a time limit. The clock
+    /// decides only where the controller answers nothing (#72).
+    #[test]
+    fn what_stops_the_job_is_the_answer_slurm_gives() {
+        run_nested_cases(asked_cases());
     }
 }
