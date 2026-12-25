@@ -15,6 +15,12 @@ queue, without the constraint of step 6. Two defects of `ox` came out of it: a
 job that `ox cancel` could not find, and a failed job without its node. Both are
 fixed, step 7 was run again after the fix, and the CI suite now checks them.
 
+On 2026-12-25, in the same queue, a training started by a script and piped into
+`gzip` resumed after its time limit, and a sweep of four points followed it in
+two paired arrays. A third defect came out of it: `gzip` was stopped together
+with the training it was reading. It is fixed, the training was run again after
+the fix, and the CI suite checks it.
+
 
 ## What you need
 
