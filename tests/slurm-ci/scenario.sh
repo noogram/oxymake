@@ -90,12 +90,40 @@ is_over() {
         *) return 1 ;;
     esac
 }
-# The job whose name starts with ox_$2_, among the ids submitted since $1.
+# The submissions SLURM took since next_id printed $1: jobs of their own, and
+# arrays. A task of an array takes a number when it starts, so a number may
+# belong to an array, and to one submitted before.
+submissions() {
+    local id array
+    for id in $(added "$1"); do
+        array=$(field_of "$id" JobID %F) || array=$id
+        array=${array%%_*}
+        [ "$id" != unreadable ] && [ "$array" -lt "$1" ] || echo "$array"
+    done | sort -u
+}
+# How many jobs these submissions hold, an array counting for its tasks.
+jobs_since() {
+    local ids
+    ids=$(submissions "$1" | paste -sd, -)
+    [ -n "$ids" ] || { echo 0 && return; }
+    squeue -h -r -t all -j "$ids" -o '%i' 2> /dev/null | sort -u | grep -c .
+}
+# A job SLURM cancelled. A task of an array cancelled before it started leaves
+# no record at all: the queue lists its array without it.
+is_cancelled() {
+    local tasks
+    is_state "$1" CANCELLED && return 0
+    case "$1" in *_*) ;; *) return 1 ;; esac
+    tasks=$(squeue -h -r -t all -j "${1%_*}" -o '%i' 2> /dev/null)
+    [ -n "$tasks" ] && ! grep -qxF "$1" <<< "$tasks"
+}
+# The first job or array of the rule $2 among the ids submitted since $1: a job
+# is named ox_<rule>_<job>, an array ox_<rule>.
 job_named() {
     local since=$1 rule=$2 id
     for id in $(added "$since"); do
         case "$(field_of "$id" JobName %j)" in
-            "ox_${rule}_"*) printf '%s' "$id" && return 0 ;;
+            "ox_$rule" | "ox_${rule}_"*) printf '%s' "$id" && return 0 ;;
         esac
     done
     return 1
@@ -280,8 +308,8 @@ TOML
 before_graph=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run.log 2>&1)
 graph_rc=$?
-graph_jobs=$(added "$before_graph")
-graph_count=$(printf '%s\n' "$graph_jobs" | grep -c . || true)
+graph_jobs=$(submissions "$before_graph")
+graph_count=$(jobs_since "$before_graph")
 
 if [ "$graph_rc" -ne 0 ] || [ "$graph_count" -ne 5 ]; then
     ko detached-submission \
@@ -342,7 +370,7 @@ for id in $graph_jobs; do
 done
 before_second=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run2.log 2>&1)
-again=$(added "$before_second" | grep -c . || true)
+again=$(submissions "$before_second" | grep -c . || true)
 if [ "$graph_count" -ne 5 ]; then
     ko no-second-submission "the graph was never submitted, so there was nothing SLURM could still have"
 elif [ "$in_flight" -eq 0 ]; then
@@ -350,7 +378,7 @@ elif [ "$in_flight" -eq 0 ]; then
 elif [ "$again" -eq 0 ]; then
     ok no-second-submission
 else
-    ko no-second-submission "SLURM received $again more job(s): $(added "$before_second" | tr '\n' ' ')"
+    ko no-second-submission "SLURM received $again more submission(s): $(submissions "$before_second" | tr '\n' ' ')"
 fi
 
 # =================================================================================
@@ -362,7 +390,7 @@ ended=$(status_json "$GRAPH")
 before_third=$(next_id)
 (cd "$GRAPH" && "$OX" run sum.txt --executor slurm > run3.log 2>&1)
 third_rc=$?
-third=$(added "$before_third" | grep -c . || true)
+third=$(submissions "$before_third" | grep -c . || true)
 json=$(status_json "$GRAPH")
 cached=$(jqr "$json" '.jobs.cached // 0')
 total=$(jqr "$json" '.jobs.total // 0')
@@ -536,8 +564,7 @@ echo "{sample}" > {output}
 TOML
 before_cancel=$(next_id)
 (cd "$CANCEL" && "$OX" run --executor slurm hold/a.txt hold/b.txt hold/c.txt hold/d.txt > run.log 2>&1)
-cancel_jobs=$(added "$before_cancel")
-cancel_count=$(printf '%s\n' "$cancel_jobs" | grep -c . || true)
+cancel_count=$(jobs_since "$before_cancel")
 running_unit='' queued_unit='' running_sub='' queued_sub=''
 if [ "$cancel_count" -ge 2 ]; then
     for _ in $(seq 40); do
@@ -557,18 +584,18 @@ else
     (cd "$CANCEL" && "$OX" cancel "$running_unit" "$queued_unit" > cancel.log 2>&1)
     cancel_rc=$?
     until_true 120 is_over "$running_sub" || true
-    until_true 120 is_over "$queued_sub" || true
+    until_true 120 is_cancelled "$queued_sub" || true
     if is_state "$running_sub" CANCELLED; then
         ok cancel-a-running-job
     else
         ko cancel-a-running-job \
             "accounting says '$(state_of "$running_sub" || echo unknown)' for the running job $running_sub (ox cancel exited $cancel_rc: $(tail -2 "$CANCEL/cancel.log" | tr '\n' ' '))"
     fi
-    if is_state "$queued_sub" CANCELLED; then
+    if is_cancelled "$queued_sub"; then
         ok cancel-a-queued-job
     else
         ko cancel-a-queued-job \
-            "accounting says '$(state_of "$queued_sub" || echo unknown)' for the queued job $queued_sub"
+            "SLURM says '$(state_of "$queued_sub" || echo nothing)' for the queued job $queued_sub"
     fi
 fi
 (cd "$CANCEL" && "$OX" cancel --all > /dev/null 2>&1) || true
@@ -1125,40 +1152,17 @@ TOML
 
 arr_before=$(next_id)
 (cd "$ARRDIR" && "$OX" run --executor slurm > run.log 2>&1)
-# The array takes the rule's name, so it is `ox_<rule>` and nothing more.
-arr_job=
-for id in $(added "$arr_before"); do
-    case "$(field_of "$id" JobName %j)" in
-        ox_sweepone) arr_job=$id && break ;;
-    esac
-done
-# <since> <job name>: how many submissions of that name SLURM took since the
-# identifier <since>. A task of an array has a raw job id of its own, so the
-# identifiers are grouped by the array they belong to: `sacct -j <id> -o JobID`
-# prints `<array>_<index>` for a task and the number itself for a job.
-arrays_of() {
-    local id name grouped=''
-    for id in $(added "$1"); do
-        # An array takes the rule's name alone; a job of its own carries the
-        # identifier `ox` gave it as well.
-        case "$(field_of "$id" JobName %j)" in
-            "$2" | "$2"_*) ;;
-            *) continue ;;
-        esac
-        name=$(sacct -X -n -P -j "$id" -o JobID 2> /dev/null | head -1)
-        [ -n "$name" ] || name=$id
-        grouped="$grouped${name%%_*}
-"
-    done
-    printf '%s' "$grouped" | sort -u | grep -c .
-}
-
+arr_job=$(job_named "$arr_before" sweepone || true)
 # <dir> <pattern>: true once a file of that name is there. `until_true` runs
 # this again at each turn, which a command substitution would not.
 some_file() { [ -n "$(find "$1" -name "$2" 2> /dev/null | head -1)" ]; }
 
-# True once two tasks of the array are running at once.
-two_running() { [ "$(squeue -h -r -t running -j "$1" -o '%i' 2> /dev/null | grep -c .)" -ge 2 ]; }
+# True once two tasks of the array are running at once, and their programs at
+# work: a signal sent before a program has its handler stops its job.
+two_at_work() {
+    [ "$(squeue -h -r -t running -j "$1" -o '%i' 2> /dev/null | grep -c .)" -ge 2 ] &&
+        [ "$(find "$2/out" -name '*.attempts' 2> /dev/null | grep -c .)" -ge 2 ]
+}
 
 # Two tasks of the sweep have finished, each with its own output file.
 two_outputs() { [ "$(find "$1/out" -name '?.txt' 2> /dev/null | grep -c .)" = 2 ]; }
@@ -1171,11 +1175,12 @@ if [ -z "$arr_job" ]; then
         ko "$id" "nothing was submitted as an array: $(tail -3 "$ARRDIR/run.log" | tr '\n' ' ')"
     done
 else
-    submitted=$(arrays_of "$arr_before" ox_sweepone)
-    if [ "$submitted" = 1 ]; then
+    submitted=$(submissions "$arr_before" | grep -c .)
+    tasks=$(jobs_since "$arr_before")
+    if [ "$submitted" = 1 ] && [ "$tasks" = 5 ]; then
         ok array-one-submission
     else
-        ko array-one-submission "the sweep of five took $submitted submissions"
+        ko array-one-submission "the sweep of five took $submitted submission(s) for $tasks job(s)"
     fi
     until_true 420 queue_empty || echo "   the queue was not empty after 420 s"
     done_ok=0
@@ -1199,7 +1204,7 @@ fi
 printf 'c\n' > "$ARRDIR/in/c.txt"
 arr_again=$(next_id)
 (cd "$ARRDIR" && "$OX" run --executor slurm > rerun.log 2>&1)
-resubmitted=$(arrays_of "$arr_again" ox_sweepone)
+resubmitted=$(jobs_since "$arr_again")
 if [ "$resubmitted" = 1 ]; then
     ok array-only-the-failed-task-again
 else
@@ -1215,9 +1220,7 @@ project "$CANARRDIR"
 mkdir -p "$CANARRDIR/in"
 for sample in a b c; do printf '%s\n' "$sample" > "$CANARRDIR/in/$sample.txt"; done
 resuming_programs "$CANARRDIR"
-# `resume` is what puts the notice relay in the script, which is what passes a
-# USR1 of the batch shell to the program. The time limit is never reached:
-# every task is cancelled well before it.
+# The time limit is never reached: every task is cancelled well before it.
 cat >> "$CANARRDIR/Oxymakefile.toml" <<'TOML'
 [config]
 samples = ["a", "b", "c"]
@@ -1226,26 +1229,20 @@ samples = ["a", "b", "c"]
 input = ["in/{sample}.txt"]
 output = ["out/{sample}.txt"]
 resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
-resume = { attempts = 2, notice = "30s" }
 shell = """
 mkdir -p out && cd . && python3 work.py {output}
 """
 TOML
 can_arr_before=$(next_id)
 (cd "$CANARRDIR" && "$OX" run --executor slurm > run.log 2>&1)
-can_arr=
-for id in $(added "$can_arr_before"); do
-    case "$(field_of "$id" JobName %j)" in
-        ox_waitsweep) can_arr=$id && break ;;
-    esac
-done
+can_arr=$(job_named "$can_arr_before" waitsweep || true)
 if [ -z "$can_arr" ]; then
     ko array-signal-reaches-one-task "nothing was submitted: $(tail -3 "$CANARRDIR/run.log" | tr '\n' ' ')"
     ko array-cancelled-task-log "nothing was submitted"
 else
     # The node has two CPUs, so two of the three tasks run at a time.
-    until_true 300 two_running "$can_arr" ||
-        echo "   fewer than two tasks of array $can_arr were running after 300 s"
+    until_true 300 two_at_work "$can_arr" "$CANARRDIR" ||
+        echo "   fewer than two tasks of array $can_arr were at work after 300 s"
     told_task=$(squeue -h -r -t running -j "$can_arr" -o '%i' 2> /dev/null | sed -n 1p)
     victim_task=$(squeue -h -r -t running -j "$can_arr" -o '%i' 2> /dev/null | sed -n 2p)
     if [ -n "$told_task" ] && [ -n "$victim_task" ]; then
@@ -1320,19 +1317,14 @@ python3 pause.py {output}
 TOML
 res_arr_before=$(next_id)
 (cd "$RESARRDIR" && "$OX" run --executor slurm > run.log 2>&1)
-res_arr=
-for id in $(added "$res_arr_before"); do
-    case "$(field_of "$id" JobName %j)" in
-        ox_resumesweep) res_arr=$id && break ;;
-    esac
-done
+res_arr=$(job_named "$res_arr_before" resumesweep || true)
 if [ -z "$res_arr" ]; then
     ko array-resume-one-task "nothing was submitted: $(tail -3 "$RESARRDIR/run.log" | tr '\n' ' ')"
     ko array-resume-leaves-the-others "nothing was submitted"
 else
-    # Both tasks reach their notice, write a checkpoint and exit 0 without
-    # their output, so both ask for a second execution. A requeued job starts
-    # about two minutes later, and TIMEOUT is no end for a job that resumes.
+    # The task that waits for its notice writes a checkpoint and exits 0
+    # without its output, so it asks for a second execution. SLURM starts a
+    # requeued job about two minutes later.
     until_true 600 two_outputs "$RESARRDIR" ||
         echo "   the two tasks had not finished after 600 s (states $(units_say "$RESARRDIR"))"
     attempts_a=$(attempts_of "$RESARRDIR/out/a.txt")
@@ -1476,8 +1468,9 @@ if [ -n "${finished:-}" ]; then
     squeue -h -t all -j "$finished" -o '%i|%T' 2>&1 | sed 's/^/      /'
 fi
 if [ -n "${queued_sub:-}" ]; then
-    echo "   sacct Start and End with SLURM_TIME_FORMAT=%s for a job cancelled before it started:"
-    SLURM_TIME_FORMAT=%s sacct -X -n -P -j "$queued_sub" -o JobIDRaw,State,Start,End 2>&1 | sed 's/^/      /'
+    echo "   sacct on $queued_sub, a task cancelled before it started, then on its array with --array:"
+    SLURM_TIME_FORMAT=%s sacct -X -n -P -j "$queued_sub" -o JobID,State,Start,End 2>&1 | sed 's/^/      /'
+    SLURM_TIME_FORMAT=%s sacct -X -n -P --array -j "${queued_sub%_*}" -o JobID,State,Start,End 2>&1 | sed 's/^/      /'
 fi
 if [ -n "${boom_job:-}" ] && [ -n "${dep_job:-}" ]; then
     echo "   sacct State for the failing job and its cancelled dependent:"
