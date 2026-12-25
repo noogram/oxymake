@@ -1643,8 +1643,6 @@ mod tests {
         assert_eq!(wrapped, bare);
     }
 
-    /// The array's script holds the common options and one line of body:
-    /// the task's own `job.sh`, through the link named by its index.
     /// A rule whose name is long and not ASCII: the job name is cut to the
     /// 255 bytes SLURM takes, and never inside a character.
     #[test]
@@ -1707,6 +1705,8 @@ mod tests {
             .trim_start_matches("#SBATCH --job-name=")
     }
 
+    /// The array's script holds the common options and one line of body:
+    /// the task's own `job.sh`, through the link named by its index.
     #[test]
     fn an_array_script_runs_the_tasks_own_job_script() {
         let unit = Unit {
