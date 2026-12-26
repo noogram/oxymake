@@ -93,7 +93,7 @@ sequence; a failure in one blocks the next:
 
 1. Watch the run: <https://github.com/noogram/oxymake/actions>.
 2. Confirm the Release at <https://github.com/noogram/oxymake/releases> has the
-   three tarballs + `SHA256SUMS`.
+   four tarballs, their `.sha256` files and `SHA256SUMS`.
 3. Spot-check one binary: download, `tar xzf`, `./ox --version` → `X.Y.Z`.
 
 That is the whole release. The sections below are reference: the version
