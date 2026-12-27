@@ -1,6 +1,6 @@
 //! Shared source discovery and provenance-aware resolution for CLI, API and MCP.
 
-use ox_cache::{CacheStore, hash_file};
+use ox_cache::{CacheError, CacheStore, hash_file};
 use ox_core::resolver::Config;
 use ox_core::wildcard::{CompiledPattern, Pattern, Segment};
 use ox_format::parse::Workflow;
@@ -62,8 +62,9 @@ pub fn discover_source_files(
     }))
     .ok();
     let cache = honour_adopted
-        .then(|| CacheStore::open(&base.join(".oxymake")).ok())
-        .flatten();
+        .then(|| existing_cache(base))
+        .flatten()
+        .and_then(Result::ok);
     let mut files = crate::discover::discover_existing_files_fresh(oxymakefile_path);
     files.retain(|path| {
         let text = path.to_string_lossy();
@@ -105,6 +106,14 @@ pub fn discover_source_files(
     files
 }
 
+/// The cache of the project, `None` when it has none: reading a project that
+/// never ran must not create one.
+fn existing_cache(base: &Path) -> Option<Result<CacheStore, CacheError>> {
+    let oxymake_dir = base.join(".oxymake");
+    let absent = matches!(oxymake_dir.join("cache").try_exists(), Ok(false));
+    (!absent).then(|| CacheStore::open(&oxymake_dir))
+}
+
 /// Keep cache provenance authoritative when resolving hand-maintained files.
 /// Verified adopted leaves have already been admitted by discovery; all other
 /// cached outputs must resolve their producer, even when its inputs are missing.
@@ -114,13 +123,15 @@ pub fn resolve(
     request: &ox_core::resolver::ResolveRequest,
 ) -> Result<ox_core::resolver::ResolveResult, ox_core::error::DagError> {
     let base = workflow_directory(oxymakefile_path);
-    let cache = CacheStore::open(&base.join(".oxymake")).ok();
+    let cache = existing_cache(base);
     ox_core::resolver::resolve_with_source_fallback_at(rules, request, base, &|path| {
-        // An absent cache opens as an empty store: unrecorded manual files may
-        // be sources. A cache that cannot be opened fails closed because its
-        // provenance is unknown. Known outputs always require their producer.
-        cache
-            .as_ref()
-            .is_some_and(|cache| cache.entry_for_output(path).is_none())
+        match &cache {
+            // Nothing is recorded: a manual file may be a source.
+            None => true,
+            // Known outputs always require their producer.
+            Some(Ok(cache)) => cache.entry_for_output(path).is_none(),
+            // Fail closed: the provenance is unknown.
+            Some(Err(_)) => false,
+        }
     })
 }

@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `--set` argument without `=` is refused, and one with a comma reaches a
   key that holds a single value.** Both used to be ignored: with `gpus = "0"`
   in the file, `--set gpus=0,1` ran the commands with `0` (#96).
+- **A job `--forcerun` names gives `forced` as its reason.** It said
+  `upstream rebuilt`, even without an upstream. The jobs that run because of
+  it still do (#92).
+- **A command that only reads creates nothing in a project that never ran.**
+  `ox plan`, `ox run --dry-run`, `ox explain`, `ox query`,
+  `ox check-consistency` and the tools of `ox serve --mcp` left an empty
+  `.oxymake/cache/cache.db` behind (#92).
+- **`ox run --json` writes nothing but JSON on stdout.** What it says about
+  the cache, the selection and the files touched
+  (`Cache: 1 of 3 job(s) up-to-date, skipping.`) went there too, so the output
+  of a second run could not be parsed. It goes to stderr.
 - **`--executor ray` applies `environment`, `shell`, `timeout` and
   `retries`.** They used to do nothing, without a word, while the result
   entered the cache under a key naming them. Now: the command is the one the
