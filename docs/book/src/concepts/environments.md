@@ -200,6 +200,7 @@ lang = "python"
 
 [rule.visualize]
 environment = { conda = "envs/plotting.yaml" }
+lang = "Rscript"
 script = "scripts/plot.R"
 ```
 

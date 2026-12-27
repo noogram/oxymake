@@ -69,12 +69,22 @@ clean when scripts are long.
 [rule.transform]
 input = ["data/{sample}.parquet"]
 output = ["results/{sample}.parquet"]
+lang = "python"
 script = "scripts/transform.py"
 environment = { uv = "pyproject.toml" }
 ```
 
-The script receives file paths via command-line arguments or environment
-variables.
+OxyMake runs `<lang> <path>`, with `sh` when the rule gives no `lang`, and the
+script receives no argument and no variable that names its files. A script that
+takes its paths as arguments goes in a `shell` rule, as one of the inputs, so
+that editing it still runs the rule again:
+
+```toml
+[rule.transform]
+input = { script = "scripts/transform.py", table = "data/{sample}.parquet" }
+output = ["results/{sample}.parquet"]
+shell = "python {input.script} {input.table} {output}"
+```
 
 ## Mode 4: `call` -- Pure Function
 
@@ -176,14 +186,11 @@ the optimization.
 
 ## Interaction with Executors
 
-| Mode | Local executor | SLURM/K8s executor |
-|------|---------------|-------------------|
-| `shell` | Subprocess | Remote submission |
-| `run` | Subprocess | Remote submission |
-| `script` | Subprocess | Remote submission |
-| `call` (memory) | In-process via Arrow IPC | Forced to materialize |
-| `call` (file) | Subprocess + codec | Remote submission + codec |
+| Mode | Local | Ray | SLURM |
+|------|-------|-----|-------|
+| `shell`, `run`, `script` | Subprocess | Subprocess of a task | Job script |
+| `call` | Python process, objects in memory or through files | Python task, objects in memory or through files | Refused |
 
-Distributed executors (SLURM, K8s) cannot pass objects in memory between
-machines, so they automatically force `call` mode to materialize. Your
-workflow does not need to change -- OxyMake handles this transparently.
+A SLURM job cannot run a `call` rule: `ox run` names the rule and stops before
+it submits anything. Write the rule with `script` or `run`, or give it
+`executor = "local"` so that it runs on the submitting host.

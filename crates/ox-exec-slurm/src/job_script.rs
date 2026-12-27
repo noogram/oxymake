@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use ox_core::environment::{self, Wrap};
-use ox_core::model::{ConcreteJob, EnvSpec, ExecutionBlock, Resume};
+use ox_core::job_command;
+use ox_core::model::{ConcreteJob, EnvSpec, Resume};
 
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
@@ -64,7 +65,8 @@ pub fn generate(
     script.push('\n');
 
     // --- Environment setup ---
-    let wrapped = wrap(&resolve_command(job)?, job)?;
+    let command = job_command::command(job).ok_or(SlurmError::CallRule)?;
+    let wrapped = wrap(&command, job)?;
     script.push_str("# --- Environment setup ---\n");
     script.push_str("set -euo pipefail\n");
     script.push_str(&attempt(job, &job_dir));
@@ -412,35 +414,6 @@ fn write_directive(script: &mut String, flag: &str, value: &str) {
 /// resources, a value it cannot read, or a `hint` `slurmrestd` cannot carry.
 pub fn options(job: &ConcreteJob, config: &SlurmConfig) -> Result<JobOptions, SlurmError> {
     Ok(job_options::compute(&job.resources, job.timeout, job.resume, config)?.options)
-}
-
-/// Resolve the job's `ExecutionBlock` into a shell command string.
-fn resolve_command(job: &ConcreteJob) -> Result<String, SlurmError> {
-    match &job.execution {
-        ExecutionBlock::Shell { command } => Ok(command.clone()),
-        ExecutionBlock::Run { code, lang } => {
-            Ok(format!("{lang} -c '{}'", code.replace('\'', "'\\''")))
-        }
-        ExecutionBlock::Script { path, lang } => {
-            let interpreter = lang.as_deref().unwrap_or("sh");
-            Ok(format!("{interpreter} {}", path.display()))
-        }
-        ExecutionBlock::Call { function, lang, .. } => {
-            // Call mode is not directly supported on SLURM — it requires
-            // same-process execution. Generate a Python wrapper instead.
-            Ok(format!(
-                "{lang} -c 'from {mod_path} import {func_name}; {func_name}()'",
-                mod_path = function
-                    .rsplit_once('.')
-                    .map(|(m, _)| m)
-                    .unwrap_or("__main__"),
-                func_name = function
-                    .rsplit_once('.')
-                    .map(|(_, f)| f)
-                    .unwrap_or(function),
-            ))
-        }
-    }
 }
 
 /// The script of one job array: the options its tasks share, and one line
@@ -1617,6 +1590,25 @@ mod tests {
             !script.contains("conda activate 'configs/ml-env.yaml'"),
             "{script}"
         );
+    }
+
+    /// `ox run` refuses a `call` rule before it comes here; a program that uses
+    /// this crate gets the same answer (#101).
+    #[test]
+    fn a_call_rule_has_no_script() {
+        let mut job = test_job("j1", "unused");
+        job.execution = ExecutionBlock::Call {
+            function: "study:double".into(),
+            lang: "python3".into(),
+        };
+        let refused = generate(
+            &job,
+            &test_config(),
+            Path::new("/tmp/staging"),
+            &[],
+            &test_project_dir(),
+        );
+        assert!(matches!(refused, Err(SlurmError::CallRule)), "{refused:?}");
     }
 
     /// An environment no job script can enter has no script at all: the run

@@ -98,8 +98,8 @@ Not everything supports non-`always` materialization:
 
 - **`shell`, `run`, and `script` modes** always materialize. They manage
   their own I/O and need real files.
-- **Distributed executors** (SLURM, K8s) force materialization because
-  jobs run on separate machines.
+- **SLURM** runs no `call` rule: every output of a SLURM job is written to
+  disk.
 - **Non-materialized outputs are not cached.** If the process dies or you
   restart, they will be recomputed. This is an explicit trade-off: speed
   vs. reproducibility.

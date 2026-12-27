@@ -105,8 +105,8 @@ shell = "python process.py {input} {output}"
 | `shell` | String | One of shell/run/script/call | every route | Opaque shell command |
 | `run` | String | One of shell/run/script/call | every route | Inline script (with `lang`) |
 | `script` | String | One of shell/run/script/call | every route | Path to script file; the file's content is a cache dimension |
-| `call` | String | One of shell/run/script/call | local, Ray | Python function reference, `package.module:function`, called in a Python process that can pass outputs in memory. A SLURM job cannot run it: write the rule with `script` or `run` there |
-| `lang` | String | With `run`/`script` | every route | The program that runs the code: `python`, `python3.12`, `Rscript`, `julia` — the name is used as it stands |
+| `call` | String | One of shell/run/script/call | local, Ray | Python function reference, `package.module:function`, called in a Python process that can pass outputs in memory. A SLURM job cannot run it, and `ox run` refuses the rule before it submits anything: write it with `script` or `run`, or give it `executor = "local"` |
+| `lang` | String | With `run`/`script`/`call` | every route | The program that runs the code: `python`, `python3.12`, `Rscript`, `julia` — the name is used as it stands. Without it, `python` runs a `run` or `call` rule and `sh` a script |
 | `tags` | Table of string → string | No | no executor | Key/value labels for grouping and event filtering, e.g. `tags = { stage = "align", speed = "slow" }`. An array of strings is **not** accepted. |
 | `description` | String | No | no executor | Free text about the rule, for whoever reads the file. No command prints it |
 | `resources` | Table | No | local with `--resource-budget`, SLURM detached, SLURM mixed, Ray | Resource requirements; see [Resources](#resources) below for what each executor actually does with them |
@@ -345,6 +345,9 @@ df = pd.read_csv("{input}")
 df.describe().to_csv("{output}")
 """
 ```
+In a Python block `input`, `output`, `params`, `wildcards`, `threads`,
+`resources` and `log` are also defined, as in a Snakefile: `output[0]`,
+`input.features` for a named input, `params.alpha`.
 
 **script** -- External script file.
 ```toml
