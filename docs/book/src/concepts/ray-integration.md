@@ -140,7 +140,8 @@ requests do not remain pending forever.
 ## Token-authenticated dashboards
 
 Set `RAY_AUTH_MODE=token` when the Ray dashboard requires token
-authentication. OxyMake then loads the client token using Ray's precedence:
+authentication, as every cluster does by default since Ray 2.61. OxyMake then
+loads the client token using Ray's precedence:
 
 1. `RAY_AUTH_TOKEN`
 2. the file named by `RAY_AUTH_TOKEN_PATH`
@@ -279,37 +280,32 @@ import json
 ray.init()
 
 @ray.remote
-def run_shell(job_id, command, work_dir, *deps):
-    """Run a shell command. *deps are ObjectRefs — Ray waits for them."""
-    result = subprocess.run(command, shell=True, cwd=work_dir, ...)
-    if result.returncode != 0:
-        raise RuntimeError(f"Job {job_id} failed")
-    return result.returncode
-
-@ray.remote
-def run_call(job_id, module, func_name, *deps):
-    """Run a call-mode function with object store integration."""
-    # ray.get() inputs from object store
-    # invoke function
-    # ray.put() outputs back to object store
+def run_shell(job_id, argv, work_dir, env_vars, outputs, clean_outputs,
+              timeout_s, prepare, container, *deps):
+    """Run one rule's command. *deps are ObjectRefs — Ray waits for them."""
+    # Build the environment first, once per node and under a lock,
+    # then run `argv` in its own process group and reap it with os.wait4.
     ...
 
 # --- DAG encoded as ObjectRef chain ---
 # Topological order, upstream refs passed as implicit dependencies
 
 ref_0 = run_shell.options(num_cpus=8).remote(
-    "align-A", "bwa mem ...", "/project"
+    "align-A", ["/bin/bash", "-c", "bwa mem ..."], "/project", {}, [], "always",
+    None, None, None
 )
 ref_1 = run_shell.options(num_cpus=2).remote(
-    "sort-A", "samtools sort ...", "/project",
+    "sort-A", ["/bin/bash", "-c", "samtools sort ..."], "/project", {}, [], "always",
+    None, None, None,
     ref_0  # ← dependency: Ray won't start until ref_0 completes
 )
-ref_2 = run_shell.options(num_cpus=8).remote(
-    "align-B", "bwa mem ...", "/project"
-)
-ref_3 = run_call.options(num_cpus=4, num_gpus=1).remote(
-    "train", "pipeline.model", "train",
-    ref_1, ref_2  # ← depends on both sort-A and align-B
+ref_2 = run_shell.options(num_cpus=4, num_gpus=1, max_retries=2,
+                          retry_exceptions=True).remote(
+    # A rule in a conda environment: `conda run` enters it, and the YAML file
+    # it names is applied on the node before the first task that needs it.
+    "train", ["/bin/bash", "-c", "conda run --no-capture-output -n ml ..."],
+    "/project", {}, [], "always", 3600.0, ["9f2c…", [["conda", "env", "update", "..."]]], None,
+    ref_1  # ← depends on sort-A
 )
 
 # --- Collect results ---
@@ -739,6 +735,37 @@ driver with `runtime_env.working_dir`, because changing Ray's job working
 directory would change how workflow rules resolve their relative inputs and
 outputs. A remote head without that shared mount is not supported by this
 executor.
+
+### What a worker must have, and what each key does
+
+A Ray task runs the command the local executor would run, inside the
+environment the rule declares (#86). The wrapper is the one every backend
+shares, so the tool itself must be on the worker's `PATH`:
+
+| Key | On Ray |
+|-----|--------|
+| `environment` | Entered on the worker, by `uv run`, `conda run`, `docker run`, `nix develop -c` or `apptainer exec`. The tool must be installed there; the driver picks `apptainer` or `singularity` by what the worker has. An environment that must be *built* — the one a conda YAML file describes, the virtual environment of a uv project — is built on the node before the first task that needs it, once per run, per node and per content, under a lock: several tasks building one environment at the same time destroy it. Per run, because a local run also prepares once per run: an environment somebody changed by hand between two runs is built again, rather than leaving every task of the next run to fail. A failed step fails the task with the tool's own message. |
+| `shell` / `shell_executable` | The rule's shell runs the command. Before #86 every command went to `/bin/sh`. |
+| `script`, `run`, `call` | The same interpreter as locally: **`lang` is the program that is run**. Until #86 the driver mapped it — `python` ran as `python3`, `r` as `Rscript`, `jl` as `julia`, anything else as the shell — so a worker whose `PATH` has `python3` but no `python` now fails for `lang = "python"`. A `script` without a `lang` goes to `sh`, and a `run` block's code to `lang -c` with the Snakemake preamble. |
+| `timeout` | SIGTERM to the command's process group, then SIGKILL after the grace period `OX_SHUTDOWN_GRACE_SECS` names on the worker (10 s by default). The task fails naming the limit, and its record says so. |
+| `retries = N` | Ray's own `max_retries = N - 1` with `retry_exceptions=True`: N executions in all, the same number the local scheduler gives. A rule without `retries` keeps Ray's default. Ray starts the next attempt at once, where the local scheduler waits the rule's `backoff` (exponential by default): the executions are as many, the delay between them is not. |
+| `error_strategy = "ignore"` / `"finish"` | Not applied: a failed task fails the tasks that depend on it, the independent rest of the graph still runs, and the driver ends non-zero. Named on stderr before the submission. |
+| `benchmark` | Not written. Named on stderr before the submission. |
+| `resources` | Mapped to `num_cpus`, `num_gpus`, `memory` and custom resources (see Resource Mapping). |
+| `env` | Passed to the command, and to a container with `--env NAME`. |
+
+A `call` rule's wrapper imports `ray`. Outside a declared environment it runs
+under the interpreter `--ray-python` names, which is the one that has Ray.
+*Inside* a declared environment it runs under that environment's `python3`, so
+the environment must have `ray` installed as well; without it the task fails
+with `ModuleNotFoundError: No module named 'ray'`.
+
+A Docker rule's container carries a name of its own, and the driver removes a
+container a previous attempt left behind before it starts the next one. It
+asks the worker's Docker whether it is rootless and names the user
+accordingly, so the outputs belong to the worker's user rather than to root.
+`HOME` is `/tmp` inside the container unless the rule declares its own: under
+a user the image does not know it would be `/`, which nothing can write to.
 
 ### Output finalization
 

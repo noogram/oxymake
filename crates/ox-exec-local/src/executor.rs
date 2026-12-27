@@ -24,9 +24,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use ox_core::event::EventBus;
-use ox_core::model::{
-    CleanOutputs, ConcreteJob, EnvSpec, Event, ExecutionBlock, JobId, OutputRef, OutputStream,
-};
+use ox_core::model::{CleanOutputs, ConcreteJob, EnvSpec, Event, JobId, OutputRef, OutputStream};
 use ox_core::traits::executor::*;
 
 use crate::error::ExecLocalError;
@@ -34,6 +32,7 @@ use crate::process::{self, ProcessResult};
 use tracing::{debug, warn};
 
 use ox_core::atomic_output::temp_path;
+use ox_core::job_command::shell_escape;
 
 /// State carried through the workspace for atomic output finalization.
 ///
@@ -201,29 +200,11 @@ impl LocalExecutor {
     /// Extract the shell command string from a job's execution block.
     ///
     /// For Call mode, returns `None` — the caller must use
-    /// [`call_mode::generate_wrapper`] instead.
+    /// [`call_mode::generate_wrapper`] instead. The command itself is
+    /// [`ox_core::job_command::command`], shared with the Ray driver so that
+    /// one place decides what a rule's interpreter is (#86).
     fn shell_command(job: &ConcreteJob) -> Result<Option<String>, ExecLocalError> {
-        match &job.execution {
-            ExecutionBlock::Shell { command } => Ok(Some(command.clone())),
-            ExecutionBlock::Run { code, lang } => {
-                // Execute inline code via the language interpreter. For Python
-                // `run:` blocks (the Snakemake-translation path), inject a
-                // preamble defining `input`, `output`, `params`, `wildcards`,
-                // `threads`, `log`, and `resources` so the user code sees the
-                // same injected objects Snakemake provides.
-                let full = if is_python_lang(lang) {
-                    format!("{}\n{code}", python_run_preamble(job))
-                } else {
-                    code.clone()
-                };
-                Ok(Some(format!("{lang} -c {}", shell_escape(&full))))
-            }
-            ExecutionBlock::Script { path, lang } => {
-                let interpreter = lang.as_deref().unwrap_or("sh");
-                Ok(Some(format!("{interpreter} {}", path.display())))
-            }
-            ExecutionBlock::Call { .. } => Ok(None),
-        }
+        Ok(ox_core::job_command::command(job))
     }
 }
 
@@ -233,155 +214,74 @@ impl Default for LocalExecutor {
     }
 }
 
-/// Minimally escape a string for safe embedding in a shell single-quote context.
-fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Returns `true` if the `run:` block's language is Python (the only language
-/// for which we inject a Snakemake-compatible preamble).
-fn is_python_lang(lang: &str) -> bool {
-    let l = lang.trim();
-    l == "python" || l == "python3" || l.starts_with("python")
-}
-
-/// Render a Python string literal that safely embeds `s` (handles quotes,
-/// backslashes, newlines). JSON string syntax is a subset of Python's, so a
-/// JSON-encoded string is a valid Python `str` literal.
-fn py_str(s: &str) -> String {
-    // serde_json always emits a double-quoted, fully-escaped string.
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-/// File path of an input/output reference, if it is a concrete file.
-fn ref_file_str(reference: &OutputRef) -> Option<String> {
-    match reference {
-        OutputRef::File(p) => Some(p.display().to_string()),
-        _ => None,
-    }
-}
-
-/// Build the Snakemake-compatible Python preamble for a `run:` block.
+/// Whether this host's Docker runs rootless, asked once per process and only
+/// for a rule that declares an image.
 ///
-/// Defines `input`, `output`, `log` (list-like, with attribute access for
-/// named entries and a space-joined `str()`), `params`, `wildcards`,
-/// `resources` (dict-like with attribute access), and `threads` (int) so the
-/// translated Snakemake `run:` body executes against the same namespace it
-/// expects.
-fn python_run_preamble(job: &ConcreteJob) -> String {
-    // Positional file lists.
-    let input_paths: Vec<String> = job
-        .inputs
-        .iter()
-        .filter_map(|i| ref_file_str(&i.reference))
-        .map(|s| py_str(&s))
-        .collect();
-    let output_paths: Vec<String> = job
-        .outputs
-        .iter()
-        .filter_map(|o| ref_file_str(&o.reference))
-        .map(|s| py_str(&s))
-        .collect();
-
-    // Named entries.
-    let input_named: Vec<String> = job
-        .inputs
-        .iter()
-        .filter_map(|i| {
-            let name = i.name.as_ref()?;
-            let path = ref_file_str(&i.reference)?;
-            Some(format!("{}: {}", py_str(name), py_str(&path)))
+/// Rootless Docker maps the container's root onto the calling user, and any
+/// other user of the container writes files the caller cannot remove.
+/// `docker info` is the only way to tell, and it is one call per run.
+async fn docker_rootless() -> bool {
+    static ROOTLESS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *ROOTLESS
+        .get_or_init(|| async {
+            tokio::process::Command::new("docker")
+                .args(["info", "--format", "{{.SecurityOptions}}"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await
+                .map(|out| String::from_utf8_lossy(&out.stdout).contains("rootless"))
+                .unwrap_or(false)
         })
-        .collect();
-    let output_named: Vec<String> = job
-        .outputs
-        .iter()
-        .filter_map(|o| {
-            let name = o.name.as_ref()?;
-            let path = ref_file_str(&o.reference)?;
-            Some(format!("{}: {}", py_str(name), py_str(&path)))
-        })
-        .collect();
+        .await
+}
 
-    // Log paths (stdout + stderr, in that order).
-    let mut log_paths: Vec<String> = Vec::new();
-    if let Some(ref s) = job.log.stdout {
-        log_paths.push(py_str(s));
+/// `--user` for a container: the calling user, whom rootless Docker calls
+/// root. It is named there too, for the images that name a user of their own.
+/// Nothing on a platform without user ids.
+#[cfg(unix)]
+fn docker_user(rootless: bool) -> String {
+    if rootless {
+        "0:0".into()
+    } else {
+        // SAFETY: getuid and getgid read this process's own credentials and
+        // cannot fail.
+        unsafe { format!("{}:{}", libc::getuid(), libc::getgid()) }
     }
-    if let Some(ref s) = job.log.stderr {
-        log_paths.push(py_str(s));
-    }
+}
 
-    // params / wildcards as string-keyed dicts.
-    let params: Vec<String> = job
-        .params
-        .iter()
-        .map(|(k, v)| format!("{}: {}", py_str(k), py_str(v)))
-        .collect();
-    let wildcards: Vec<String> = job
-        .wildcards
-        .iter()
-        .map(|(k, v)| format!("{}: {}", py_str(k), py_str(v)))
-        .collect();
+#[cfg(not(unix))]
+fn docker_user(_rootless: bool) -> String {
+    String::new()
+}
 
-    // resources as a dict; threads derived from `cpu` (default 1).
-    let resources: Vec<String> = job
-        .resources
-        .iter()
-        .map(|(k, v)| {
-            let val = match v {
-                ox_core::model::ResourceValue::Int(n) => n.to_string(),
-                ox_core::model::ResourceValue::Float(f) => f.0.to_string(),
-                ox_core::model::ResourceValue::Str(s) => py_str(s),
-            };
-            format!("{}: {}", py_str(k), val)
-        })
-        .collect();
-    let threads = job
-        .resources
-        .get("cpu")
-        .and_then(|v| v.as_u64())
-        .filter(|n| *n > 0)
-        .unwrap_or(1);
+/// The name of the container one attempt of `job` runs in.
+///
+/// Docker names accept `[a-zA-Z0-9][a-zA-Z0-9_.-]*` and a job id does not, so
+/// the id is hashed. Two runs of one job must not collide — a container the
+/// previous run left behind would make `docker run` refuse the name — hence
+/// the process id and a counter of this process's containers.
+fn docker_container_name(job_id: &JobId) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let digest = blake3::hash(job_id.as_str().as_bytes()).to_hex();
+    format!("oxymake-{}-{}-{serial}", &digest[..12], std::process::id())
+}
 
-    format!(
-        r#"class _OxyIO(list):
-    def __init__(self, items, names):
-        list.__init__(self, items)
-        self._names = names
-        for _k, _v in names.items():
-            setattr(self, _k, _v)
-    def __str__(self):
-        return " ".join(str(_x) for _x in self)
-    def get(self, _k, _d=None):
-        return self._names.get(_k, _d)
-class _OxyNS(dict):
-    def __init__(self, d):
-        dict.__init__(self, d)
-        for _k, _v in d.items():
-            setattr(self, _k, _v)
-    def __getattr__(self, _k):
-        try:
-            return self[_k]
-        except KeyError:
-            raise AttributeError(_k)
-input = _OxyIO([{input_list}], {{{input_named}}})
-output = _OxyIO([{output_list}], {{{output_named}}})
-log = _OxyIO([{log_list}], {{}})
-params = _OxyNS({{{params}}})
-wildcards = _OxyNS({{{wildcards}}})
-resources = _OxyNS({{{resources}}})
-threads = {threads}"#,
-        input_list = input_paths.join(", "),
-        input_named = input_named.join(", "),
-        output_list = output_paths.join(", "),
-        output_named = output_named.join(", "),
-        log_list = log_paths.join(", "),
-        params = params.join(", "),
-        wildcards = wildcards.join(", "),
-        resources = resources.join(", "),
-        threads = threads,
-    )
+/// Remove the container of a finished job, whatever became of its client.
+///
+/// `docker run --rm` is the client's own doing: a client killed with SIGKILL
+/// — by a timeout, or by `kill` after the shutdown grace period — leaves the
+/// container running. Removal is best effort: for a client that exited on its
+/// own there is nothing left to remove and `docker rm` says so.
+pub(crate) async fn remove_container(name: &str) {
+    let _ = tokio::process::Command::new("docker")
+        .args(["rm", "--force", "--volumes", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
 }
 
 /// Resolve a job's environment specification into a command wrapper.
@@ -392,43 +292,26 @@ threads = {threads}"#,
 /// The wrapper itself lives in [`ox_core::environment`], shared with the SLURM
 /// backend, which asks it for the same commands with network access off (#73).
 /// Here the command runs on this host, which has one: a wrapper may resolve
-/// and download what the environment needs.
-fn resolve_environment(
+/// and download what the environment needs, and `docker` says what a
+/// container needs beyond the image (#87).
+fn resolve_job_environment(
     command: &str,
-    env: &Option<EnvSpec>,
+    environment: &Option<EnvSpec>,
     shell: &str,
+    docker: ox_core::environment::DockerRun<'_>,
 ) -> Result<(String, Vec<(String, String)>), ExecLocalError> {
     let wrapped = ox_core::environment::wrap(
         command,
-        env.as_ref(),
-        &ox_core::environment::Wrap::here(shell),
+        environment.as_ref(),
+        &ox_core::environment::Wrap {
+            docker,
+            ..ox_core::environment::Wrap::here(shell)
+        },
     )
     .map_err(|refused| ExecLocalError::UnsupportedExecution(refused.to_string()))?;
     // Nothing this host runs needs a line before the command.
     debug_assert!(wrapped.prelude.is_empty());
     Ok((wrapped.command, vec![]))
-}
-
-fn resolve_job_environment(
-    command: &str,
-    environment: &Option<EnvSpec>,
-    declared_env: &std::collections::BTreeMap<String, String>,
-    shell: &str,
-) -> Result<(String, Vec<(String, String)>), ExecLocalError> {
-    if let Some(EnvSpec::Docker { image }) = environment {
-        let env_flags = declared_env
-            .keys()
-            .map(|name| format!(" --env {}", shell_escape(name)))
-            .collect::<String>();
-        let wrapped = format!(
-            "docker run --rm{env_flags} {} {} -c {}",
-            shell_escape(image),
-            shell_escape(shell),
-            shell_escape(command),
-        );
-        return Ok((wrapped, vec![]));
-    }
-    resolve_environment(command, environment, shell)
 }
 
 /// The key a warm worker is pooled under: one per environment, and two
@@ -466,56 +349,39 @@ fn warm_env_key(environment: Option<&EnvSpec>) -> String {
     }
 }
 
-/// Build the command argv for spawning a warm worker process.
+/// The command that starts a warm worker inside the environment its rule
+/// declares.
 ///
-/// For `uv` environments, produces `["uv", "run", ..., "python3", "script.py"]`.
-/// For no environment, just `["python3", "script.py"]`.
-fn warm_worker_argv(job: &ConcreteJob, script_path: &std::path::Path) -> Vec<String> {
-    use ox_core::model::EnvSpec;
+/// A warm worker is a cold job in all but name, so it is wrapped by the same
+/// function (#93). Before, only `uv` had a wrapper here and every other
+/// environment started `python3 <script>` on the host: a `conda`, `docker`,
+/// `nix` or `apptainer` rule ran its function outside the environment whose
+/// name its cache key carries.
+///
+/// The protocol speaks over the worker's stdin and stdout, which each tool
+/// must pass on: `conda run` does with `--no-capture-output` and `docker run`
+/// with `--interactive`, both of which the wrapper sets; `uv run`,
+/// `nix develop -c` and `apptainer exec` pass them on by themselves.
+///
+/// Without an environment there is nothing to enter, and the worker is
+/// started directly, with no shell between the pool and the protocol.
+fn warm_worker_argv(
+    job: &ConcreteJob,
+    script_path: &std::path::Path,
+    shell: &str,
+    docker: ox_core::environment::DockerRun<'_>,
+) -> Result<Vec<String>, ExecLocalError> {
     let script = script_path.display().to_string();
-    // uv looks for a project from the working directory upwards, so one in a
-    // sub-directory has to be named, here as in the wrapper (#73).
-    let project = |project: &Option<String>| -> Vec<String> {
-        project
-            .as_deref()
-            .map(std::path::Path::new)
-            .and_then(std::path::Path::parent)
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| {
-                vec![
-                    "--project".to_string(),
-                    parent.to_string_lossy().into_owned(),
-                ]
-            })
-            .unwrap_or_default()
-    };
-    match &job.environment {
-        Some(EnvSpec::Uv {
-            project: declared,
-            requirements: Some(req),
-        }) => {
-            let mut argv = vec!["uv".to_string(), "run".to_string()];
-            argv.extend(project(declared));
-            argv.extend([
-                "--with-requirements".to_string(),
-                req.clone(),
-                "--".to_string(),
-                "python3".to_string(),
-                script,
-            ]);
-            argv
-        }
-        Some(EnvSpec::Uv {
-            project: declared,
-            requirements: None,
-        }) => {
-            let mut argv = vec!["uv".to_string(), "run".to_string()];
-            argv.extend(project(declared));
-            argv.extend(["--".to_string(), "python3".to_string(), script]);
-            argv
-        }
-        _ => vec!["python3".into(), script],
+    if matches!(job.environment, None | Some(EnvSpec::System)) {
+        return Ok(vec!["python3".into(), script]);
     }
+    let (command, _) = resolve_job_environment(
+        &format!("python3 {}", shell_escape(&script)),
+        &job.environment,
+        shell,
+        docker,
+    )?;
+    Ok(vec![shell.to_string(), "-c".to_string(), command])
 }
 
 /// Resolve in-memory inputs to temporary files for call-mode execution.
@@ -914,7 +780,8 @@ impl Executor for LocalExecutor {
 
     /// Execute a job by spawning a child process.
     ///
-    /// The command is derived from the job's [`ExecutionBlock`]:
+    /// The command is derived from the job's
+    /// [`ExecutionBlock`](ox_core::model::ExecutionBlock):
     /// - `Shell` — run directly via the job's shell (default `/bin/bash`)
     /// - `Run`   — pass inline code to the language interpreter
     /// - `Script`— invoke the script file with the interpreter
@@ -1004,9 +871,43 @@ impl Executor for LocalExecutor {
 
                     // Build argv: the script path is inside the pool's work_dir.
                     let script_path = work_dir.join(format!(".oxymake_warm_{env_key}.py"));
-                    let argv = warm_worker_argv(wrapper_job, &script_path);
+                    // One container per environment, not per job: the worker
+                    // outlives the job that warmed it.
+                    let container = matches!(wrapper_job.environment, Some(EnvSpec::Docker { .. }))
+                        .then(|| format!("oxymake-warm-{env_key}-{}", std::process::id()));
+                    let project_dir = work_dir.to_string_lossy().into_owned();
+                    let user = match container {
+                        Some(_) => docker_user(docker_rootless().await),
+                        None => String::new(),
+                    };
+                    let warm_shell = wrapper_job
+                        .shell_executable
+                        .as_deref()
+                        .unwrap_or(ox_core::model::DEFAULT_SHELL);
+                    let argv = warm_worker_argv(
+                        wrapper_job,
+                        &script_path,
+                        warm_shell,
+                        ox_core::environment::DockerRun {
+                            project_dir: &project_dir,
+                            name: container.as_deref().unwrap_or_default(),
+                            user: &user,
+                            home: container.as_ref().map_or("", |_| "/tmp"),
+                            variables: &[],
+                            stdin: true,
+                        },
+                    )?;
 
-                    match pool.ensure_warm(&env_key, &argv, &warmup_script).await {
+                    match pool
+                        .ensure_warm(
+                            &env_key,
+                            &argv,
+                            &script_path,
+                            &warmup_script,
+                            container.clone(),
+                        )
+                        .await
+                    {
                         Err(e) => {
                             eprintln!("[warm-workers] failed to warm env {env_key}: {e}");
                         }
@@ -1076,8 +977,44 @@ impl Executor for LocalExecutor {
             .shell_executable
             .as_deref()
             .unwrap_or(ox_core::model::DEFAULT_SHELL);
-        let (command, backend_env_vars) =
-            resolve_job_environment(&raw_command, &job.environment, &job.env, shell)?;
+        // A container the executor spawns needs more than the image: where the
+        // project is, what the container is called so a killed client does not
+        // leave it running, and who the command runs as (#87).
+        let container = if matches!(job.environment, Some(EnvSpec::Docker { .. })) {
+            Some(docker_container_name(&job.id))
+        } else {
+            None
+        };
+        let variables: Vec<String> = job.env.keys().cloned().collect();
+        let project_dir = work_dir.to_string_lossy().into_owned();
+        let user = match container {
+            Some(_) => docker_user(docker_rootless().await),
+            None => String::new(),
+        };
+        // Under a user the image does not know, HOME is `/`, which no command
+        // can write to. `/tmp` is writable for any user in the usual images
+        // and goes away with the container; the project directory is not a
+        // home, or every tool would leave its `.cache` and its `.config` in
+        // the operator's project, two jobs at once would share them, and a
+        // later job would read what an earlier one wrote.
+        let home = if container.is_some() && !job.env.contains_key("HOME") {
+            "/tmp"
+        } else {
+            ""
+        };
+        let (command, backend_env_vars) = resolve_job_environment(
+            &raw_command,
+            &job.environment,
+            shell,
+            ox_core::environment::DockerRun {
+                project_dir: &project_dir,
+                name: container.as_deref().unwrap_or_default(),
+                user: &user,
+                home,
+                variables: &variables,
+                stdin: false,
+            },
+        )?;
         let mut env_vars: Vec<(String, String)> = job
             .env
             .iter()
@@ -1170,6 +1107,12 @@ impl Executor for LocalExecutor {
             )
             .await?
         };
+
+        // `docker run --rm` is the client's doing: a client killed by a
+        // timeout or by `kill` leaves its container running (#87).
+        if let Some(ref name) = container {
+            remove_container(name).await;
+        }
 
         // Clean up the wrapper script and in-memory temp files (best-effort).
         if let Some(ref wrapper) = _wrapper_path {
@@ -1384,6 +1327,7 @@ mod tests {
     #![allow(clippy::await_holding_lock)]
 
     use super::*;
+    use ox_core::model::ExecutionBlock;
 
     /// `std::env::set_current_dir` mutates *process-global* state, so the tests
     /// that change the working directory must not run concurrently with each
@@ -1425,9 +1369,15 @@ mod tests {
         ];
 
         let pool = Arc::new(crate::worker_pool::WorkerPool::new(work_dir));
-        pool.ensure_warm("env-w", &argv, "# unused\n")
-            .await
-            .unwrap();
+        pool.ensure_warm(
+            "env-w",
+            &argv,
+            std::path::Path::new(argv.last().unwrap()),
+            "# unused\n",
+            None,
+        )
+        .await
+        .unwrap();
 
         let executor = LocalExecutor::new().with_worker_pool(Arc::clone(&pool));
 
@@ -1504,7 +1454,8 @@ mod tests {
                 Some(EnvSpec::Docker {
                     image: "python:3.12".into(),
                 }),
-                "docker run --rm 'python:3.12' '/bin/bash' -c 'python train.py'",
+                "docker run --rm --init --volume '/project:/project' --workdir '/project' \
+                 'python:3.12' '/bin/bash' -c 'python train.py'",
             ),
             (
                 Some(EnvSpec::Uv {
@@ -1533,7 +1484,13 @@ mod tests {
                 "apptainer exec --bind \"$PWD\" 'image.sif' '/bin/bash' -c 'python train.py'",
             ),
         ] {
-            let (cmd, vars) = resolve_environment("python train.py", &environment, shell).unwrap();
+            let (cmd, vars) = resolve_job_environment(
+                "python train.py",
+                &environment,
+                shell,
+                project("/project"),
+            )
+            .unwrap();
             assert_eq!(cmd, expected, "{environment:?}");
             assert!(vars.is_empty(), "{environment:?}");
         }
@@ -1541,18 +1498,24 @@ mod tests {
 
     #[test]
     fn resolve_env_none_passthrough() {
-        let (cmd, vars) =
-            resolve_environment("echo hi", &None, ox_core::model::DEFAULT_SHELL).unwrap();
+        let (cmd, vars) = resolve_job_environment(
+            "echo hi",
+            &None,
+            ox_core::model::DEFAULT_SHELL,
+            project("/p"),
+        )
+        .unwrap();
         assert_eq!(cmd, "echo hi");
         assert!(vars.is_empty());
     }
 
     #[test]
     fn resolve_env_system_passthrough() {
-        let (cmd, vars) = resolve_environment(
+        let (cmd, vars) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::System),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert_eq!(cmd, "echo hi");
@@ -1561,12 +1524,13 @@ mod tests {
 
     #[test]
     fn resolve_env_conda_named() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "bwa mem ref.fa",
             &Some(EnvSpec::Conda {
                 env: "bioinfo".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert!(cmd.contains("conda run"));
@@ -1576,12 +1540,13 @@ mod tests {
 
     #[test]
     fn resolve_env_conda_yaml_file() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "python train.py",
             &Some(EnvSpec::Conda {
                 env: "env.yaml".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         // The environment the file describes is made ready once, before the
@@ -1594,12 +1559,13 @@ mod tests {
 
     #[test]
     fn resolve_env_conda_yml_file() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "python train.py",
             &Some(EnvSpec::Conda {
                 env: "environment.yml".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert!(
@@ -1610,12 +1576,13 @@ mod tests {
 
     #[test]
     fn resolve_env_conda_yaml_with_path() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::Conda {
                 env: "configs/ml-env.yaml".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert!(
@@ -1624,38 +1591,91 @@ mod tests {
         );
     }
 
+    /// The options `execute` gives the wrapper for a container, with only the
+    /// project directory filled in.
+    fn project(dir: &str) -> ox_core::environment::DockerRun<'_> {
+        ox_core::environment::DockerRun {
+            project_dir: dir,
+            ..Default::default()
+        }
+    }
+
+    /// The container sees the project at its own path and works there, runs
+    /// as the calling user, and is named so that a killed client does not
+    /// leave it behind (#87).
     #[test]
-    fn resolve_env_docker() {
-        let (cmd, _) = resolve_environment(
-            "echo hi",
+    fn a_container_binds_the_project_and_names_itself() {
+        let variables = ["DECLARED_VALUE".to_string()];
+        let (cmd, vars) = resolve_job_environment(
+            "printf '%s' \"$DECLARED_VALUE\" > out.txt",
             &Some(EnvSpec::Docker {
                 image: "python:3.12".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            ox_core::environment::DockerRun {
+                project_dir: "/work/pro ject",
+                name: "oxymake-abc-1-0",
+                user: "501:20",
+                home: "/tmp",
+                variables: &variables,
+                stdin: false,
+            },
         )
         .unwrap();
-        assert!(cmd.contains("docker run --rm"));
-        assert!(cmd.contains("'python:3.12'"));
+        assert_eq!(
+            cmd,
+            "docker run --rm --init --name 'oxymake-abc-1-0' \
+             --volume '/work/pro ject:/work/pro ject' --workdir '/work/pro ject' \
+             --user 501:20 --env 'HOME=/tmp' --env 'DECLARED_VALUE' \
+             'python:3.12' '/bin/bash' -c 'printf '\\''%s'\\'' \"$DECLARED_VALUE\" > out.txt'"
+        );
+        assert!(vars.is_empty());
     }
 
+    /// Nothing but the project is bound, so a path `docker` cannot be given
+    /// as a bind mount stops the job by name instead of running outside it.
     #[test]
-    fn resolve_env_docker_forwards_declared_environment() {
-        let environment = Some(EnvSpec::Docker {
-            image: "python:3.12".into(),
-        });
-        let declared =
-            std::collections::BTreeMap::from([("DECLARED_VALUE".into(), "inside".into())]);
-        let (cmd, _) = resolve_job_environment(
-            "printf '%s' \"$DECLARED_VALUE\"",
-            &environment,
-            &declared,
+    fn a_project_path_docker_cannot_bind_is_refused_by_name() {
+        let refused = resolve_job_environment(
+            "true",
+            &Some(EnvSpec::Docker {
+                image: "python:3.12".into(),
+            }),
             ox_core::model::DEFAULT_SHELL,
+            project("/work/a:b"),
         )
-        .unwrap();
-        assert!(
-            cmd.contains("docker run --rm --env 'DECLARED_VALUE'"),
-            "{cmd}"
-        );
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("/work/a:b"), "{refused}");
+        assert!(refused.contains("--volume"), "{refused}");
+    }
+
+    /// Rootless Docker calls the calling user root; everywhere else that user
+    /// is named, or the outputs belong to root on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_container_runs_as_the_calling_user() {
+        assert_eq!(docker_user(true), "0:0");
+        // SAFETY: both read this process's own credentials and cannot fail.
+        let caller = unsafe { format!("{}:{}", libc::getuid(), libc::getgid()) };
+        assert_eq!(docker_user(false), caller);
+    }
+
+    /// Two attempts of one job must not ask `docker` for the same name: the
+    /// container of the first would make the second refuse to start.
+    #[test]
+    fn two_attempts_of_one_job_get_two_container_names() {
+        let id = JobId::from("rule/sample=1");
+        let first = docker_container_name(&id);
+        let second = docker_container_name(&id);
+        assert_ne!(first, second);
+        for name in [&first, &second] {
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)),
+                "docker refuses this name: {name}"
+            );
+        }
     }
 
     #[test]
@@ -1663,13 +1683,14 @@ mod tests {
         // Regression (#9): `uv run` has no `-r` flag; the requirements file
         // must be passed with `--with-requirements`. Assert the EXACT command
         // — a `contains("uv run")` check let the broken flag ship.
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::Uv {
                 project: None,
                 requirements: Some("req.txt".into()),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert_eq!(
@@ -1680,13 +1701,14 @@ mod tests {
 
     #[test]
     fn resolve_env_uv_without_requirements() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::Uv {
                 project: None,
                 requirements: None,
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert_eq!(cmd, "uv run -- '/bin/bash' -c 'echo hi'");
@@ -1721,6 +1743,27 @@ mod tests {
         assert_eq!(distinct.len(), keys.len() - 1, "{keys:?}");
     }
 
+    /// The command a warm worker is started with, for every environment.
+    fn warm_argv(job: &ConcreteJob) -> Vec<String> {
+        warm_worker_argv(
+            job,
+            std::path::Path::new("/tmp/w.py"),
+            ox_core::model::DEFAULT_SHELL,
+            ox_core::environment::DockerRun {
+                project_dir: "/project",
+                name: "oxymake-warm-k-1",
+                user: "501:20",
+                home: "/project",
+                variables: &[],
+                stdin: true,
+            },
+        )
+        .unwrap()
+    }
+
+    /// What the wrapper makes of `python3 <script>`, for a worker.
+    const WORKER: &str = "'/bin/bash' -c 'python3 '\\''/tmp/w.py'\\'''";
+
     /// uv looks for a project from the working directory upwards, so a warm
     /// worker is given the directory of a project file that is elsewhere,
     /// like the command itself (#73).
@@ -1732,15 +1775,11 @@ mod tests {
             requirements: None,
         });
         assert_eq!(
-            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            warm_argv(&job),
             vec![
-                "uv",
-                "run",
-                "--project",
-                "env",
-                "--",
-                "python3",
-                "/tmp/w.py"
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                format!("uv run --project 'env' -- {WORKER}"),
             ]
         );
         // A project file in the working directory is not named, as before.
@@ -1749,8 +1788,12 @@ mod tests {
             requirements: None,
         });
         assert_eq!(
-            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
-            vec!["uv", "run", "--", "python3", "/tmp/w.py"]
+            warm_argv(&job),
+            vec![
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                format!("uv run -- {WORKER}"),
+            ]
         );
         // And a requirements file beside a project elsewhere gets both.
         job.environment = Some(EnvSpec::Uv {
@@ -1758,52 +1801,79 @@ mod tests {
             requirements: Some("env/req.txt".into()),
         });
         assert_eq!(
-            warm_worker_argv(&job, std::path::Path::new("/tmp/w.py")),
+            warm_argv(&job),
             vec![
-                "uv",
-                "run",
-                "--project",
-                "env",
-                "--with-requirements",
-                "env/req.txt",
-                "--",
-                "python3",
-                "/tmp/w.py"
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                format!("uv run --project 'env' --with-requirements 'env/req.txt' -- {WORKER}"),
             ]
         );
     }
 
+    /// Every environment starts its worker inside itself, and each tool is
+    /// given what makes it pass the protocol's stdin and stdout on (#93).
+    /// Before, only `uv` had a wrapper here: a `conda`, `docker`, `nix` or
+    /// `apptainer` rule ran its function on the host.
     #[test]
-    fn warm_worker_argv_uv_uses_with_requirements() {
-        // Regression (#9): the warm-worker argv had the same bad `-r` flag.
+    fn a_warm_worker_starts_inside_the_environment_it_declares() {
         let mut job = run_job("pass", vec![], vec![]);
-        job.environment = Some(EnvSpec::Uv {
-            project: None,
-            requirements: Some("req.txt".into()),
-        });
-        let argv = warm_worker_argv(&job, std::path::Path::new("/tmp/w.py"));
-        assert_eq!(
-            argv,
-            vec![
-                "uv",
-                "run",
-                "--with-requirements",
-                "req.txt",
-                "--",
-                "python3",
-                "/tmp/w.py"
-            ]
-        );
+        for (environment, expected) in [
+            (
+                EnvSpec::Conda {
+                    env: "study".into(),
+                },
+                format!("conda run --no-capture-output -n 'study' {WORKER}"),
+            ),
+            (
+                EnvSpec::Docker {
+                    image: "python:3.12".into(),
+                },
+                format!(
+                    "docker run --rm --init --interactive --name 'oxymake-warm-k-1' \
+                     --volume '/project:/project' --workdir '/project' --user 501:20 \
+                     --env 'HOME=/project' 'python:3.12' {WORKER}"
+                ),
+            ),
+            (
+                EnvSpec::Nix {
+                    expr: ".#default".into(),
+                },
+                format!("nix develop '.#default' -c {WORKER}"),
+            ),
+            (
+                EnvSpec::Apptainer {
+                    image: "img.sif".into(),
+                },
+                format!("apptainer exec --bind \"$PWD\" 'img.sif' {WORKER}"),
+            ),
+        ] {
+            job.environment = Some(environment.clone());
+            assert_eq!(
+                warm_argv(&job),
+                vec!["/bin/bash".to_string(), "-c".to_string(), expected],
+                "{environment:?}"
+            );
+        }
+        // Nothing to enter: no shell between the pool and the protocol.
+        for environment in [None, Some(EnvSpec::System)] {
+            job.environment = environment.clone();
+            assert_eq!(
+                warm_argv(&job),
+                vec!["python3", "/tmp/w.py"],
+                "{environment:?}"
+            );
+        }
     }
 
     #[test]
     fn resolve_env_nix() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::Nix {
                 expr: "shell.nix".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert!(cmd.contains("nix develop"));
@@ -1812,12 +1882,13 @@ mod tests {
 
     #[test]
     fn resolve_env_apptainer() {
-        let (cmd, _) = resolve_environment(
+        let (cmd, _) = resolve_job_environment(
             "echo hi",
             &Some(EnvSpec::Apptainer {
                 image: "container.sif".into(),
             }),
             ox_core::model::DEFAULT_SHELL,
+            project("/project"),
         )
         .unwrap();
         assert!(cmd.contains("apptainer exec"));
@@ -1851,7 +1922,8 @@ mod tests {
             }),
         ];
         for env in &envs {
-            let (cmd, _) = resolve_environment("echo hi", env, evil_shell).unwrap();
+            let (cmd, _) =
+                resolve_job_environment("echo hi", env, evil_shell, project("/project")).unwrap();
             assert!(
                 cmd.contains(&shell_escape(evil_shell)),
                 "shell not escaped in env {:?}: {cmd}",
@@ -1863,23 +1935,6 @@ mod tests {
                 env,
             );
         }
-    }
-
-    #[test]
-    fn is_python_lang_variants() {
-        assert!(is_python_lang("python"));
-        assert!(is_python_lang("python3"));
-        assert!(is_python_lang("python3.12"));
-        assert!(is_python_lang(" python "));
-        assert!(!is_python_lang("bash"));
-        assert!(!is_python_lang("Rscript"));
-    }
-
-    #[test]
-    fn py_str_escapes_quotes_and_backslashes() {
-        assert_eq!(py_str("a"), "\"a\"");
-        assert_eq!(py_str("a\"b"), "\"a\\\"b\"");
-        assert_eq!(py_str("a\\b"), "\"a\\\\b\"");
     }
 
     fn run_job(
@@ -1916,39 +1971,6 @@ mod tests {
             platform_scope: Default::default(),
             reproducibility: ReproducibilityClass::default(),
         }
-    }
-
-    #[test]
-    fn python_run_preamble_defines_snakemake_objects() {
-        use ox_core::model::*;
-        let job = run_job(
-            "pass",
-            vec![ResolvedInput {
-                reference: OutputRef::File(PathBuf::from("data/s1.csv")),
-                name: Some("table".into()),
-                format: None,
-            }],
-            vec![ResolvedOutput {
-                reference: OutputRef::File(PathBuf::from("results/s1.json")),
-                name: None,
-                format: None,
-                lifecycle: OutputLifecycle::default(),
-                materialize: MaterializePolicy::default(),
-            }],
-        );
-        let preamble = python_run_preamble(&job);
-        assert!(
-            preamble.contains(r#"input = _OxyIO(["data/s1.csv"]"#),
-            "{preamble}"
-        );
-        assert!(preamble.contains(r#""table": "data/s1.csv""#), "{preamble}");
-        assert!(
-            preamble.contains(r#"output = _OxyIO(["results/s1.json"]"#),
-            "{preamble}"
-        );
-        assert!(preamble.contains(r#""seed": "42""#), "{preamble}");
-        assert!(preamble.contains(r#""sample": "s1""#), "{preamble}");
-        assert!(preamble.contains("threads = 4"), "{preamble}");
     }
 
     /// End-to-end: the preamble + `input[0]` body must actually run under

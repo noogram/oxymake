@@ -14,6 +14,7 @@ ray-integration = []
 
 [dependencies]
 ox-core = { path = "../ox-core" }
+blake3.workspace = true
 ox-codec-core = { path = "../ox-codec-core" }
 tokio = { workspace = true, features = ["sync", "fs", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

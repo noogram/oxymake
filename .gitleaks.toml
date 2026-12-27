@@ -35,5 +35,7 @@ regexes = [
   '''token_cmd''',
   '''user_token''',
   '''X-SLURM-USER-TOKEN''',
+  # ox-core/src/environment.rs: the digest a test expects for an environment.
+  '''bf55073f243ef0ea1986094efe8a182c''',
 ]
 paths = ['''docs/AUDIT-REPORT\.md''']

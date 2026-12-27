@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -127,6 +128,40 @@ fn container_command_in(path: &OsStr) -> &'static str {
     }
 }
 
+/// What `docker run` needs from the executor that spawns it, and the rule
+/// does not say.
+///
+/// A Docker image is the one environment the wrapper cannot describe on its
+/// own: the container sees nothing of the host until a directory is bound
+/// into it, and it runs as whatever user the executor names. The values are
+/// given here so that one function builds the command line (#87).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DockerRun<'a> {
+    /// The project directory, bound at this same path and made the working
+    /// directory, so that a rule reads its inputs and writes its outputs
+    /// where the rest of the run looks for them. Nothing else is bound.
+    pub project_dir: &'a str,
+    /// The container's own name, so that the executor can remove a container
+    /// whose client was killed. Two runs of one job must not share one.
+    pub name: &'a str,
+    /// `--user`, as `uid:gid`: the calling user, who is the container's root
+    /// under rootless Docker. Empty on a platform without user ids.
+    ///
+    /// Given to `docker` as it stands, unquoted: the executor supplies it and
+    /// a rule never does, so it is either digits or a variable the executor's
+    /// own driver sets (the Ray driver decides on the worker, which is the
+    /// only place that can ask its Docker whether it is rootless).
+    pub user: &'a str,
+    /// A writable `HOME`, for an image that does not know the calling user
+    /// and would otherwise give it `/`. Empty when the rule declares its own.
+    pub home: &'a str,
+    /// Names of the declared variables, passed through from this process.
+    pub variables: &'a [String],
+    /// Keep the container's stdin open (`--interactive`): a warm worker
+    /// speaks to the command over stdin and stdout (#93).
+    pub stdin: bool,
+}
+
 /// How to wrap a command in the environment its rule declares.
 #[derive(Debug, Clone, Copy)]
 pub struct Wrap<'a> {
@@ -139,6 +174,9 @@ pub struct Wrap<'a> {
     /// The container runner to use, or empty to ask [`container_command`]
     /// when the rule actually names a container.
     pub container: &'a str,
+    /// What a `docker run` needs beyond the image. Left at its default by a
+    /// caller that cannot run a container.
+    pub docker: DockerRun<'a>,
 }
 
 impl<'a> Wrap<'a> {
@@ -148,6 +186,7 @@ impl<'a> Wrap<'a> {
             shell,
             offline: false,
             container: "apptainer",
+            docker: DockerRun::default(),
         }
     }
 
@@ -157,8 +196,81 @@ impl<'a> Wrap<'a> {
             shell,
             offline: true,
             container: "",
+            docker: DockerRun::default(),
         }
     }
+}
+
+/// The `docker run` that enters `image` and runs `command` under `shell`.
+///
+/// `--init` so that PID 1 passes SIGTERM on to the command: without it a
+/// stopped job's program never hears the signal. `--rm` is the client's own
+/// doing, so a client that is killed leaves the container behind; that is why
+/// it carries a name the executor can remove.
+///
+/// # Errors
+///
+/// [`Refused`] when the project directory cannot be named to `docker`.
+fn docker_run(command: &str, image: &str, how: &Wrap<'_>) -> Result<String, Refused> {
+    let refuse = |reason: String| Refused {
+        environment: format!("docker = \"{image}\""),
+        reason,
+    };
+    if how.offline {
+        return Err(refuse(
+            "a Docker daemon is not there to run it on a compute node; \
+             use apptainer = \"<image>.sif\" instead"
+                .into(),
+        ));
+    }
+    let docker = &how.docker;
+    let project = docker.project_dir;
+    if project.is_empty() {
+        return Err(refuse(
+            "this executor does not bind the project directory into a container, \
+             so no rule that reads or writes a file could run in one"
+                .into(),
+        ));
+    }
+    if project.contains(':') {
+        return Err(refuse(format!(
+            "the project directory {project} contains a ':', which docker reads as the \
+             separator of --volume: no path with a ':' can be bound into a container"
+        )));
+    }
+    let mut argv = String::from("docker run --rm --init");
+    if docker.stdin {
+        argv.push_str(" --interactive");
+    }
+    if !docker.name.is_empty() {
+        write!(argv, " --name {}", quote(docker.name)).expect("writing to a String");
+    }
+    write!(
+        argv,
+        " --volume {} --workdir {}",
+        quote(&format!("{project}:{project}")),
+        quote(project)
+    )
+    .expect("writing to a String");
+    if !docker.user.is_empty() {
+        write!(argv, " --user {}", docker.user).expect("writing to a String");
+    }
+    if !docker.home.is_empty() {
+        write!(argv, " --env {}", quote(&format!("HOME={}", docker.home)))
+            .expect("writing to a String");
+    }
+    for name in docker.variables {
+        write!(argv, " --env {}", quote(name)).expect("writing to a String");
+    }
+    write!(
+        argv,
+        " {} {} -c {}",
+        quote(image),
+        quote(how.shell),
+        quote(command)
+    )
+    .expect("writing to a String");
+    Ok(argv)
 }
 
 /// A command in its environment.
@@ -258,12 +370,7 @@ pub fn wrap(command: &str, env: Option<&EnvSpec>, how: &Wrap<'_>) -> Result<Wrap
                         .into(),
                 });
             }
-            plain(format!(
-                "docker run --rm {} {} -c {}",
-                quote(image),
-                quote(how.shell),
-                quote(command),
-            ))
+            plain(docker_run(command, image, how)?)
         }
         Some(EnvSpec::Uv {
             project,
@@ -491,6 +598,48 @@ pub fn preparation(env: &EnvSpec) -> Result<Preparation, Refused> {
     })
 }
 
+/// What a compute node must build before it can enter `env`, with a key that
+/// changes when what would be built changes.
+///
+/// Only an environment the node can build itself: the one a conda YAML file
+/// describes, and the virtual environment of a uv project. An image, and a
+/// conda environment named rather than described, are the site's to provide;
+/// nothing here pulls or creates one.
+///
+/// Several tasks that build one environment at the same time destroy it, so
+/// the caller runs these steps once per node and per key, under a lock (#73).
+/// The key carries the content of the files the steps read: an environment
+/// file edited between two runs must be built again.
+///
+/// Unlike [`preparation`], this asks nothing of the network being absent: the
+/// node has one, and it is the node that resolves.
+pub fn built_on_the_node(env: &EnvSpec, project_dir: &Path) -> Option<(String, Vec<PrepareStep>)> {
+    let builds = match env {
+        EnvSpec::Conda { env: name } => is_conda_file(name),
+        EnvSpec::Uv { .. } => true,
+        EnvSpec::System
+        | EnvSpec::Docker { .. }
+        | EnvSpec::Nix { .. }
+        | EnvSpec::Apptainer { .. } => false,
+    };
+    if !builds {
+        return None;
+    }
+    let prepared = preparation(env).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(label(env).as_bytes());
+    for step in &prepared.steps {
+        hasher.update(step.display().as_bytes());
+    }
+    for path in &prepared.paths {
+        if let Ok(bytes) = std::fs::read(project_dir.join(path)) {
+            hasher.update(&bytes);
+        }
+    }
+    let digest = hasher.finalize().to_hex();
+    Some((digest[..32].to_string(), prepared.steps))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,6 +829,129 @@ mod tests {
         assert_eq!(conda_target("configs/ml-env.yaml"), ("-n", "ml-env"));
     }
 
+    /// The whole command line, option by option: one exact string says what a
+    /// container binds, who it runs as, and what it is called (#87).
+    #[test]
+    fn a_container_is_built_option_by_option() {
+        let variables = ["SEED".to_string(), "MODE".to_string()];
+        let how = Wrap {
+            docker: DockerRun {
+                project_dir: "/work/pro ject",
+                name: "oxymake-abc-1",
+                user: "501:20",
+                home: "/tmp",
+                variables: &variables,
+                stdin: true,
+            },
+            ..Wrap::here(SHELL)
+        };
+        assert_eq!(
+            docker_run("echo hi", "python:3.12", &how).unwrap(),
+            "docker run --rm --init --interactive --name 'oxymake-abc-1' \
+             --volume '/work/pro ject:/work/pro ject' --workdir '/work/pro ject' \
+             --user 501:20 --env 'HOME=/tmp' --env 'SEED' --env 'MODE' \
+             'python:3.12' '/bin/bash' -c 'echo hi'"
+        );
+
+        // And with every option the executor may leave out.
+        let bare = Wrap {
+            docker: DockerRun {
+                project_dir: "/work",
+                ..DockerRun::default()
+            },
+            ..Wrap::here(SHELL)
+        };
+        assert_eq!(
+            docker_run("echo hi", "python:3.12", &bare).unwrap(),
+            "docker run --rm --init --volume '/work:/work' --workdir '/work' \
+             'python:3.12' '/bin/bash' -c 'echo hi'"
+        );
+    }
+
+    /// A path `docker` reads as two is refused by name, before the job runs.
+    #[test]
+    fn a_project_path_with_a_colon_is_refused_by_name() {
+        let how = Wrap {
+            docker: DockerRun {
+                project_dir: "/work/a:b",
+                ..DockerRun::default()
+            },
+            ..Wrap::here(SHELL)
+        };
+        let refused = docker_run("true", "python:3.12", &how).unwrap_err();
+        assert_eq!(refused.environment, "docker = \"python:3.12\"");
+        assert!(refused.reason.contains("/work/a:b"), "{refused:?}");
+        assert!(refused.reason.contains("--volume"), "{refused:?}");
+    }
+
+    /// What a worker builds for itself, and what the key is made of (#86).
+    #[test]
+    fn what_a_node_builds_and_the_key_it_builds_it_under() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("ml.yaml"), "name: ml\n").unwrap();
+        std::fs::write(project.path().join("req.txt"), "numpy\n").unwrap();
+
+        // Nothing to build: the site provides these.
+        for env in [
+            EnvSpec::System,
+            EnvSpec::Conda { env: "ml".into() },
+            EnvSpec::Docker {
+                image: "python:3.12".into(),
+            },
+            EnvSpec::Nix {
+                expr: ".#default".into(),
+            },
+            EnvSpec::Apptainer {
+                image: "img.sif".into(),
+            },
+        ] {
+            assert!(built_on_the_node(&env, project.path()).is_none(), "{env:?}");
+        }
+
+        // A conda YAML file and a uv environment are built there.
+        let conda = EnvSpec::Conda {
+            env: "ml.yaml".into(),
+        };
+        let (key, steps) = built_on_the_node(&conda, project.path()).unwrap();
+        // Pinned: the key is made of the environment's label, the display of
+        // every step and the bytes of every file the steps read, so dropping
+        // any of the three changes this one value. A node rebuilds what it
+        // had built when it changes, which is the point of the key.
+        assert_eq!(key, "bf55073f243ef0ea1986094efe8a182c");
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].display().contains("conda env update"), "{steps:?}");
+        let (uv_key, uv_steps) = built_on_the_node(
+            &EnvSpec::Uv {
+                project: None,
+                requirements: Some("req.txt".into()),
+            },
+            project.path(),
+        )
+        .unwrap();
+        assert!(!uv_steps.is_empty());
+        assert_ne!(uv_key, key);
+
+        // The key carries the content of the file the steps read...
+        std::fs::write(
+            project.path().join("ml.yaml"),
+            "name: ml\ndependencies: [numpy]\n",
+        )
+        .unwrap();
+        let (changed, _) = built_on_the_node(&conda, project.path()).unwrap();
+        assert_ne!(changed, key);
+        // ...and the steps themselves.
+        let other = EnvSpec::Conda {
+            env: "other.yaml".into(),
+        };
+        std::fs::write(
+            project.path().join("other.yaml"),
+            "name: ml\ndependencies: [numpy]\n",
+        )
+        .unwrap();
+        let (other_key, _) = built_on_the_node(&other, project.path()).unwrap();
+        assert_ne!(other_key, changed);
+    }
+
     #[test]
     fn what_a_compute_node_cannot_enter_is_refused() {
         for env in [
@@ -695,12 +967,33 @@ mod tests {
                 "{env:?}"
             );
             assert!(preparation(&env).is_err(), "{env:?}");
-            // The same environments are legal on the submitting host.
-            assert!(
-                wrap("work", Some(&env), &Wrap::here(SHELL)).is_ok(),
-                "{env:?}"
-            );
+            // The same environments are legal on the submitting host, where a
+            // container binds the project directory.
+            let here = Wrap {
+                docker: DockerRun {
+                    project_dir: "/project",
+                    ..DockerRun::default()
+                },
+                ..Wrap::here(SHELL)
+            };
+            assert!(wrap("work", Some(&env), &here).is_ok(), "{env:?}");
         }
+    }
+
+    /// An executor that binds nothing cannot run a rule that reads or writes a
+    /// file in a container: that was the whole of #87, and it is refused by
+    /// name rather than run outside the project.
+    #[test]
+    fn a_container_without_the_project_is_refused() {
+        let refused = wrap(
+            "work",
+            Some(&EnvSpec::Docker {
+                image: "python:3.12".into(),
+            }),
+            &Wrap::here(SHELL),
+        )
+        .unwrap_err();
+        assert!(refused.reason.contains("project directory"), "{refused:?}");
     }
 
     #[test]
@@ -711,9 +1004,8 @@ mod tests {
                 image: "img.sif".into(),
             }),
             &Wrap {
-                shell: SHELL,
-                offline: true,
                 container: "singularity",
+                ..Wrap::offline(SHELL)
             },
         )
         .unwrap();

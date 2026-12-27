@@ -195,59 +195,6 @@ impl RayExecutor {
         self.autoscaler.update(resources).await;
         Ok(())
     }
-
-    /// Build the entrypoint command from an execution block.
-    fn build_entrypoint(
-        job: &ConcreteJob,
-        project_dir: &std::path::Path,
-    ) -> Result<String, RayError> {
-        let shell = job.shell_executable.as_deref().unwrap_or("/bin/bash");
-
-        match &job.execution {
-            ExecutionBlock::Shell { command } => {
-                // Wrap the shell command so it runs from the project directory.
-                Ok(format!(
-                    "{shell} -c 'cd {project_dir} && {command}'",
-                    project_dir = project_dir.display(),
-                    command = command.replace('\'', "'\\''"),
-                ))
-            }
-            ExecutionBlock::Script { path, lang: _ } => Ok(format!(
-                "{shell} -c 'cd {project_dir} && {shell} {script}'",
-                project_dir = project_dir.display(),
-                script = path.display(),
-            )),
-            ExecutionBlock::Run { code, lang } => {
-                // For inline code, we need to write a temp script.
-                // The script is written during prepare_workspace; here we
-                // generate the command that runs it.
-                let interpreter = match lang.as_str() {
-                    "python" | "py" => "python3",
-                    "r" | "R" => "Rscript",
-                    "julia" | "jl" => "julia",
-                    _ => shell,
-                };
-                // The actual script path is set during prepare_workspace.
-                // This is a placeholder that gets overridden.
-                Ok(format!(
-                    "cd {project_dir} && {interpreter} -c {code}",
-                    project_dir = project_dir.display(),
-                    code = shell_quote(code),
-                ))
-            }
-            ExecutionBlock::Call { .. } => {
-                // Call-mode entrypoint is built during prepare_workspace
-                // (the wrapper script must be written to disk first).
-                // Return a placeholder that gets overridden in execute().
-                Ok("__CALL_MODE_PLACEHOLDER__".to_string())
-            }
-        }
-    }
-}
-
-/// Shell-quote a string for safe embedding in a command.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 impl Executor for RayExecutor {
@@ -333,20 +280,9 @@ impl Executor for RayExecutor {
         let job_staging = run_staging.join(job.id.as_str());
         tokio::fs::create_dir_all(&job_staging).await?;
 
-        // Generate the entrypoint script based on execution block type.
+        // Only a `call` rule needs a file written here: every other kind of
+        // rule carries its own command, as it does locally (#86).
         let script_path = match &job.execution {
-            ExecutionBlock::Run { code, lang } => {
-                let interpreter = match lang.as_str() {
-                    "python" | "py" => "python3",
-                    "r" | "R" => "Rscript",
-                    "julia" | "jl" => "julia",
-                    _ => job.shell_executable.as_deref().unwrap_or("/bin/bash"),
-                };
-                let path = job_staging.join("entrypoint.sh");
-                let script = format!("#!/usr/bin/env {interpreter}\n{code}\n");
-                tokio::fs::write(&path, &script).await?;
-                path
-            }
             ExecutionBlock::Call { .. } => {
                 // Generate a Python wrapper script for call-mode execution.
                 let wrapper = call_mode::generate_wrapper(job)?;
@@ -372,30 +308,82 @@ impl Executor for RayExecutor {
         workspace: &Workspace,
         ctx: &ExecContext,
     ) -> Result<JobResult, Self::Error> {
-        // Build the entrypoint command.
-        let mut entrypoint = match &job.execution {
+        // The command, from the one function every executor asks, wrapped in
+        // the environment the rule declares — the same wrapper the DAG driver
+        // uses, so that one Ray job per rule and one driver for the graph run
+        // the same thing (#86).
+        let shell = job
+            .shell_executable
+            .as_deref()
+            .unwrap_or(ox_core::model::DEFAULT_SHELL);
+        let inner = match &job.execution {
             ExecutionBlock::Call { .. } => {
-                // Call-mode: run the generated Python wrapper script.
+                // Call-mode: run the generated Python wrapper script. Inside a
+                // declared environment the interpreter is the environment's;
+                // `--ray-python` names the one that has Ray.
                 let script_path = workspace.work_dir.join("call_wrapper.py");
-                call_mode::wrapper_command_with_python(&script_path, &self.config.python)
-            }
-            ExecutionBlock::Run { lang, .. } => {
-                let interpreter = match lang.as_str() {
-                    "python" | "py" => "python3",
-                    "r" | "R" => "Rscript",
-                    "julia" | "jl" => "julia",
-                    _ => job.shell_executable.as_deref().unwrap_or("/bin/bash"),
+                let interpreter = if job.environment.is_some() {
+                    "python3"
+                } else {
+                    self.config.python.as_str()
                 };
-                let script_path = workspace.work_dir.join("entrypoint.sh");
-                format!(
-                    "cd {} && {} {}",
-                    ctx.project_dir.display(),
-                    interpreter,
-                    script_path.display(),
-                )
+                call_mode::wrapper_command_with_python(&script_path, interpreter)
             }
-            _ => Self::build_entrypoint(job, &ctx.project_dir)?,
+            _ => ox_core::job_command::command(job)
+                .expect("only a call rule has no command of its own"),
         };
+        let container = matches!(
+            job.environment,
+            Some(ox_core::model::EnvSpec::Docker { .. })
+        )
+        .then(|| crate::driver_script::container_name(&ctx.run_id, job.id.as_str()));
+        let project = ctx.project_dir.to_string_lossy().into_owned();
+        let variables: Vec<String> = job.env.keys().cloned().collect();
+        let wrapped = ox_core::environment::wrap(
+            &inner,
+            job.environment.as_ref(),
+            &ox_core::environment::Wrap {
+                shell,
+                offline: false,
+                container: "\"$OX_CONTAINER_RUNNER\"",
+                docker: ox_core::environment::DockerRun {
+                    project_dir: &project,
+                    name: container.as_deref().unwrap_or_default(),
+                    user: "$OX_DOCKER_USER",
+                    home: container.as_ref().map_or("", |_| "/tmp"),
+                    variables: &variables,
+                    stdin: false,
+                },
+            },
+        )
+        .map_err(|refused| RayError::UnsupportedEnv(refused.to_string()))?;
+        // Ray hands an entrypoint to `/bin/sh`, so the rule's own shell has to
+        // be named here as the driver names it in its `argv`; and the two
+        // variables the wrapper reads are the *node's* answer, so they are
+        // read where the entrypoint runs rather than here (#86).
+        let mut prelude = String::new();
+        if matches!(
+            job.environment,
+            Some(ox_core::model::EnvSpec::Apptainer { .. })
+        ) {
+            prelude.push_str(
+                "OX_CONTAINER_RUNNER=apptainer; command -v apptainer >/dev/null 2>&1 || \
+                 OX_CONTAINER_RUNNER=singularity; export OX_CONTAINER_RUNNER; ",
+            );
+        }
+        if container.is_some() {
+            prelude.push_str(
+                "OX_DOCKER_USER=\"$(id -u):$(id -g)\"; docker info --format \
+                 '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless && OX_DOCKER_USER=0:0; \
+                 export OX_DOCKER_USER; ",
+            );
+        }
+        let mut entrypoint = format!(
+            "{prelude}cd {} && {} -c {}",
+            ox_core::job_command::shell_escape(&project),
+            ox_core::job_command::shell_escape(shell),
+            ox_core::job_command::shell_escape(&wrapped.command)
+        );
 
         // Append extra args if configured.
         if !self.config.extra_args.is_empty() {
@@ -406,34 +394,11 @@ impl Executor for RayExecutor {
         // Map resources.
         let resources = resource_mapper::map_resources(&job.resources)?;
 
-        // Build runtime_env from environment spec + memory resources.
-        let env_runtime = job
-            .environment
-            .as_ref()
-            .and_then(runtime_env::env_spec_to_runtime_env);
-
+        // The environment is entered by the wrapper above, not by Ray's
+        // `runtime_env`: one answer to what a rule's environment means.
         let declared_runtime = runtime_env::declared_env_runtime_env(&job.env);
         let mem_runtime = resources.memory_bytes.map(runtime_env::memory_runtime_env);
-
-        let merged_runtime = runtime_env::merge_runtime_env(env_runtime, declared_runtime);
-        let merged_runtime = runtime_env::merge_runtime_env(merged_runtime, mem_runtime);
-
-        // For Nix/Apptainer, wrap the entrypoint command since Ray doesn't
-        // natively support these environment types.
-        if let Some(env) = &job.environment {
-            match env {
-                ox_core::model::EnvSpec::Nix { expr } => {
-                    entrypoint = format!(
-                        "nix develop {expr} --command {shell_quote}",
-                        shell_quote = shell_quote(&entrypoint)
-                    );
-                }
-                ox_core::model::EnvSpec::Apptainer { image } => {
-                    entrypoint = format!("apptainer exec {image} {entrypoint}");
-                }
-                _ => {} // Handled via runtime_env above.
-            }
-        }
+        let merged_runtime = runtime_env::merge_runtime_env(declared_runtime, mem_runtime);
 
         // Build submission request.
         let mut metadata = self.config.metadata.clone();
@@ -1003,28 +968,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_entrypoint_shell() {
-        let job = test_job("job-1", "echo hello");
-        let entrypoint =
-            RayExecutor::build_entrypoint(&job, std::path::Path::new("/proj")).unwrap();
-        assert!(entrypoint.contains("echo hello"));
-        assert!(entrypoint.contains("/proj"));
-    }
-
-    #[test]
-    fn test_build_entrypoint_call_returns_placeholder() {
-        let mut job = test_job("job-2", "");
-        job.execution = ExecutionBlock::Call {
-            function: "my_mod:func".into(),
-            lang: "python".into(),
-        };
-        let result = RayExecutor::build_entrypoint(&job, std::path::Path::new("/proj"));
-        // Call blocks return a placeholder; the actual entrypoint is built during execute().
-        assert!(result.is_ok());
-        assert!(result.unwrap().contains("CALL_MODE_PLACEHOLDER"));
-    }
-
-    #[test]
     fn test_ray_status_mapping() {
         assert_eq!(
             ray_status_to_job_status(&RayJobStatus::Pending),
@@ -1186,6 +1129,113 @@ mod tests {
         assert_call_python_submission("/opt/ray env's/bin/python;false").await;
     }
 
+    /// The entrypoint of one Ray job per rule: Ray hands it to `/bin/sh`, so
+    /// the rule's own shell is named in it, and the two answers the wrapper
+    /// needs from the *node* are read there and not here (#86).
+    async fn submitted_entrypoint(environment: Option<EnvSpec>) -> String {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/jobs/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"submission_id": "one"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/jobs/one"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"status": "SUCCEEDED"})),
+            )
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let executor = RayExecutor::new(RayConfig {
+            dashboard_address: server.uri(),
+            working_dir: root.path().join("staging"),
+            poll_interval_min: Duration::from_millis(1),
+            poll_interval_max: Duration::from_millis(2),
+            ..RayConfig::default()
+        })
+        .unwrap();
+        let mut job = test_job("one-job", "echo hi");
+        job.environment = environment;
+        let context = ExecContext {
+            global_job_limit: 1,
+            run_id: "one-run".into(),
+            log_dir: root.path().join("logs"),
+            project_dir: root.path().into(),
+            trusted_dirs: vec![],
+            input_data: HashMap::new(),
+            memory_map: None,
+        };
+        let workspace = executor.prepare_workspace(&job, &context).await.unwrap();
+        executor.execute(&job, &workspace, &context).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let submission = requests
+            .iter()
+            .find(|request| request.url.path() == "/api/jobs/")
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&submission.body).unwrap();
+        payload["entrypoint"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_rule_without_an_environment_keeps_its_shell() {
+        let entrypoint = submitted_entrypoint(None).await;
+        assert!(
+            entrypoint.contains(&format!(
+                "{} -c 'echo hi'",
+                ox_core::job_command::shell_escape(ox_core::model::DEFAULT_SHELL)
+            )),
+            "{entrypoint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apptainer_rule_reads_the_runner_name_on_the_node() {
+        let entrypoint = submitted_entrypoint(Some(EnvSpec::Apptainer {
+            image: "img.sif".into(),
+        }))
+        .await;
+        assert!(
+            entrypoint.starts_with("OX_CONTAINER_RUNNER=apptainer; "),
+            "{entrypoint}"
+        );
+        // Nothing stands between `cd` and the command: a project the node does
+        // not have stops the job instead of running it somewhere else.
+        assert!(
+            entrypoint.contains("export OX_CONTAINER_RUNNER; cd "),
+            "{entrypoint}"
+        );
+        assert!(
+            entrypoint.contains("OX_CONTAINER_RUNNER=singularity"),
+            "{entrypoint}"
+        );
+        assert!(entrypoint.contains("exec --bind"), "{entrypoint}");
+    }
+
+    #[tokio::test]
+    async fn a_docker_rule_reads_the_user_on_the_node() {
+        let entrypoint = submitted_entrypoint(Some(EnvSpec::Docker {
+            image: "python:3.12".into(),
+        }))
+        .await;
+        assert!(
+            entrypoint.contains("OX_DOCKER_USER=\"$(id -u):$(id -g)\""),
+            "{entrypoint}"
+        );
+        assert!(entrypoint.contains("rootless"), "{entrypoint}");
+        assert!(
+            entrypoint.contains("docker run --rm --init --name")
+                && entrypoint.contains("--user $OX_DOCKER_USER"),
+            "{entrypoint}"
+        );
+        // And nothing of this reached the host: the names are the node's.
+        assert!(entrypoint.contains("--volume"), "{entrypoint}");
+    }
+
     async fn assert_call_python_submission(python: &str) {
         const TOKEN: &str = "distinctive-call-token-b28f";
         let server = MockServer::start().await;
@@ -1241,9 +1291,20 @@ mod tests {
             .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&submission.body).unwrap();
         let expected_script = workspace.work_dir.join("call_wrapper.py");
+        // Ray hands an entrypoint to `/bin/sh`: the rule's own shell is named
+        // in it, as the DAG driver names it in a task's argv (#86).
+        let escape = ox_core::job_command::shell_escape;
         assert_eq!(
-            payload["entrypoint"],
-            call_mode::wrapper_command_with_python(&expected_script, python)
+            payload["entrypoint"].as_str().unwrap(),
+            format!(
+                "cd {} && {} -c {}",
+                escape(&context.project_dir.to_string_lossy()),
+                escape(ox_core::model::DEFAULT_SHELL),
+                escape(&call_mode::wrapper_command_with_python(
+                    &expected_script,
+                    python
+                ))
+            )
         );
         assert_eq!(
             payload.pointer("/runtime_env/env_vars/RAY_AUTH_MODE"),

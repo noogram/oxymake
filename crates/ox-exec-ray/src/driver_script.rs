@@ -95,10 +95,13 @@ fn write_header(script: &mut String) {
     .unwrap();
     writeln!(script, "import json").unwrap();
     writeln!(script, "import os").unwrap();
+    writeln!(script, "import shutil").unwrap();
+    writeln!(script, "import signal").unwrap();
     writeln!(script, "import socket").unwrap();
     writeln!(script, "import subprocess").unwrap();
     writeln!(script, "import sys").unwrap();
     writeln!(script, "import tempfile").unwrap();
+    writeln!(script, "import threading").unwrap();
     writeln!(script, "import time").unwrap();
     writeln!(script).unwrap();
     writeln!(script, "import ray").unwrap();
@@ -107,11 +110,24 @@ fn write_header(script: &mut String) {
     writeln!(script).unwrap();
 }
 
-/// Python helpers shared by the task functions: run the task's single child,
-/// read its `os.wait4` usage, and publish the per-task record (see
+/// Python helpers shared by the task functions: build the environment the
+/// rule declares (once per node, under a lock), run the task's single child
+/// in its own process group so a timeout reaches all of it, read its
+/// `os.wait4` usage, and publish the per-task record (see
 /// [`crate::task_record`]) by writing a temporary file and renaming it.
 /// Expects `TASKS_DIR` to be defined before it.
 const MEASURED_TASK_HELPERS: &str = r#"
+try:
+    import fcntl
+except ImportError:  # No file locking here; the preparation runs unguarded.
+    fcntl = None
+
+# The command's own process group, so that a timeout reaches the whole of it.
+_GROUP = {'process_group': 0} if sys.version_info >= (3, 11) else {'start_new_session': True}
+# The same grace period the local executor gives a job between TERM and KILL.
+_GRACE = float(os.environ.get('OX_SHUTDOWN_GRACE_SECS', '10'))
+
+
 def _record_path(job_id):
     name = job_id.replace('%', '%25').replace('/', '%2F') + '.json'
     return os.path.join(TASKS_DIR, name)
@@ -135,6 +151,101 @@ def _node_id():
         return ray.get_runtime_context().get_node_id()
     except Exception:
         return None
+
+
+def _container_command():
+    """apptainer, or singularity on a node that has only the older name."""
+    if shutil.which('apptainer') is None and shutil.which('singularity') is not None:
+        return 'singularity'
+    return 'apptainer'
+
+
+def _docker_user():
+    """What `--user` must be on this node.
+
+    Rootless Docker maps the container's root onto the calling user, so `0:0`
+    is that user and any other id writes files nobody can remove. Rootful
+    Docker needs the calling user named, or the outputs belong to root.
+    """
+    try:
+        info = subprocess.run(['docker', 'info', '--format', '{{.SecurityOptions}}'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return '%d:%d' % (os.getuid(), os.getgid())
+    if b'rootless' in (info.stdout or b''):
+        return '0:0'
+    return '%d:%d' % (os.getuid(), os.getgid())
+
+
+def _remove_container(name):
+    """`docker run --rm` is the client's own doing, so a client that was
+    killed leaves the container running; and a retry would then be refused
+    the name."""
+    if not name:
+        return
+    try:
+        subprocess.run(['docker', 'rm', '--force', '--volumes', name],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def _prepare(key, steps, work_dir, env):
+    """Build an environment on this node, once per run, per node and per key.
+
+    Several tasks that create or update one conda environment at the same time
+    destroy it, so the steps run under a lock and leave a stamp. Both are
+    node-local: it is the node's own environment that is being built. The key
+    carries the run, as a local run prepares once per run: an environment
+    somebody changed by hand between two runs is built again rather than
+    leaving every task of the next run to fail. The directory carries the
+    user: a second user of the node cannot write in the first one's.
+    """
+    base = os.path.join(tempfile.gettempdir(), 'oxymake-environments-%d' % os.getuid())
+    os.makedirs(base, exist_ok=True)
+    stamp = os.path.join(base, key + '.done')
+    guard = open(os.path.join(base, key + '.lock'), 'w')
+    try:
+        if fcntl is not None:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        if os.path.exists(stamp):
+            return
+        for step in steps:
+            done = subprocess.run(step, cwd=work_dir, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if done.returncode != 0:
+                said = (done.stderr or done.stdout or b'').decode(errors='replace').strip()
+                raise RuntimeError(
+                    'preparing the environment failed: %s (exit %d): %s'
+                    % (' '.join(step), done.returncode, said[-2000:]))
+        with open(stamp, 'w'):
+            pass
+    finally:
+        guard.close()
+
+
+def _kill_group(pid, sig):
+    # The command leads its group, which outlives it: its own pid names it.
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
+
+
+def _end_group(pid, until):
+    """Leave nothing of a command that passed its limit.
+
+    The shell dies at SIGTERM while a program it started may still be ending,
+    or be deaf to the signal: the rest of the group has until the end of the
+    grace period.
+    """
+    while time.monotonic() < until:
+        try:
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    _kill_group(pid, signal.SIGKILL)
 
 
 def _remove_output(path):
@@ -194,11 +305,15 @@ def _finalize_outputs(outputs, clean_outputs, before=None):
             raise RuntimeError(f'AtomicWriteFailed: {path}: commit rename failed: {e}') from e
 
 
-def _run_measured(job_id, args, shell, work_dir, env_vars, outputs, clean_outputs):
+def _run_measured(job_id, args, work_dir, env_vars, outputs, clean_outputs,
+                  timeout_s, prepare, container):
     """Run one command and record its usage, wherever and however it ends.
 
-    The child is reaped with os.wait4 rather than read from RUSAGE_CHILDREN:
-    Ray reuses worker processes, and that counter accumulates across tasks.
+    `args` is the command the local executor would run, inside the environment
+    the rule declares: the rule's own shell, and the interpreter of a `script`,
+    `run` or `call` rule (#86). The child is reaped with os.wait4 rather than
+    read from RUSAGE_CHILDREN: Ray reuses worker processes, and that counter
+    accumulates across tasks.
     """
     outputs = [(os.path.join(work_dir, path), os.path.join(work_dir, temporary))
                for path, temporary in outputs]
@@ -209,13 +324,33 @@ def _run_measured(job_id, args, shell, work_dir, env_vars, outputs, clean_output
         if clean_outputs == 'always':
             _remove_output(path)
     before = {path: _output_identity(path) for path, _ in outputs}
+    env = {**os.environ, **env_vars}
+    env['OX_CONTAINER_RUNNER'] = _container_command()
+    if container:
+        env['OX_DOCKER_USER'] = _docker_user()
     start = time.time()
     record = {'job_id': job_id, 'started_at': start, 'node_id': _node_id(),
               'hostname': socket.gethostname()}
+    expired = []
     try:
+        if prepare:
+            _prepare(prepare[0], prepare[1], work_dir, env)
+        # A container the previous attempt left behind would take the name.
+        _remove_container(container)
         with tempfile.TemporaryFile() as err:
-            child = subprocess.Popen(args, shell=shell, cwd=work_dir, env={**os.environ, **env_vars},
-                                     stdout=subprocess.DEVNULL, stderr=err)
+            child = subprocess.Popen(args, cwd=work_dir, env=env,
+                                     stdout=subprocess.DEVNULL, stderr=err, **_GROUP)
+            finished = threading.Event()
+            timer = None
+            if timeout_s:
+                def _expire():
+                    expired.append(time.monotonic() + _GRACE)
+                    _kill_group(child.pid, signal.SIGTERM)
+                    if not finished.wait(_GRACE):
+                        _kill_group(child.pid, signal.SIGKILL)
+                timer = threading.Timer(timeout_s, _expire)
+                timer.daemon = True
+                timer.start()
             try:
                 if hasattr(os, 'wait4'):
                     _, status, usage = os.wait4(child.pid, 0)
@@ -223,25 +358,42 @@ def _run_measured(job_id, args, shell, work_dir, env_vars, outputs, clean_output
                 else:  # No per-child usage on this platform (Windows).
                     child.wait()
                     usage = None
+                if expired:
+                    _end_group(child.pid, expired[0])
             except BaseException:
+                # SIGTERM reaches a Ray worker as SystemExit, which is not an
+                # Exception. The command has a group of its own, so killing
+                # the shell alone would leave it running — and a container of
+                # it writing into the project.
+                _kill_group(child.pid, signal.SIGKILL)
                 child.kill()
                 child.wait()
                 raise
+            finally:
+                finished.set()
+                if timer is not None:
+                    timer.cancel()
             err.seek(0, os.SEEK_END)
             err.seek(max(0, err.tell() - 8192))
             stderr = err.read().decode(errors='replace')
-    except Exception as e:
+    except BaseException as e:
+        # BaseException and not Exception: `ray job stop` and `ox cancel` end
+        # the worker with SystemExit, and the container must go with it.
+        _remove_container(container)
         kept = _cleanup_outputs(outputs, clean_outputs, before)
         end = time.time()
         record.update(status='failed', exit_code=None, ended_at=end,
                       wall_time_ms=int((end - start) * 1000), cpu_time_ms=None,
                       peak_rss_bytes=None, error=(str(e) + kept)[-500:])
         _write_record(record)
-        raise RuntimeError(str(e) + kept) from e
+        if isinstance(e, Exception):
+            raise RuntimeError(str(e) + kept) from e
+        raise
+    _remove_container(container)
     end = time.time()
     elapsed = end - start
     record.update(
-        status='completed' if child.returncode == 0 else 'failed',
+        status='completed' if child.returncode == 0 and not expired else 'failed',
         exit_code=child.returncode,
         ended_at=end,
         wall_time_ms=int(elapsed * 1000),
@@ -249,6 +401,12 @@ def _run_measured(job_id, args, shell, work_dir, env_vars, outputs, clean_output
         # ru_maxrss is in bytes on macOS and in KiB on Linux.
         peak_rss_bytes=None if usage is None else usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024),
     )
+    if expired:
+        kept = _cleanup_outputs(outputs, clean_outputs, before)
+        msg = f'TimedOut: the job exceeded its timeout of {timeout_s}s{kept}'
+        record['error'] = msg[-500:]
+        _write_record(record)
+        raise RuntimeError(f'Job {job_id} {msg}')
     if child.returncode != 0:
         kept = _cleanup_outputs(outputs, clean_outputs, before)
         msg = (stderr[-2000:] if stderr else '(no stderr)') + kept
@@ -279,41 +437,23 @@ fn write_remote_functions(script: &mut String, staging_dir: &std::path::Path) {
     script.push_str(MEASURED_TASK_HELPERS);
     writeln!(script).unwrap();
 
-    // Generic shell task: runs a command, accepts upstream ObjectRefs as
-    // implicit dependencies (Ray waits for them before scheduling this task).
+    // One task function for every kind of rule: the command is decided on the
+    // submitting host, by the same function the local executor asks (#86).
+    // *deps are ObjectRefs — Ray waits for them before scheduling this task.
     writeln!(script, "@ray.remote").unwrap();
     writeln!(
         script,
-        "def run_shell(job_id, command, work_dir, env_vars, outputs, clean_outputs, *deps):"
+        "def run_shell(job_id, argv, work_dir, env_vars, outputs, clean_outputs, timeout_s, prepare, container, *deps):"
     )
     .unwrap();
     writeln!(
         script,
-        "    \"\"\"Run a shell command. *deps are ObjectRefs — Ray waits for them.\"\"\""
+        "    \"\"\"Run one rule's command. *deps are ObjectRefs — Ray waits for them.\"\"\""
     )
     .unwrap();
     writeln!(
         script,
-        "    return _run_measured(job_id, command, True, work_dir, env_vars, outputs, clean_outputs)"
-    )
-    .unwrap();
-    writeln!(script).unwrap();
-
-    // Script task: runs an interpreter with a script file.
-    writeln!(script, "@ray.remote").unwrap();
-    writeln!(
-        script,
-        "def run_script(job_id, interpreter, script_path, work_dir, env_vars, outputs, clean_outputs, *deps):"
-    )
-    .unwrap();
-    writeln!(
-        script,
-        "    \"\"\"Run a script file. *deps are ObjectRefs — Ray waits for them.\"\"\""
-    )
-    .unwrap();
-    writeln!(
-        script,
-        "    return _run_measured(job_id, [interpreter, script_path], False, work_dir, env_vars, outputs, clean_outputs)"
+        "    return _run_measured(job_id, argv, work_dir, env_vars, outputs, clean_outputs, timeout_s, prepare, container)"
     )
     .unwrap();
     writeln!(script).unwrap();
@@ -399,6 +539,15 @@ fn write_task_submission(
         options_parts.push(format!("memory={memory_bytes}"));
     }
 
+    // `retries = N` means N executions, here as locally: Ray counts retries
+    // after the first, and only retries an exception when told to (#86). A
+    // rule without `retries` keeps Ray's default.
+    let executions = job.error_strategy.max_executions();
+    if executions > 1 {
+        options_parts.push(format!("max_retries={}", executions - 1));
+        options_parts.push("retry_exceptions=True".to_string());
+    }
+
     if !resources.custom.is_empty() {
         let data = serde_json::to_string(&resources.custom).expect("validated finite resources");
         options_parts.push(format!(
@@ -442,61 +591,96 @@ fn write_task_submission(
         job.clean_outputs
     );
 
-    match &job.execution {
-        ExecutionBlock::Shell { command } => {
-            let escaped_cmd = python_string_escape(command);
-            writeln!(
-                script,
-                "{var_name} = run_shell{options_suffix}.remote(\"{escaped_id}\", \"{escaped_cmd}\", \"{project_dir}\", {env_arg}{output_args}{deps_str})"
-            )
-            .unwrap();
-        }
-        ExecutionBlock::Script { path, lang } => {
-            let shell = job.shell_executable.as_deref().unwrap_or("/bin/bash");
-            let interpreter = lang.as_deref().map(lang_to_interpreter).unwrap_or(shell);
-            let script_path = path.display();
-            writeln!(
-                script,
-                "{var_name} = run_script{options_suffix}.remote(\"{escaped_id}\", \"{interpreter}\", \"{script_path}\", \"{project_dir}\", {env_arg}{output_args}{deps_str})"
-            )
-            .unwrap();
-        }
-        ExecutionBlock::Run { code, lang } => {
-            // Write inline code to a staging file and run it.
-            let interpreter = lang_to_interpreter(lang.as_str());
-            let script_file = staging_dir.join(format!("{job_id_str}.script"));
-            let script_path_display = script_file.display();
-
-            // We'll write the inline code to disk at generation time (Rust side).
-            // The driver just references the file.
-            writeln!(
-                script,
-                "{var_name} = run_script{options_suffix}.remote(\"{escaped_id}\", \"{interpreter}\", \"{script_path_display}\", \"{project_dir}\", {env_arg}{output_args}{deps_str})"
-            )
-            .unwrap();
-
-            // Store the inline code so the caller can write it to disk.
-            // We write it directly here since we have the staging_dir.
-            std::fs::create_dir_all(staging_dir).map_err(RayError::Io)?;
-            let script_content = format!("#!/usr/bin/env {interpreter}\n{code}\n");
-            std::fs::write(&script_file, script_content).map_err(RayError::Io)?;
-        }
+    // The command, decided once for every executor, then wrapped in the
+    // environment the rule declares (#86). A `call` rule has no command of
+    // its own: its wrapper is generated here and run like any other.
+    let command = match &job.execution {
         ExecutionBlock::Call { .. } => {
-            // For call-mode, generate the wrapper script and run it.
             let wrapper = call_mode::generate_wrapper(job)?;
             let wrapper_file = staging_dir.join(format!("{job_id_str}.call_wrapper.py"));
             std::fs::create_dir_all(staging_dir).map_err(RayError::Io)?;
             std::fs::write(&wrapper_file, wrapper).map_err(RayError::Io)?;
-
-            let wrapper_cmd = call_mode::wrapper_command_with_python(&wrapper_file, python);
-            let escaped_cmd = python_string_escape(&wrapper_cmd);
-            writeln!(
-                script,
-                "{var_name} = run_shell{options_suffix}.remote(\"{escaped_id}\", \"{escaped_cmd}\", \"{project_dir}\", {env_arg}{output_args}{deps_str})"
-            )
-            .unwrap();
+            // `--ray-python` names the interpreter that has Ray. Inside a
+            // declared environment the interpreter is the environment's, and
+            // the wrapper imports `ray`: the environment must have it too.
+            let interpreter = if job.environment.is_some() {
+                "python3"
+            } else {
+                python
+            };
+            call_mode::wrapper_command_with_python(&wrapper_file, interpreter)
         }
-    }
+        _ => ox_core::job_command::command(job).expect("only a call rule has no command"),
+    };
+    let shell = job
+        .shell_executable
+        .as_deref()
+        .unwrap_or(ox_core::model::DEFAULT_SHELL);
+    let container = matches!(
+        job.environment,
+        Some(ox_core::model::EnvSpec::Docker { .. })
+    )
+    .then(|| container_name(&ctx.run_id, job_id_str));
+    let project = ctx.project_dir.to_string_lossy().into_owned();
+    let variables: Vec<String> = job.env.keys().cloned().collect();
+    let wrapped = ox_core::environment::wrap(
+        &command,
+        job.environment.as_ref(),
+        &ox_core::environment::Wrap {
+            shell,
+            offline: false,
+            // Whichever name the node that takes the task has; the driver
+            // sets both variables before it runs the command.
+            container: "\"$OX_CONTAINER_RUNNER\"",
+            docker: ox_core::environment::DockerRun {
+                project_dir: &project,
+                name: container.as_deref().unwrap_or_default(),
+                user: "$OX_DOCKER_USER",
+                home: container.as_ref().map_or("", |_| "/tmp"),
+                variables: &variables,
+                stdin: false,
+            },
+        },
+    )
+    .map_err(|refused| RayError::UnsupportedEnv(refused.to_string()))?;
+    debug_assert!(wrapped.prelude.is_empty());
+    let argv =
+        serde_json::to_string(&[shell, "-c", &wrapped.command]).expect("a command serializes");
+    let argv_arg = format!("json.loads(\"{}\")", python_string_escape(&argv));
+
+    // What the node builds before it can enter the environment, once per node
+    // and per content, under a lock: several tasks that build one conda
+    // environment at the same time destroy it (#73).
+    let prepare = job
+        .environment
+        .as_ref()
+        .and_then(|env| ox_core::environment::built_on_the_node(env, &ctx.project_dir))
+        .map(|(key, steps)| {
+            let argv: Vec<Vec<String>> = steps.into_iter().map(|step| step.argv).collect();
+            // Once per run, per node and per content: a local run prepares
+            // once per run, and an environment somebody changed by hand
+            // between two runs must be built again rather than leaving every
+            // task of the next run to fail.
+            let key = format!("{}-{key}", ctx.run_id);
+            let data = serde_json::to_string(&(key, argv)).expect("a preparation serializes");
+            format!("json.loads(\"{}\")", python_string_escape(&data))
+        })
+        .unwrap_or_else(|| "None".to_string());
+    let timeout = job
+        .timeout
+        .map(|d| d.as_secs_f64().to_string())
+        .unwrap_or_else(|| "None".to_string());
+    let container_arg = match &container {
+        Some(name) => format!("\"{}\"", python_string_escape(name)),
+        None => "None".to_string(),
+    };
+
+    writeln!(
+        script,
+        "{var_name} = run_shell{options_suffix}.remote(\"{escaped_id}\", {argv_arg}, \
+         \"{project_dir}\", {env_arg}{output_args}, {timeout}, {prepare}, {container_arg}{deps_str})"
+    )
+    .unwrap();
 
     Ok(())
 }
@@ -570,14 +754,15 @@ fn write_wait_and_report(
     writeln!(script, "    sys.exit(1)").unwrap();
 }
 
-/// Convert a language name to an interpreter command.
-fn lang_to_interpreter(lang: &str) -> &str {
-    match lang {
-        "python" | "py" => "python3",
-        "r" | "R" => "Rscript",
-        "julia" | "jl" => "julia",
-        _ => "/bin/bash",
-    }
+/// The name of the container a Docker rule's command runs in, on whatever
+/// node takes the task.
+///
+/// One name per rule and per run: two attempts of one task are sequential,
+/// and the driver removes a container the previous attempt left behind. A job
+/// id is not a Docker name (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`), so it is hashed.
+pub(crate) fn container_name(run_id: &str, job_id: &str) -> String {
+    let digest = blake3::hash(format!("{run_id}\u{0}{job_id}").as_bytes()).to_hex();
+    format!("oxymake-{}", &digest[..16])
 }
 
 /// Escape a string for embedding in a Python double-quoted string.
@@ -684,6 +869,176 @@ mod tests {
         assert_eq!(submitted_ids(&script), ["high", "low", "other"]);
     }
 
+    /// The line a task is submitted on, for the job of that id.
+    fn submission(script: &str, id: &str) -> String {
+        script
+            .lines()
+            .find(|line| line.starts_with("ref_") && line.contains(&format!("(\"{id}\", ")))
+            .unwrap_or_else(|| panic!("no submission of {id} in:\n{script}"))
+            .to_string()
+    }
+
+    /// Every environment is entered on the worker, by the wrapper every
+    /// backend shares, and the command keeps the rule's own shell (#86).
+    /// Before, the command went to `/bin/sh` with no environment at all.
+    #[test]
+    fn a_task_enters_the_environment_its_rule_declares() {
+        for (environment, expected) in [
+            (
+                EnvSpec::Conda {
+                    env: "study".into(),
+                },
+                "conda run --no-capture-output -n 'study' '/bin/bash' -c 'true'",
+            ),
+            (
+                EnvSpec::Uv {
+                    project: None,
+                    requirements: Some("req.txt".into()),
+                },
+                "uv run --with-requirements 'req.txt' -- '/bin/bash' -c 'true'",
+            ),
+            (
+                EnvSpec::Nix {
+                    expr: ".#default".into(),
+                },
+                "nix develop '.#default' -c '/bin/bash' -c 'true'",
+            ),
+            (
+                // Whichever name the worker has, decided on the worker.
+                EnvSpec::Apptainer {
+                    image: "img.sif".into(),
+                },
+                "OX_CONTAINER_RUNNER", // the name is read on the worker
+            ),
+        ] {
+            let mut job = shell_job("a", "true", vec![], vec![]);
+            job.environment = Some(environment.clone());
+            let graph = JobGraph::build(vec![job]).unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+            let line = submission(&script, "a");
+            assert!(line.contains(expected), "{environment:?}\n{line}");
+            if matches!(environment, EnvSpec::Apptainer { .. }) {
+                assert!(line.contains("exec --bind"), "{line}");
+            }
+        }
+    }
+
+    /// A container binds the project, carries a name the driver can remove,
+    /// and asks the worker's own Docker who to run as (#87).
+    #[test]
+    fn a_container_task_binds_the_project_and_is_named() {
+        let mut job = shell_job("a", "true", vec![], vec![]);
+        job.environment = Some(EnvSpec::Docker {
+            image: "python:3.12".into(),
+        });
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        let line = submission(&script, "a");
+        assert!(
+            line.contains("docker run --rm --init --name 'oxymake-"),
+            "{line}"
+        );
+        assert!(
+            line.contains("--volume '/tmp/project:/tmp/project' --workdir '/tmp/project'"),
+            "{line}"
+        );
+        assert!(line.contains("--user $OX_DOCKER_USER"), "{line}");
+        // The same name is passed on its own, so the driver can remove it.
+        assert!(line.contains(", \"oxymake-"), "{line}");
+    }
+
+    /// `script`, `run` and `call` reach the same interpreter as locally: one
+    /// function decides it (#86).
+    #[test]
+    fn a_task_runs_the_command_the_local_executor_would() {
+        let mut job = shell_job("a", "true", vec![], vec![]);
+        job.execution = ExecutionBlock::Script {
+            path: PathBuf::from("scripts/plot.R"),
+            lang: Some("Rscript".into()),
+        };
+        let graph = JobGraph::build(vec![job.clone()]).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        assert!(
+            submission(&script, "a").contains("Rscript scripts/plot.R"),
+            "{script}"
+        );
+
+        // A `run` block carries its code, with the Snakemake preamble, as the
+        // local executor does; no file is staged for it any more.
+        job.execution = ExecutionBlock::Run {
+            code: "print(1)".into(),
+            lang: "julia".into(),
+        };
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        assert!(submission(&script, "a").contains("julia -c "), "{script}");
+        assert!(!staging.path().join("a.script").exists());
+    }
+
+    /// `retries = N` gives N executions on Ray as it does locally, through
+    /// Ray's own retries; a rule without it keeps Ray's default (#86).
+    #[test]
+    fn retries_become_rays_own() {
+        let mut job = shell_job("a", "true", vec![], vec![]);
+        job.error_strategy = ErrorStrategy::Retry {
+            count: 3,
+            backoff: Backoff::Constant,
+        };
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        let line = submission(&script, "a");
+        assert!(line.contains("max_retries=2"), "{line}");
+        assert!(line.contains("retry_exceptions=True"), "{line}");
+        assert_eq!(
+            ErrorStrategy::Retry {
+                count: 3,
+                backoff: Backoff::Constant
+            }
+            .max_executions(),
+            3
+        );
+
+        let plain = shell_job("b", "true", vec![], vec![]);
+        let graph = JobGraph::build(vec![plain]).unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        assert!(
+            !submission(&script, "b").contains("max_retries"),
+            "{script}"
+        );
+    }
+
+    /// An environment that has to be built is built on the node, under a
+    /// lock, before the first task that needs it (#73).
+    #[test]
+    fn a_built_environment_is_prepared_under_a_lock() {
+        let mut job = shell_job("a", "true", vec![], vec![]);
+        job.environment = Some(EnvSpec::Conda {
+            env: "ml.yaml".into(),
+        });
+        job.timeout = Some(std::time::Duration::from_secs(90));
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        let line = submission(&script, "a");
+        assert!(line.contains("conda\\\",\\\"env\\\",\\\"update"), "{line}");
+        assert!(line.contains("90"), "{line}");
+        assert!(script.contains("fcntl.flock"), "{script}");
+        // A named conda environment is the site's to provide: nothing is built.
+        let mut named = shell_job("b", "true", vec![], vec![]);
+        named.environment = Some(EnvSpec::Conda { env: "ml".into() });
+        let graph = JobGraph::build(vec![named]).unwrap();
+        let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
+        assert!(
+            submission(&script, "b").contains(", None, None"),
+            "{script}"
+        );
+    }
+
     #[test]
     fn dag_tasks_receive_declared_environment() {
         let mut job = shell_job("a", "true", vec![], vec![]);
@@ -693,7 +1048,7 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
 
-        assert!(script.contains("env={**os.environ, **env_vars}"));
+        assert!(script.contains("env = {**os.environ, **env_vars}"));
         assert!(script.contains("DECLARED_VALUE"));
         assert!(script.contains("quotes"));
         assert!(script.contains("$()"));
@@ -808,7 +1163,7 @@ print(json.dumps(values))
         ]);
         let graph = JobGraph::build(vec![job]).unwrap();
         let staging = tempfile::tempdir().unwrap();
-        let expected = "ref_0 = run_shell.options(num_cpus=2, memory=4096, resources=json.loads(\"{\\\"alpha\\\":1.0,\\\"metal\\\":0.5,\\\"zeta\\\":3.0}\")).remote(\"a\", \"true\", \"/tmp/project\", json.loads(\"{}\"), json.loads(\"[]\"), \"always\")";
+        let expected = "ref_0 = run_shell.options(num_cpus=2, memory=4096, resources=json.loads(\"{\\\"alpha\\\":1.0,\\\"metal\\\":0.5,\\\"zeta\\\":3.0}\")).remote(\"a\", json.loads(\"[\\\"/bin/bash\\\",\\\"-c\\\",\\\"true\\\"]\"), \"/tmp/project\", json.loads(\"{}\"), json.loads(\"[]\"), \"always\", None, None, None)";
 
         for _ in 0..32 {
             let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
@@ -858,6 +1213,11 @@ def get(ref): raise RuntimeError('synthetic task failure')
     const SYNC_RAY_STUB: &str = r#"
 import os, signal
 _runs = 0
+# A Ray worker turns SIGTERM into SystemExit, which `except Exception` does
+# not catch: the stand-in does the same, or a stopped task would look clean.
+def _term(*_):
+    raise SystemExit(1)
+signal.signal(signal.SIGTERM, _term)
 class _Context:
     def get_node_id(self): return 'stub-node'
 def get_runtime_context(): return _Context()
@@ -868,24 +1228,189 @@ def put(value): return _Stored()
 class _Ref:
     def __init__(self, value=None, error=None): self.value, self.error = value, error
 class _Task:
-    def __init__(self, fn): self.fn = fn
-    def options(self, **_): return self
+    def __init__(self, fn): self.fn, self.opts = fn, {}
+    def options(self, **kw):
+        self.opts = kw
+        return self
     def remote(self, *args):
         global _runs
-        limit = os.environ.get('OX_STUB_KILL_AFTER')
-        if limit is not None and _runs >= int(limit):
-            os.kill(os.getpid(), signal.SIGKILL)
-        _runs += 1
-        try:
-            return _Ref(value=self.fn(*args))
-        except Exception as e:
-            return _Ref(error=e)
+        # Ray's own retries: max_retries more executions after the first.
+        attempts = 1 + (self.opts.get('max_retries', 0)
+                        if self.opts.get('retry_exceptions') else 0)
+        for attempt in range(attempts):
+            limit = os.environ.get('OX_STUB_KILL_AFTER')
+            if limit is not None and _runs >= int(limit):
+                os.kill(os.getpid(), signal.SIGKILL)
+            _runs += 1
+            try:
+                return _Ref(value=self.fn(*args))
+            except Exception as e:
+                error = e
+        return _Ref(error=error)
 def remote(fn): return _Task(fn)
 def get(ref):
     if ref.error is not None:
         raise ref.error
     return ref.value
 "#;
+
+    /// A command past its limit is stopped where Ray runs it, the task fails
+    /// naming the limit, its record says so, and nothing of it survives (#86).
+    #[test]
+    fn a_task_past_its_timeout_is_stopped_and_its_record_says_so() {
+        stop_past_its_timeout("sh -c 'echo $$ > alive && sleep 60'");
+    }
+
+    /// The shell dies at SIGTERM. A program it started may be deaf to it, and
+    /// goes at the end of the grace period.
+    #[test]
+    fn a_program_deaf_to_the_signal_does_not_outlive_its_shell() {
+        stop_past_its_timeout(
+            "sh -c 'trap \"\" TERM; echo $$ > alive; sleep 60; sleep 60'; echo ended",
+        );
+    }
+
+    /// Run a command that writes its pid in `alive` and outlasts its limit.
+    fn stop_past_its_timeout(command: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let witness = dir.path().join("alive");
+        let mut job = shell_job("slow", command, vec![], vec![]);
+        job.timeout = Some(std::time::Duration::from_millis(400));
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let ctx = ExecContext {
+            project_dir: dir.path().into(),
+            ..ctx()
+        };
+        let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
+        std::fs::write(dir.path().join("driver.py"), source).unwrap();
+        std::fs::write(dir.path().join("ray.py"), SYNC_RAY_STUB).unwrap();
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new("python3")
+            .arg(dir.path().join("driver.py"))
+            .current_dir(dir.path())
+            // The grace period between TERM and KILL, as the local executor's.
+            .env("OX_SHUTDOWN_GRACE_SECS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        let records = crate::task_record::read_all(&dir.path().join(crate::task_record::TASKS_DIR));
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, crate::task_record::TaskStatus::Failed);
+        let said = records[0].error.clone().unwrap_or_default();
+        assert!(said.contains("timeout of 0.4"), "{said}");
+        // The whole group went, not the shell alone.
+        let pid = std::fs::read_to_string(&witness)
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("ps")
+            .args(["-p", &pid])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&alive.stdout).contains(&pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid])
+                .status();
+            panic!("the command outlived its task: {pid}");
+        }
+    }
+
+    /// `retries = N` gives N executions, the number the local scheduler
+    /// gives, and a task that fails once ends as a success (#86).
+    #[test]
+    fn a_task_that_fails_once_succeeds_on_its_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = shell_job(
+            "flaky",
+            "if [ -e attempted ]; then echo second > done.txt; else touch attempted; exit 1; fi",
+            vec![],
+            vec![ResolvedOutput {
+                reference: OutputRef::File("done.txt".into()),
+                name: None,
+                lifecycle: OutputLifecycle::Permanent,
+                materialize: MaterializePolicy::default(),
+                format: None,
+            }],
+        );
+        job.error_strategy = ErrorStrategy::Retry {
+            count: 2,
+            backoff: Backoff::Constant,
+        };
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let ctx = ExecContext {
+            project_dir: dir.path().into(),
+            ..ctx()
+        };
+        let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
+        assert_eq!(run_with_stub(dir.path(), source, None), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("done.txt")).unwrap(),
+            "second\n"
+        );
+        let records = crate::task_record::read_all(&dir.path().join(crate::task_record::TASKS_DIR));
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, crate::task_record::TaskStatus::Completed);
+    }
+
+    /// A task Ray stops takes its command with it: SIGTERM reaches a worker as
+    /// `SystemExit`, which `except Exception` would let through (#86).
+    #[test]
+    fn a_task_ray_stops_takes_its_command_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let witness = dir.path().join("alive");
+        let job = shell_job(
+            "slow",
+            &format!("sh -c 'echo $$ > {} && sleep 60'", witness.display()),
+            vec![],
+            vec![],
+        );
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let ctx = ExecContext {
+            project_dir: dir.path().into(),
+            ..ctx()
+        };
+        let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
+        std::fs::write(dir.path().join("driver.py"), source).unwrap();
+        std::fs::write(dir.path().join("ray.py"), SYNC_RAY_STUB).unwrap();
+        let mut driver = std::process::Command::new("python3")
+            .arg(dir.path().join("driver.py"))
+            .current_dir(dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&witness)
+                && !text.trim().is_empty()
+            {
+                break text.trim().to_string();
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-TERM", &driver.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        driver.wait().unwrap();
+        // The command of the task is gone with it.
+        for _ in 0..40 {
+            let alive = std::process::Command::new("ps")
+                .args(["-p", &pid])
+                .output()
+                .unwrap();
+            if !String::from_utf8_lossy(&alive.stdout).contains(&pid) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("a stopped task left its command running: {pid}");
+    }
 
     /// A recipe that holds `mib` MiB resident and burns `cpu_s` seconds of CPU.
     fn allocate_and_burn(mib: u64, cpu_s: f64) -> String {
@@ -1406,7 +1931,15 @@ os.replace = _trace_replace
                 &staging.path().join("call.call_wrapper.py"),
                 python,
             );
-            assert!(source.contains(&python_string_escape(&command)), "{source}");
+            // The wrapper is run like any other command: the rule's own shell
+            // receives it, inside the task's argv (#86).
+            let argv = serde_json::to_string(&[
+                ox_core::model::DEFAULT_SHELL.to_string(),
+                "-c".to_string(),
+                command,
+            ])
+            .unwrap();
+            assert!(source.contains(&python_string_escape(&argv)), "{source}");
         }
     }
 

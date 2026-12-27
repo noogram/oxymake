@@ -97,9 +97,15 @@ done
     let pool = Arc::new(WorkerPool::new(work_dir.clone()));
 
     // The warmup-script content is irrelevant — our fake worker ignores it.
-    pool.ensure_warm("env-a", &argv, "# unused\n")
-        .await
-        .expect("ensure_warm should observe the {status:ready} handshake");
+    pool.ensure_warm(
+        "env-a",
+        &argv,
+        std::path::Path::new(argv.last().unwrap()),
+        "# unused\n",
+        None,
+    )
+    .await
+    .expect("ensure_warm should observe the {status:ready} handshake");
 
     // Now dispatch with a short timeout. The worker writes a partial line
     // and blocks; the wrapper around read_json_line must fire.
@@ -129,9 +135,15 @@ done
     // We can prove this only behaviourally: a subsequent ensure_warm for
     // the same env-key must spawn a new worker successfully (and not
     // short-circuit on a cached, broken handle).
-    pool.ensure_warm("env-a", &argv, "# unused\n")
-        .await
-        .expect("post-eviction ensure_warm must succeed with a fresh worker");
+    pool.ensure_warm(
+        "env-a",
+        &argv,
+        std::path::Path::new(argv.last().unwrap()),
+        "# unused\n",
+        None,
+    )
+    .await
+    .expect("post-eviction ensure_warm must succeed with a fresh worker");
 
     // Clean up — the shutdown loop kills the new worker.
     pool.shutdown().await;
@@ -179,9 +191,15 @@ done
         dummy.to_string_lossy().into_owned(),
     ];
     let pool = WorkerPool::new(work_dir);
-    pool.ensure_warm("legacy", &argv, "# unused\n")
-        .await
-        .unwrap();
+    pool.ensure_warm(
+        "legacy",
+        &argv,
+        std::path::Path::new(argv.last().unwrap()),
+        "# unused\n",
+        None,
+    )
+    .await
+    .unwrap();
 
     let usage = pool
         .dispatch(
@@ -218,9 +236,15 @@ done
         dummy.to_string_lossy().into_owned(),
     ];
     let pool = WorkerPool::new(work_dir);
-    pool.ensure_warm("malformed", &argv, "# unused\n")
-        .await
-        .unwrap();
+    pool.ensure_warm(
+        "malformed",
+        &argv,
+        std::path::Path::new(argv.last().unwrap()),
+        "# unused\n",
+        None,
+    )
+    .await
+    .unwrap();
 
     let usage = pool
         .dispatch(
@@ -259,7 +283,13 @@ exit 0
 
     let pool = WorkerPool::new(work_dir.clone());
     let err = pool
-        .ensure_warm("env-bad", &argv, "# unused\n")
+        .ensure_warm(
+            "env-bad",
+            &argv,
+            std::path::Path::new(argv.last().unwrap()),
+            "# unused\n",
+            None,
+        )
         .await
         .expect_err("non-ready handshake must error");
 
@@ -312,9 +342,15 @@ done
     ];
 
     let pool = Arc::new(WorkerPool::new(work_dir.clone()));
-    pool.ensure_warm("env-fork", &argv, "# unused\n")
-        .await
-        .expect("ensure_warm should observe the ready handshake");
+    pool.ensure_warm(
+        "env-fork",
+        &argv,
+        std::path::Path::new(argv.last().unwrap()),
+        "# unused\n",
+        None,
+    )
+    .await
+    .expect("ensure_warm should observe the ready handshake");
 
     let payload = serde_json::json!({"cmd": "exec", "module": "x", "fn": "y"});
     let result = pool
@@ -328,11 +364,11 @@ done
     // The grandchild recorded its PID before the timeout fired.
     let mut pid: Option<i32> = None;
     for _ in 0..20 {
-        if let Ok(s) = std::fs::read_to_string(&pid_file) {
-            if let Ok(p) = s.trim().parse::<i32>() {
-                pid = Some(p);
-                break;
-            }
+        if let Ok(s) = std::fs::read_to_string(&pid_file)
+            && let Ok(p) = s.trim().parse::<i32>()
+        {
+            pid = Some(p);
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

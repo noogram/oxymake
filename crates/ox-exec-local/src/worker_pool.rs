@@ -43,6 +43,10 @@ struct WarmWorker {
     stdout: BufReader<ChildStdout>,
     #[allow(dead_code)]
     script_path: PathBuf,
+    /// The container this worker runs in, when its environment is a Docker
+    /// image. `docker run --rm` is the client's own doing, so a worker killed
+    /// with SIGKILL would leave the container running (#87, #93).
+    container: Option<String>,
 }
 
 /// Error from worker operations.
@@ -132,21 +136,25 @@ impl WorkerPool {
     /// Ensure a warm worker exists for the given environment key.
     /// If one already exists, this is a no-op.
     ///
-    /// `argv` is the full command to spawn (e.g., `["uv", "run", ..., "python3", "worker.py"]`).
-    /// `warmup_script` is the Python source for the warm worker.
+    /// `argv` is the full command to spawn: since #93 the environment's own
+    /// wrapper, which names the script somewhere inside the command rather
+    /// than as its last word, so `script_path` is passed on its own.
+    /// `warmup_script` is the Python source for the warm worker, and
+    /// `container` names the container to remove when the worker is killed.
     pub async fn ensure_warm(
         &self,
         env_key: &str,
         argv: &[String],
+        script_path: &std::path::Path,
         warmup_script: &str,
+        container: Option<String>,
     ) -> Result<(), WorkerError> {
         let mut workers = self.workers.lock().await;
         if workers.contains_key(env_key) {
             return Ok(());
         }
 
-        // Write the warmup script. The last element of argv is the script path.
-        let script_path = PathBuf::from(argv.last().expect("argv must have at least one element"));
+        let script_path = script_path.to_path_buf();
         tokio::fs::write(&script_path, warmup_script)
             .await
             .map_err(WorkerError::Spawn)?;
@@ -177,21 +185,23 @@ impl WorkerPool {
             stdin,
             stdout,
             script_path: script_path.clone(),
+            container,
         };
 
         // Wait for "ready" with timeout (imports can take seconds for JAX).
-        let ready =
-            tokio::time::timeout(Duration::from_secs(60), read_json_line(&mut worker.stdout))
-                .await
-                .map_err(|_| WorkerError::ReadyTimeout)?
-                .map_err(WorkerError::Io)?;
-
-        if ready.get("status").and_then(|v| v.as_str()) != Some("ready") {
-            return Err(WorkerError::BadReady(ready.to_string()));
-        }
-
-        workers.insert(env_key.to_string(), worker);
-        Ok(())
+        let greeting =
+            tokio::time::timeout(Duration::from_secs(60), read_json_line(&mut worker.stdout)).await;
+        let failure = match greeting {
+            Ok(Ok(said)) if said.get("status").and_then(|v| v.as_str()) == Some("ready") => {
+                workers.insert(env_key.to_string(), worker);
+                return Ok(());
+            }
+            Ok(Ok(said)) => WorkerError::BadReady(said.to_string()),
+            Ok(Err(e)) => WorkerError::Io(e),
+            Err(_) => WorkerError::ReadyTimeout,
+        };
+        discard(&worker).await;
+        Err(failure)
     }
 
     /// Dispatch a job to a warm worker. Returns per-dispatch usage with a
@@ -229,7 +239,7 @@ impl WorkerPool {
             Ok(Err(e)) => return Err(WorkerError::Io(e)),
             Err(_) => {
                 // Timeout — kill the worker, it's in an undefined state.
-                kill_worker_group(&worker.child);
+                discard(worker).await;
                 workers.remove(env_key);
                 return Err(WorkerError::DispatchTimeout);
             }
@@ -258,7 +268,7 @@ impl WorkerPool {
         let mut workers = self.workers.lock().await;
         match workers.remove(env_key) {
             Some(worker) => {
-                kill_worker_group(&worker.child);
+                discard(&worker).await;
                 true
             }
             None => false,
@@ -271,6 +281,9 @@ impl WorkerPool {
         for (_, mut worker) in workers.drain() {
             let _ = worker.stdin.write_all(b"{\"cmd\":\"shutdown\"}\n").await;
             let _ = worker.child.wait().await;
+            if let Some(ref name) = worker.container {
+                crate::executor::remove_container(name).await;
+            }
             // Clean up script file.
             let _ = tokio::fs::remove_file(&worker.script_path).await;
         }
@@ -295,6 +308,15 @@ fn dispatch_usage(response: &serde_json::Value) -> DispatchUsage {
     DispatchUsage {
         peak_memory_bytes,
         cpu_time,
+    }
+}
+
+/// Kill a worker with all it started. The caller runs the job again cold: a
+/// container left behind would write the same outputs at the same time.
+async fn discard(worker: &WarmWorker) {
+    kill_worker_group(&worker.child);
+    if let Some(ref name) = worker.container {
+        crate::executor::remove_container(name).await;
     }
 }
 

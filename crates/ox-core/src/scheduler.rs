@@ -3014,7 +3014,9 @@ async fn handle_completion<E: Executor + ?Sized>(
                     let attempt = s.retry_counts.entry(msg.job_id.clone()).or_insert(0);
                     *attempt += 1;
                     let a = *attempt;
-                    let retry = a < *count;
+                    // The number of executions `retries = N` allows, shared
+                    // with the Ray backend (#86).
+                    let retry = a < msg.job.error_strategy.max_executions();
                     if retry {
                         s.set_status(msg.job_id.clone(), JobLifecycle::Pending);
                         // Re-add to frontier — deps are still satisfied.
