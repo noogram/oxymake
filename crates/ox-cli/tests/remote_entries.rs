@@ -325,12 +325,8 @@ fn dry_run_with_fresh_state_does_not_read_entries_or_fetch_outputs() {
     assert!(!String::from_utf8_lossy(&dry.stderr).contains("warning: remote cache entry"));
     assert!(!b.join("a").exists());
     assert!(!b.join("b").exists());
-    // Resolution may initialize an empty local cache, but must not adopt an entry.
-    let db = rusqlite::Connection::open(b.join(".oxymake/cache/cache.db")).unwrap();
-    let rows: i64 = db
-        .query_row("SELECT count(*) FROM cache_entries", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 0);
+    // Not even an empty local cache, so no entry was adopted.
+    assert!(!b.join(".oxymake").exists());
     assert!(!b.join("ran.log").exists());
     assert_eq!(fs::read(&path).unwrap(), b"invalid");
     fs::write(path, bytes).unwrap();
