@@ -442,7 +442,11 @@ impl UnitPlace {
         let history_executor: Option<String> = row.get(4)?;
         let history_host: Option<String> = row.get(5)?;
         let output_hashes: Option<String> = row.get(7)?;
-        let executor = dag_executor.or(history_executor);
+        // What the job's own history says comes first: a mixed run records a
+        // submission for the whole run, and the rule that ran on the
+        // submitting host is not a SLURM job of it (#85). Before any history
+        // row exists the run-wide answer is all there is.
+        let executor = history_executor.or(dag_executor);
         let endpoint = dag_address
             .or_else(|| history_host.filter(|_| executor.as_deref().is_none_or(|e| e == "local")));
         let outputs = output_hashes

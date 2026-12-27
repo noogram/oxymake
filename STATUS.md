@@ -407,11 +407,13 @@ shared, unstable workflow-relative discovery and cache-provenance policy used by
 CLI, MCP and `SessionBuilder`.
 
 SLURM's Rust API is **unstable**: `SlurmExecutor::observe`,
-`SubmissionContext`, `Submission` and the `job_trace` module. So are
+`SubmissionContext`, `Submission`, the `JobRecords` trait with `Recorded`
+and `never_ran`, and the `job_trace` module. So are
 `StateDb::record_submission`, `settle_submissions`,
-`close_finished_submissions`, `reset_rows_for_submission` and
-`forget_submissions` with their types in `ox_state::db`. The CLI uses them to
-submit a run, leave it, and record later how its jobs ended.
+`close_finished_submissions`, `reset_rows_for_submission`,
+`open_submission`, `relocate_log` and `forget_submissions`, which takes the
+session lease in seconds, with their types in `ox_state::db`. The CLI uses
+them to submit a run, leave it, and record later how its jobs ended.
 
 The public `ox_exec_local::worker_pool` Rust API is **unstable**.
 `WorkerPool::dispatch` returns `DispatchUsage` rather than `()`, and
@@ -427,6 +429,8 @@ for remote submissions, cancellable jobs and current run membership are
 **unstable** Rust APIs.
 
 `Executor::executor_name`, `Executor::uses_resource_budget`,
+`Executor::ended_cancelled` — which tells a cancellation from a fault, so the
+scheduler does not retry it —
 `LocalOverrideExecutor`, `LocalOverrideError`, and
 `StateDb::finalize_job_history_with_executors` are **unstable** Rust APIs.
 The routing adapter preserves per-job selection through workspace preparation,

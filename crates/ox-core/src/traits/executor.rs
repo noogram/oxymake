@@ -236,6 +236,17 @@ pub trait Executor: Send + Sync + Debug {
         true
     }
 
+    /// Whether the backend ended this job by a cancellation rather than by a
+    /// fault, asked once its result is in.
+    ///
+    /// A cancellation is a decision — `ox cancel`, `scancel`, an
+    /// administrator — so the job and its dependents end cancelled and the
+    /// rule's `retries` do not apply. A time limit, a lost node and memory
+    /// stay failures. Executors that cannot tell report `false`.
+    fn ended_cancelled(&self, _job_id: &JobId) -> bool {
+        false
+    }
+
     // -- Lifecycle --
 
     /// Initialize the executor (validate configuration, check connectivity).

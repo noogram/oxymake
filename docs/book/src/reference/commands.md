@@ -65,8 +65,11 @@ ox run --no-cache               # Ignore the cache, re-run everything
   command returns: see **Detached SLURM runs** below.
   A SLURM graph with an active rule declaring `executor = "local"` uses
   scheduler dispatch and waits for completion, including without `--follow`,
-  so such a run cannot be detached.
-  `--jobs` bounds cluster submissions too (default: 1); `ox` must stay alive.
+  so such a run cannot be detached. Its SLURM jobs are recorded as they are
+  submitted, so the same command takes over what an earlier one left with
+  SLURM rather than submitting it twice.
+  `--jobs` bounds cluster submissions too (default: 1); `ox` must stay alive
+  for the run to go on.
   Ray DAG runs reject active local overrides. Pruned or cached local jobs do
   not change dispatch. See [Executor override](format.md#executor-override).
 - `--ray-python PATH` -- Python executable on Ray hosts for the native DAG
@@ -198,6 +201,14 @@ A job failure without `--keep-going` is not an interruption: the run stops
 dispatching new jobs and lets the ones already running finish, then exits
 `1`. A Ctrl+C during that wait cancels them with the same bounded shutdown;
 the exit code stays `1`, since a job did fail.
+
+A SLURM job this run is waiting for is cancelled with `scancel` on the same
+path, and the run says so before it leaves. That is what an interruption is:
+a choice. A connection lost, or an `ox` killed outright, is not — its SLURM
+jobs then stay with SLURM, recorded, for `ox status`, `ox cancel` and the
+same `ox run` to find. A job SLURM reports as cancelled, by `ox cancel` or by
+anyone else, ends as cancelled and is **not** tried again whatever the rule's
+`retries`; the run's other jobs go on and it exits `1`.
 
 **Remote follow (`--executor ray|slurm --follow`).** Polling stops with exit
 code `1` after **three consecutive rounds containing a poll error**. An entirely
@@ -465,8 +476,9 @@ the site counts in — threads on a site with simultaneous multithreading, cores
 elsewhere — and `billing_hours` is the site's own charging unit; a site's own
 accounting remains the reference. A figure the source does not report is
 `null`, never zero: that is the case for a job read only from `squeue` or
-through `slurmrestd`, and for the SLURM jobs of a mixed run, all of which
-count in `hours_unknown`. See
+through `slurmrestd`, which count in `hours_unknown`. The SLURM jobs of a
+mixed run are read from accounting like any other, and count there only when
+accounting reported nothing. See
 [SLURM integration](../concepts/slurm-integration.md#allocated-hours-in-run-history).
 
 Local cold launches on Linux and macOS record the child's `wait4` RSS in
@@ -658,7 +670,11 @@ ox cancel stats-alice       # Cancel a specific job
 `ox cancel` marks the jobs cancelled in `.oxymake/state.db` and sends
 `SIGTERM` to the owning `ox run`, which handles it on the same graceful path
 as Ctrl+C — including the bounded `SIGTERM` → `SIGKILL` escalation described
-under [`ox run`](#ox-run).
+under [`ox run`](#ox-run). **A job SLURM holds gets no signal sent on its
+behalf**: `scancel` takes that job back by its number, whether or not the `ox`
+that submitted it is still running, and a signal would have stopped that whole
+run instead of the one job named. The `ox` waiting for it ends as a run with a
+cancelled job does — its other jobs go on, and it exits `1`.
 It has no run selector: job/output selection and sibling-driver cancellation
 retain their existing meanings.
 
@@ -671,8 +687,11 @@ ended is not an error. Before any of this it takes the same lock as
 `ox run --executor slurm`, waiting for a submission in progress to finish:
 a job submitted while `ox cancel` worked would otherwise be left with SLURM
 while its row said `cancelled`. The summary line adds
-`, N SLURM job(s) cancelled`, and `--json` adds `slurm_cancelled` beside
-`cancelled`, `signalled` and `job_ids`.
+`, N SLURM job(s) cancelled`, and names each job and what was done to it —
+`SLURM job 1234 cancelled`, `running process signalled`, or `was not running`.
+`--json` adds `slurm_cancelled` beside `cancelled`, `signalled` and `job_ids`,
+and a `jobs` array whose entries give `job_id`, `slurm_job_id` and
+`signalled`.
 
 Cancelling a job also cancels its downstream dependents, and SLURM itself
 cancels the dependents of a job that fails (`--kill-on-invalid-dep=yes`). A

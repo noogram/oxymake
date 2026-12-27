@@ -44,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ox_core::filesystem::{JournalMode, NetworkFilesystem, SqliteFailure};
 use ox_core::model::ContentHash;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::backend::StateBackend;
 use crate::error::StateError;
@@ -481,6 +481,24 @@ pub struct RemoteJobSubmission {
     pub status: String,
     /// Log the executor writes for this job alone, when it has one.
     pub log_path: Option<String>,
+    /// The session that holds this row, when one does: `(status,
+    /// heartbeat_at)`, which [`RemoteJobSubmission::owner_live`] reads.
+    pub owner: Option<(String, u64)>,
+}
+
+impl RemoteJobSubmission {
+    /// Whether an `ox` process is waiting for this job: its row is held by
+    /// an `active` session whose heartbeat is younger than the lease, which
+    /// is what "alive" means to the claim protocol (ADR-012). While it is,
+    /// that process alone writes the job's end.
+    pub fn owner_live(&self, lease_secs: u64) -> bool {
+        match &self.owner {
+            Some((status, heartbeat_at)) => {
+                status == "active" && unix_now().saturating_sub(*heartbeat_at) < lease_secs
+            }
+            None => false,
+        }
+    }
 }
 
 /// How a remotely submitted job ended.
@@ -2698,6 +2716,42 @@ impl StateDb {
         Ok(())
     }
 
+    /// What a job's row holds of a submission whose end is not written yet:
+    /// `(submission_id, log_path)`, or nothing.
+    ///
+    /// This is what a run takes a job over by. A number left on a row whose
+    /// end is already written belongs to that attempt: the job is submitted
+    /// again, and the new number replaces it (#85).
+    pub fn open_submission(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, StateError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT executor_submission_id, log_path FROM jobs
+                 WHERE id = ?1 AND executor_submission_id IS NOT NULL
+                   AND status IN ('pending', 'running')",
+                rusqlite::params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Say where a job's log is now, the submission ID unchanged.
+    ///
+    /// A run the scheduler drives copies the log out of the job's directory
+    /// and removes it; `ox logs` and `ox status` read the recorded path, so
+    /// it has to follow (#85).
+    pub fn relocate_log(&self, job_id: &str, log_path: &str) -> Result<(), StateError> {
+        self.conn.execute(
+            "UPDATE jobs SET log_path = ?1 WHERE id = ?2",
+            rusqlite::params![log_path, job_id],
+        )?;
+        Ok(())
+    }
+
     /// Record the submissions of one `sbatch`, in one transaction.
     ///
     /// A job array is one submission of many jobs: either `state.db` holds
@@ -2776,20 +2830,28 @@ impl StateDb {
     /// a later run takes them over. Counts come from job history, because a
     /// job's row moves to the last run that needs it. Of concurrent callers,
     /// one gets each run.
+    ///
+    /// A run a live session still holds a row of is left open whatever SLURM
+    /// says about its jobs: that session is the `ox` driving the run, and it
+    /// writes the run's end itself (#85).
     pub fn close_finished_submissions(&self, executor: &str) -> Result<Vec<ClosedRun>, StateError> {
+        let cutoff = unix_now().saturating_sub(crate::effective::lease_secs_from_env());
         let open: Vec<(String, u64)> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare(&format!(
                 "SELECT r.id, r.started_at
                  FROM runs r JOIN dag_submissions d ON d.run_id = r.id
                  WHERE d.executor = ?1 AND r.completed_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM jobs j
                                    WHERE j.run_id = r.id
                                      AND j.status IN ('pending', 'running'))
+                   AND NOT EXISTS (SELECT 1 FROM jobs j JOIN sessions s ON s.id = j.session_id
+                                   WHERE j.run_id = r.id AND s.status = 'active'
+                                     AND s.heartbeat_at > {cutoff})
                    -- A run without rows has lost them to a later run, except
                    -- the latest, which may be about to register its own.
                    AND (EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.id)
                         OR r.rowid < (SELECT MAX(rowid) FROM runs))",
-            )?;
+            ))?;
             let rows = stmt.query_map([executor], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
@@ -2855,8 +2917,9 @@ impl StateDb {
     pub fn remote_job_submissions(&self) -> Result<Vec<RemoteJobSubmission>, StateError> {
         let mut stmt = self.conn.prepare(
             "SELECT j.id, j.run_id, d.executor, d.dashboard_address, j.executor_submission_id,
-                    j.status, j.log_path
+                    j.status, j.log_path, s.status, s.heartbeat_at
              FROM jobs j JOIN dag_submissions d ON j.run_id = d.run_id
+             LEFT JOIN sessions s ON s.id = j.session_id
              WHERE j.executor_submission_id IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -2868,6 +2931,7 @@ impl StateDb {
                 submission_id: row.get(4)?,
                 status: row.get(5)?,
                 log_path: row.get(6)?,
+                owner: row.get::<_, Option<String>>(7)?.zip(row.get(8)?),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -3434,7 +3498,7 @@ mod tests {
     fn a_job_taken_over_by_a_local_run_loses_the_old_log() {
         let (_tmp, db) = temp_db();
         submitted_run(&db, "r1", &[("a", Some("41"))]);
-        db.forget_submissions(&["a".into()]).unwrap();
+        db.forget_submissions(&["a".into()], 300).unwrap();
         assert!(db.remote_job_submissions().unwrap().is_empty());
         assert_eq!(db.job_log_info("a").unwrap().unwrap().log_path, None);
     }

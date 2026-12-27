@@ -2787,6 +2787,28 @@ async fn handle_completion<E: Executor + ?Sized>(
         }
     }
 
+    // A job the backend says was cancelled — `ox cancel`, `scancel`, an
+    // administrator — did not fail: it was stopped on purpose. It ends
+    // cancelled with its dependents, and the rule's `retries` do not apply,
+    // which would otherwise submit it again the moment it was cancelled.
+    // The run goes on: its other jobs were not cancelled.
+    if exit_code != 0 && executor.ended_cancelled(&msg.job_id) {
+        state
+            .lock()
+            .await
+            .set_status(msg.job_id.clone(), JobLifecycle::Cancelled);
+        event_bus.emit(Event::JobCancelled {
+            job_id: msg.job_id.clone(),
+            reason: msg
+                .result
+                .stderr_tail
+                .clone()
+                .unwrap_or_else(|| "cancelled by the executor".into()),
+        });
+        cancel_downstream(&msg.job_id, state, graph, event_bus, executor).await;
+        return false;
+    }
+
     let changed = if exit_code == 0 || matches!(msg.job.error_strategy, ErrorStrategy::Ignore) {
         outputs_changed(
             &msg.job,

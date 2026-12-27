@@ -441,6 +441,10 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                         // The last execution that started, for a rule that
                         // resumes after its time limit (#72).
                         "attempt": slurm_jobs.get(&u.view.id).and_then(slurm_records::LiveJob::attempt),
+                        // What SLURM last answered for the job, which may be
+                        // terminal while the `ox` waiting for it has not
+                        // written that end yet (#85).
+                        "slurm_state": slurm_jobs.get(&u.view.id).and_then(|job| job.state.clone()),
                     })
                 })
                 .collect();
@@ -536,6 +540,15 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                 if let Some(attempt) = slurm_jobs.get(&j.id).and_then(|job| job.attempt()) {
                     elapsed.push_str(&format!("  attempt {attempt}"));
                 }
+                // SLURM has ended it; the `ox` waiting for it decides on
+                // retries, checks the outputs and writes the end. Said, not
+                // written: the row and the run stay as they are (#85).
+                if slurm_jobs
+                    .get(&j.id)
+                    .is_some_and(|job| job.ended_at_slurm())
+                {
+                    elapsed.push_str("  ended at SLURM, not yet recorded");
+                }
                 println!(
                     "  {:<30} {}  {}",
                     theme.highlight.apply_to(&name),
@@ -593,6 +606,10 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                     let mut queued = format!("queued as SLURM job {}", job.slurm_job_id);
                     if let Some(attempt) = job.attempt() {
                         queued.push_str(&format!(", after attempt {attempt}"));
+                    }
+                    if job.ended_at_slurm() {
+                        queued =
+                            format!("SLURM job {} has ended, not yet recorded", job.slurm_job_id);
                     }
                     println!(
                         "  {:<30} {}",

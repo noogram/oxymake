@@ -385,11 +385,24 @@ impl StateDb {
 
     /// Drop the submission ID and the log an earlier run recorded for jobs
     /// that this host is about to run itself.
-    pub fn forget_submissions(&self, job_ids: &[String]) -> Result<(), StateError> {
+    ///
+    /// A row a live session holds is spared: that session is waiting for the
+    /// job it submitted, and the number is the only way back to it (#85).
+    pub fn forget_submissions(
+        &self,
+        job_ids: &[String],
+        lease_secs: u64,
+    ) -> Result<(), StateError> {
+        let cutoff = unix_now().saturating_sub(lease_secs);
         self.update_rows(
             job_ids,
             "executor_submission_id = NULL, log_path = NULL",
-            "(executor_submission_id IS NOT NULL OR log_path IS NOT NULL)",
+            &format!(
+                "(executor_submission_id IS NOT NULL OR log_path IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM sessions s
+                                 WHERE s.id = jobs.session_id AND s.status = 'active'
+                                   AND s.heartbeat_at > {cutoff})"
+            ),
         )
     }
 

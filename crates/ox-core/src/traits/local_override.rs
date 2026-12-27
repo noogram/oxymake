@@ -73,6 +73,13 @@ impl<R: Executor, L: Executor> Executor for LocalOverrideExecutor<R, L> {
     fn uses_resource_budget(&self, job: &ConcreteJob) -> bool {
         self.is_local(&job.id) && self.local.uses_resource_budget(job)
     }
+    fn ended_cancelled(&self, job_id: &JobId) -> bool {
+        if self.is_local(job_id) {
+            self.local.ended_cancelled(job_id)
+        } else {
+            self.remote.ended_cancelled(job_id)
+        }
+    }
     async fn init(&self) -> Result<(), Self::Error> {
         self.remote.init().await.map_err(error)?;
         self.local.init().await.map_err(error)
