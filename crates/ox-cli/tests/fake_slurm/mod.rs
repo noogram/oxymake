@@ -619,13 +619,14 @@ pub fn json(bytes: &[u8]) -> Value {
 
 /// `sbatch --parsable [--dependency=afterok:…] [--kill-on-invalid-dep=yes] <script>`
 pub const SBATCH: &str = r#"
+# Before the call is counted: a test stops this script once it sees the call.
+trap 'touch "$F/sbatch_stopped"; exit 143' TERM
 echo "sbatch $*" >> "$F/calls"
 date +%s >> "$F/sbatch_times"
 if [ -e "$F/down" ]; then
     echo "sbatch: error: Batch job submission failed: Unable to contact slurm controller" >&2
     exit 1
 fi
-trap 'touch "$F/sbatch_stopped"; exit 143' TERM
 # Wait until the test releases the submission. Bounded: a killed `ox` must not
 # leave this script spinning for ever.
 held() {
