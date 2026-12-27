@@ -7,6 +7,10 @@ pub enum SlurmError {
     #[error("sbatch submission failed: {0}")]
     SubmitFailed(String),
 
+    /// The user stopped the run between two submissions.
+    #[error("interrupted")]
+    Interrupted,
+
     /// `scancel` refused to cancel a job.
     #[error("scancel failed: {0}")]
     CancelFailed(String),

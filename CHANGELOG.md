@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A mixed run records its SLURM jobs, so `ox cancel`, `ox status` and the
+  next `ox run` find them.** A run where a rule declares `executor = "local"`
+  is driven by the scheduler, and the number `sbatch` answered was only kept
+  in memory: an `ox` that died left a job with SLURM that nothing could name —
+  `ox status` knew nothing of it, `ox cancel` reported success without asking
+  SLURM, and the next `ox run` submitted the same work a second time. Each job
+  is now recorded the moment `sbatch` answers — number, log, and what the job
+  computes — and the submission lock is held only for that moment. The same
+  command then **takes the job over** rather than submitting it again: a job
+  SLURM still has is waited for, one that ended meanwhile is settled and cached
+  as after a detached run, and the refusals that protect a takeover (a changed
+  rule, an input changed after the job started, `--forcerun`, an upstream that
+  must run again) still apply, also to a job another `ox` submitted after this
+  run had started. A run with another executor keeps refusing to start while a
+  job of its graph is in flight, and so does one in which the job's rule has
+  become `executor = "local"`. If the number cannot be recorded, or if another
+  `ox` took the job over while this one was stopped, the job is cancelled at
+  once and the run fails naming it (#85).
+- **A run that submits elsewhere no longer takes over the jobs in flight.** The
+  number of a job means something only to the SLURM that gave it. With another
+  `--slurm-api` address than the earlier run, or with one of the two using
+  `sbatch`, `ox run` moved the rows of the jobs in flight to its own address,
+  where `ox status` and `ox cancel` then asked about other jobs. It now submits
+  nothing and names both ways (#85).
+- **An interrupted mixed run submits nothing more, and does not lose a job
+  SLURM would not cancel.** After Ctrl+C the jobs that wait their turn are not
+  submitted, and the one `sbatch` has at that moment is cancelled as soon as it
+  has a number. A job whose cancellation SLURM refused or did not confirm stays
+  recorded as running; the run says how many `may still be with SLURM`, and
+  `ox status` and `ox cancel` reach them. SLURM is told once: the same
+  `scancel` used to be repeated every ten seconds until the job had ended (#85).
+- **Ctrl+C during a submission no longer loses a job.** A terminal sends Ctrl+C
+  to `sbatch` as well, which could die after SLURM had taken the job and before
+  printing its number: a job `ox` could not name. `sbatch` is now left to
+  answer and its job is recorded. A run that hands its whole graph to SLURM
+  then stops, says how many jobs were submitted and exits 130; a `SIGTERM` used
+  to let it submit the rest. A second Ctrl+C stops `sbatch` too, and the run
+  says so (#85).
+- **`ox cancel <job>` reaches a SLURM job of a run that is still going.** It
+  cancels the job by its number, with its dependents, and sends no signal on
+  its behalf: the `ox` waiting for it keeps its other jobs and ends as a run
+  with a cancelled job does. A job SLURM has completed by then is named and left
+  to that `ox`. A job that runs on the submitting host keeps the `SIGTERM` it
+  had. Both the summary line and `--json` now say what was done to each job
+  (#85).
+- **`ox cancel` of a job that has not started keeps it from starting.** The run
+  in progress used to start it all the same when its turn came, on this host or
+  on SLURM. It now ends the job as cancelled, with its dependents, and goes on
+  with the others. The next `ox run` that wants the job runs it (#85).
+- **A run with cancelled jobs exits 1**, as the documentation says. Only a
+  failed job made it do so: a run whose gate had been rejected exited 0 without
+  its targets (#85).
+- **A cancelled job is not tried again.** SLURM reporting a job CANCELLED was
+  read as an ordinary failure, so a rule with `retries` resubmitted it right
+  after `ox cancel`. A cancellation is now terminal whatever the retry count,
+  for the job and its dependents. A time limit, a lost node, a preemption and
+  memory stay failures that `retries` applies to (#85).
+- **While an `ox` waits for a job, it alone writes that job's end.**
+  `ox status`, `ox cancel` and another `ox run` report what SLURM says about
+  such a job and leave its row and its run open — `ox status` prints `ended at
+  SLURM, not yet recorded`, and gives SLURM's answer as `slurm_state` in
+  `--json --units` — instead of settling it under the process that is waiting
+  for it. A cancellation `ox cancel` makes itself is still recorded by
+  it, as before. The run of an `ox` that died is closed once a new run has
+  taken its jobs over (#85).
+- **`ox status` tells a queued SLURM job from an abandoned one.** A job waiting
+  in SLURM's queue is `pending`, with its number, whether the `ox` that
+  submitted it is alive or dead; `--units` names `local` as the executor of the
+  jobs of a mixed run that run on this host, before they end too (#85).
+- **The hours of a SLURM job in a mixed run come from accounting.** They are
+  read with the job's end, so such a job counts in `hours_unknown` only when
+  accounting reported no allocation, as a detached run's job does (#85).
+
 ## [0.10.0] - 2026-12-26
 
 ### Breaking changes

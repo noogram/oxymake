@@ -141,6 +141,9 @@ cgroup_tracked() {
 has_left() { [ "$(squeue -h -t all -j "$1" -o '%T' 2> /dev/null)" != COMPLETING ]; }
 queue_empty() { [ "$(squeue -h -u "$(id -un)" -o '%i' 2> /dev/null | wc -l)" -eq 0 ]; }
 
+# Whether a process this shell started has ended.
+ended_on_its_own() { ! kill -0 "$1" 2> /dev/null; }
+
 # Poll, never sleep for a fixed time.
 until_true() {
     local seconds=$1 waited=0
@@ -1847,6 +1850,190 @@ else
             "ox status says '$says', ox history '$sums' (succeeded, failed, runs left open)"
     fi
 fi
+
+# =================================================================================
+# A mixed run: one rule on the submitting host, the rest with SLURM. Such a run
+# is driven by the scheduler and `ox` stays alive for it, so killing `ox` is
+# what shows whether the number `sbatch` answered was recorded (#85).
+# =================================================================================
+say "mixed run: killed and taken over, and one job cancelled by name"
+
+# A killed `ox` keeps its claim on the rows until its lease ends, and until
+# then no other command settles the job it was waiting for. Five seconds, so
+# that the steps below read a settled job rather than wait out the default.
+export OX_SESSION_LEASE_SECS=5
+
+# `prep` runs here and writes what the SLURM rules read. The SLURM rules sleep,
+# so `ox` can be killed while its job is still queued or has just started —
+# which of the two depends on how busy the cluster is, and both are asserted
+# below. `tail` runs here as well, after `train`: a run that still has it to do
+# when `prep` is done is a mixed run again.
+mixed_project() {
+    project "$1"
+    # Still inside [executor.slurm]: the default 30 s would make every step of
+    # this section wait for it.
+    echo 'poll_interval = 5' >> "$1/Oxymakefile.toml"
+    cat >> "$1/Oxymakefile.toml" <<TOML
+
+[rule.prep]
+output = ["prep.txt"]
+executor = "local"
+shell = "echo prepared > prep.txt"
+
+[rule.train]
+input = ["prep.txt"]
+output = ["train.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
+shell = "sleep 20 && cat prep.txt > train.txt"
+
+[rule.eval]
+input = ["prep.txt"]
+output = ["eval.txt"]
+resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
+shell = "sleep 20 && cat prep.txt > eval.txt"
+
+[rule.tail]
+input = ["train.txt"]
+output = ["tail.txt"]
+executor = "local"
+shell = "cat train.txt > tail.txt"
+TOML
+}
+
+# Start a mixed run, wait until `ox` has recorded `$3` submission(s), then
+# SIGKILL it by the pid this shell started — never by name. `exec` makes that
+# pid `ox`'s own: killing a subshell around it would leave the run alive.
+kill_mixed_run() {
+    local dir=$1 target=$2 wanted=$3 pid
+    (cd "$dir" && exec "$OX" run "$target" --executor slurm > "run-$4.log" 2>&1) &
+    pid=$!
+    until_true 180 recorded_submissions "$dir" "$wanted" || true
+    kill -KILL "$pid" 2> /dev/null
+    wait "$pid" 2> /dev/null
+}
+# Whether `ox` reports rule $2 of project $1 as completed, which it can only
+# do once the lease of the killed run has passed and a later run has settled
+# the job.
+ox_completed() {
+    case " $(units_say "$1") " in
+        *" $2=completed "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+# How many submission ids `ox status` shows for the project.
+recorded_submissions() {
+    [ "$(jqr "$(status_json "$1")" '[.units[]? | select(.submission_id != null)] | length')" \
+        -ge "$2" ] 2> /dev/null
+}
+submission_for() { jqr "$(status_json "$1")" '[.units[]? | select(.rule == "'"$2"'") | .submission_id] | first // empty'; }
+
+# --- killed while the job is pending ---------------------------------------------
+MIXKILL=$WORK/mixed-killed
+mixed_project "$MIXKILL"
+mix_before=$(next_id)
+kill_mixed_run "$MIXKILL" train.txt 1 un
+mix_sub=$(submission_for "$MIXKILL" train)
+echo "   job ${mix_sub:-none} was $(state_of "${mix_sub:-}" || echo unreadable) when ox was killed"
+if [ -z "$mix_sub" ]; then
+    ko mixed-killed-records-its-job \
+        "ox recorded no submission: $(tail -3 "$MIXKILL/run-un.log" | tr '\n' ' ')"
+    ko mixed-killed-submits-once "ox recorded no submission"
+    ko mixed-killed-caches-its-output "ox recorded no submission"
+else
+    ok mixed-killed-records-its-job
+    # The same command again: it takes the job over, waits for its end and
+    # caches what it computed. One submission in accounting, not two.
+    (cd "$MIXKILL" && "$OX" run train.txt --executor slurm > run-deux.log 2>&1) || true
+    until_true 300 is_over "$mix_sub" || echo "   job $mix_sub had not ended after 300 s"
+    mix_jobs=$(jobs_since "$mix_before")
+    if [ "$mix_jobs" = 1 ]; then
+        ok mixed-killed-submits-once
+    else
+        ko mixed-killed-submits-once \
+            "$mix_jobs job(s) in accounting since the kill, expected 1"
+    fi
+    until_true 120 ox_completed "$MIXKILL" train ||
+        echo "   ox did not report train completed after 120 s"
+    mix_says=$(units_say "$MIXKILL")
+    if [ -s "$MIXKILL/train.txt" ] && [ "${mix_says#*train=completed}" != "$mix_says" ]; then
+        ok mixed-killed-caches-its-output
+    else
+        ko mixed-killed-caches-its-output \
+            "train.txt is $(wc -c < "$MIXKILL/train.txt" 2> /dev/null || echo absent) byte(s), ox status says '$mix_says'"
+    fi
+fi
+
+# --- killed while the job runs ---------------------------------------------------
+# `tail` makes the second run a mixed one too, so it is the scheduler that takes
+# the job over here; above, it was the submission of a whole graph.
+MIXRUN=$WORK/mixed-killed-running
+mixed_project "$MIXRUN"
+mixrun_before=$(next_id)
+(cd "$MIXRUN" && exec "$OX" run tail.txt --executor slurm > run-un.log 2>&1) &
+mixrun_pid=$!
+until_true 180 recorded_submissions "$MIXRUN" 1 || true
+mixrun_sub=$(submission_for "$MIXRUN" train)
+if [ -z "$mixrun_sub" ]; then
+    kill -KILL "$mixrun_pid" 2> /dev/null
+    wait "$mixrun_pid" 2> /dev/null
+    ko mixed-killed-running-submits-once \
+        "ox recorded no submission: $(tail -3 "$MIXRUN/run-un.log" | tr '\n' ' ')"
+else
+    until_true 180 slurm_reached "$mixrun_sub" 1 ||
+        echo "   job $mixrun_sub was not running after 180 s"
+    kill -KILL "$mixrun_pid" 2> /dev/null
+    wait "$mixrun_pid" 2> /dev/null
+    (cd "$MIXRUN" && "$OX" run tail.txt --executor slurm > run-deux.log 2>&1) || true
+    until_true 300 is_over "$mixrun_sub" || echo "   job $mixrun_sub had not ended after 300 s"
+    until_true 120 ox_completed "$MIXRUN" train ||
+        echo "   ox did not report train completed after 120 s"
+    mixrun_jobs=$(jobs_since "$mixrun_before")
+    mixrun_says=$(units_say "$MIXRUN")
+    if [ "$mixrun_jobs" = 1 ] && [ -s "$MIXRUN/tail.txt" ] &&
+        [ "${mixrun_says#*train=completed}" != "$mixrun_says" ]; then
+        ok mixed-killed-running-submits-once
+    else
+        ko mixed-killed-running-submits-once \
+            "$mixrun_jobs job(s) since the kill, ox status says '$mixrun_says': $(tail -3 "$MIXRUN/run-deux.log" | tr '\n' ' ')"
+    fi
+fi
+
+# --- one job of a living mixed run cancelled by name -----------------------------
+# `ox` is alive here: `ox cancel train` must reach SLURM, leave the `ox`
+# process alone, and let `eval` finish.
+MIXCANCEL=$WORK/mixed-cancel
+mixed_project "$MIXCANCEL"
+(cd "$MIXCANCEL" && exec "$OX" run train.txt eval.txt --executor slurm -j 4 > run.log 2>&1) &
+mixcancel_pid=$!
+until_true 180 recorded_submissions "$MIXCANCEL" 2 || true
+mixcancel_train=$(submission_for "$MIXCANCEL" train)
+mixcancel_eval=$(submission_for "$MIXCANCEL" eval)
+if [ -z "$mixcancel_train" ] || [ -z "$mixcancel_eval" ]; then
+    kill -KILL "$mixcancel_pid" 2> /dev/null
+    wait "$mixcancel_pid" 2> /dev/null
+    ko mixed-cancel-one-job \
+        "ox recorded $(recorded_submissions "$MIXCANCEL" 2 && echo 2 || echo "fewer than 2") submissions: $(tail -3 "$MIXCANCEL/run.log" | tr '\n' ' ')"
+else
+    (cd "$MIXCANCEL" && "$OX" cancel train > cancel.log 2>&1) || true
+    until_true 180 is_cancelled "$mixcancel_train" ||
+        echo "   job $mixcancel_train was not cancelled after 180 s"
+    # The run goes on and ends on its own: a cancelled job is not a signal to
+    # the process. A kill here would hide exactly what the step asserts.
+    until_true 300 ended_on_its_own "$mixcancel_pid" ||
+        kill -KILL "$mixcancel_pid" 2> /dev/null
+    wait "$mixcancel_pid" 2> /dev/null
+    mixcancel_says=$(units_say "$MIXCANCEL")
+    if is_cancelled "$mixcancel_train" && [ -s "$MIXCANCEL/eval.txt" ] &&
+        [ "${mixcancel_says#*eval=completed}" != "$mixcancel_says" ]; then
+        ok mixed-cancel-one-job
+    else
+        ko mixed-cancel-one-job \
+            "train is $(state_of "$mixcancel_train" || echo unknown), ox status says '$mixcancel_says'"
+    fi
+fi
+(cd "$MIXCANCEL" && "$OX" cancel --all > cancel-all.log 2>&1) || true
+until_true 180 queue_empty || echo "   the queue was not empty after 180 s"
+unset OX_SESSION_LEASE_SECS
 
 # =================================================================================
 say "report"

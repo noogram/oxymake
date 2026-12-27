@@ -38,9 +38,11 @@ pub mod submission;
 
 pub use error::SlurmError;
 pub use executor::{
-    DEFAULT_POLL_INTERVAL, POLL_BACKOFF, SlurmConfig, SlurmExecutor, Submission, SubmissionContext,
+    DEFAULT_POLL_INTERVAL, JobRecords, POLL_BACKOFF, Recorded, SlurmConfig, SlurmExecutor,
+    Submission, SubmissionContext, Turn, never_ran, still_with_slurm,
 };
 pub use job_array::{Candidate, JobArrayConfig, Task, Unit};
 pub use job_options::{ComputedOptions, JobOptions};
+pub use slurm_cli::Interruption;
 pub use slurm_rest::SlurmRestClient;
 pub use submission::SubmissionId;

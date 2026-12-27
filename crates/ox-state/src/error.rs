@@ -60,6 +60,11 @@ pub enum StateError {
     #[error("gate error: {0}")]
     Gate(String),
 
+    /// A job SLURM has just taken has no row that the caller may write its
+    /// number in.
+    #[error("job '{0}' has no row in state.db, or another ox has taken it over")]
+    NotHeld(String),
+
     /// `OX_SQLITE_JOURNAL` held something that is not a journal mode.
     #[error(transparent)]
     Journal(#[from] ox_core::filesystem::JournalOverrideError),

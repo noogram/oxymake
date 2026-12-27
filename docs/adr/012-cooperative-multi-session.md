@@ -109,15 +109,19 @@ pattern as `GateCheck`: the trait lives in `ox-core`, the implementation
 (`StateJobClaimer`, `ox-state/src/claim.rs`) is built by `ox run` over
 `state.db`, and `ox-core` keeps no dependency on `ox-state`.
 
-- **Won** → this session executes the job. The claim is idempotent per
-  session, so a job deferred by the resource budget or `-j` is claimed
-  again on its next dispatch attempt.
+- **Won** → this session executes the job. A job is claimed when it is
+  about to start, once a slot and its resources are free; the claim is
+  idempotent per session, so an attempt that failed is claimed again for
+  the next one.
 - **Lost** → the job is *not* launched here. It leaves the ready frontier
   and is polled every 500 ms (the gate poll interval, observing Ctrl+C /
   SIGTERM like a pending gate — a waiting run stops on the first signal),
   also while this session's own jobs are in flight. `ox run` prints
   `<job> is being executed by <session>; waiting for its result instead of
   running it here`.
+- **Cancelled** → the user cancelled the job while it waited to start (see
+  *Jobs the user cancels and jobs SLURM runs* below). It ends cancelled
+  here, with what depends on it, and the run goes on with the rest.
 - The owner's terminal state is then **consumed** as this session's own:
   `completed` promotes the downstream jobs and records the cache exactly as
   a local success would (the job shows as done in both sessions, exactly
@@ -255,10 +259,46 @@ keeps the `interrupted` status written on the first signal.
 `session_id`, so a live peer's `running` row is never terminalized: under
 the dispatch-time claim above, a session that stops waiting must not decide
 about the job its peer is still executing. `ox cancel` needs no separate
-handling — it signals the owning `ox run`, and so inherits this contract.
+handling for a job a local `ox run` is executing — it signals that `ox run`,
+and so inherits this contract.
 Rows left by a session that died without receiving a signal (`SIGKILL`,
 power loss) remain the business of `reset_inactive_job_rows` on the next
 `ox run`.
+
+## Jobs the user cancels and jobs SLURM runs (2026-12-27, issue #85)
+
+A run that sends some of its jobs to SLURM is driven by the scheduler like a
+local one, and claims each job before it submits it. Two facts then decide who
+may write the end of a row, and neither is in `status` or `session_id`:
+`locked_by`, which otherwise repeats the session, carries them.
+
+**`ox cancel`: the user ended the job.** Cancelling a job that has not started
+used to change nothing for the run that was about to start it: no session owned
+the row, so the claim read the cancellation as history, reset it, and won. `ox
+cancel` now marks the rows it ends, and the claim of a marked row is
+`Cancelled` whichever session makes it, whether its author is live or not. The
+mark lasts until a later `ox run` asks for the job: that run resets the row at
+its start, as it does for every verdict without a live owner. The pending rows
+a stopping session cancels carry no mark, so a peer that needs one of those
+jobs still runs it.
+
+**`slurm`: SLURM runs the job, not the `ox` that claimed it.** The claim writes
+the mark, so `ox cancel` knows before there is a submission ID that a signal to
+that `ox` would stop its other jobs instead of the one named. From the moment
+the row also holds a submission ID, SLURM may have the job, and **no session
+writes the end of that row until SLURM has said that the job ended**.
+`complete_job`, `fail_job` and `cancel_job_ids_for_session` leave it alone;
+`end_submission` takes SLURM's word and gives the row back to its session, which
+then decides whether the job completed, failed or is tried again. A run stopped
+by a second signal, by a `scancel` SLURM refused or by an error of its own
+therefore leaves the row `running` with its number. The next `ox status`,
+`ox cancel` or `ox run` asks SLURM how the job stands: the row is the only way
+back to it, and a row that called it cancelled would leave a job nobody can
+name.
+
+`ox cancel` is the one writer that ends such a row by itself, because it does so
+after `scancel` has accepted the job's number. `spec/tla/CooperativeClaim.tla`
+models neither mark: cancellations were already outside its scope.
 
 ## Alternatives Considered
 

@@ -11,9 +11,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use ox_state::effective::{EffectiveCounts, JobView};
+use ox_state::effective::{EffectiveCounts, EffectiveStatus, JobView, PendingJobView};
 
-use super::slurm_records;
+use super::slurm_records::{self, LiveJob};
 
 // ---------------------------------------------------------------------------
 // Args
@@ -106,7 +106,6 @@ struct RuleRollup {
 }
 
 fn rollup_by_rule(views: &[JobView]) -> Vec<RuleRollup> {
-    use ox_state::effective::EffectiveStatus;
     let mut by_rule: std::collections::BTreeMap<String, RuleRollup> =
         std::collections::BTreeMap::new();
     for v in views {
@@ -326,12 +325,15 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
     // Scope queries to the target run when available.  Fall back to the
     // unscoped (all-jobs) queries when no run is recorded yet (e.g., old
     // databases that predate the run_id column on jobs).
-    // A job SLURM runs is pending in state.db, where no session claims it:
-    // its live state comes from SLURM.
+    // The live state of a job SLURM has comes from SLURM.
     let overlay = |view: &mut JobView| {
-        if let Some(job) = slurm_jobs.get(&view.id).filter(|job| job.running) {
-            view.effective = ox_state::effective::EffectiveStatus::Running;
-            view.started_at = job.started_at.or(view.started_at);
+        let Some(job) = slurm_jobs.get(&view.id) else {
+            return;
+        };
+        if let Some(effective) = job.effective() {
+            let started_at = job.started_at.or(view.started_at);
+            view.started_at = started_at.filter(|_| effective.is_running());
+            view.effective = effective;
         }
     };
     let mut views = db.job_views(run_id.as_deref(), now_secs, lease_secs)?;
@@ -346,6 +348,22 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
     let orphaned_jobs: Vec<&JobView> = views.iter().filter(|v| v.effective.is_orphaned()).collect();
     let mut pending_jobs = db.pending_job_views(run_id.as_deref(), now_secs, lease_secs)?;
     pending_jobs.retain(|job| !slurm_jobs.get(&job.id).is_some_and(|job| job.running));
+    // In SLURM's queue for a session that claimed it, which only claims a job
+    // whose upstreams have ended.
+    let claimed = |view: &&JobView| {
+        view.effective == EffectiveStatus::Pending && view.declared_status != "pending"
+    };
+    pending_jobs.extend(views.iter().filter(claimed).map(|view| PendingJobView {
+        id: view.id.clone(),
+        rule_name: view.rule_name.clone(),
+        wildcards: view.wildcards.clone(),
+        waiting_for: Vec::new(),
+    }));
+    for upstream in pending_jobs.iter_mut().flat_map(|job| &mut job.waiting_for) {
+        if let Some(effective) = slurm_jobs.get(&upstream.id).and_then(LiveJob::effective) {
+            upstream.effective = effective;
+        }
+    }
 
     // Age of an orphan, measured from the abandoned attempt's start.
     let orphan_age = |v: &JobView| v.started_at.map(|s| now_secs.saturating_sub(s));
@@ -441,6 +459,10 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                         // The last execution that started, for a rule that
                         // resumes after its time limit (#72).
                         "attempt": slurm_jobs.get(&u.view.id).and_then(slurm_records::LiveJob::attempt),
+                        // What SLURM last answered for the job, which may be
+                        // terminal while the `ox` waiting for it has not
+                        // written that end yet (#85).
+                        "slurm_state": slurm_jobs.get(&u.view.id).and_then(|job| job.state.clone()),
                     })
                 })
                 .collect();
@@ -536,6 +558,15 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                 if let Some(attempt) = slurm_jobs.get(&j.id).and_then(|job| job.attempt()) {
                     elapsed.push_str(&format!("  attempt {attempt}"));
                 }
+                // SLURM has ended it; the `ox` waiting for it decides on
+                // retries, checks the outputs and writes the end. Said, not
+                // written: the row and the run stay as they are (#85).
+                if slurm_jobs
+                    .get(&j.id)
+                    .is_some_and(|job| job.ended_at_slurm())
+                {
+                    elapsed.push_str("  ended at SLURM, not yet recorded");
+                }
                 println!(
                     "  {:<30} {}  {}",
                     theme.highlight.apply_to(&name),
@@ -593,6 +624,10 @@ pub fn cmd_status(args: StatusArgs, theme: &ox_render::Theme) -> Result<()> {
                     let mut queued = format!("queued as SLURM job {}", job.slurm_job_id);
                     if let Some(attempt) = job.attempt() {
                         queued.push_str(&format!(", after attempt {attempt}"));
+                    }
+                    if job.ended_at_slurm() {
+                        queued =
+                            format!("SLURM job {} has ended, not yet recorded", job.slurm_job_id);
                     }
                     println!(
                         "  {:<30} {}",

@@ -109,6 +109,8 @@ selector.
   `ox status --json --units`, `executions` in `ox history --run-id ID --json`,
   and `resume`, the worst case of a rule, in `ox plan --json` and in the
   `dry_run_job` event. The fields are additive: no schema version changes.
+- `slurm_state` in `ox status --json --units`: SLURM's last answer for a job
+  whose end is not recorded yet. Additive, like the fields above.
 - `ox run --resource-budget KEY=VALUE` enables per-run local admission with
   repeatable, comma-separated capacities. It validates the selected DAG even
   when all jobs are cached; in mixed SLURM runs only selected local jobs
@@ -130,9 +132,9 @@ selector.
 - The textual output format of every subcommand (column order,
   emoji, summaries) is **unstable** by default. Use `--json` /
   `--report-json` when machine-parsing.
-- Exit codes: `0` (success), `1` (runtime error or job failure), and `2`
-  (command-line usage error, the clap convention) are stable. Any other
-  exit code is unstable.
+- Exit codes: `0` (success), `1` (runtime error, or a job that failed or was
+  cancelled), and `2` (command-line usage error, the clap convention) are
+  stable. Any other exit code is unstable.
 
 ### Semver contract
 
@@ -406,12 +408,20 @@ Explicit `ResolveRequest::existing_files` remain source leaves in these APIs.
 shared, unstable workflow-relative discovery and cache-provenance policy used by
 CLI, MCP and `SessionBuilder`.
 
-SLURM's Rust API is **unstable**: `SlurmExecutor::observe`,
-`SubmissionContext`, `Submission` and the `job_trace` module. So are
-`StateDb::record_submission`, `settle_submissions`,
-`close_finished_submissions`, `reset_rows_for_submission` and
-`forget_submissions` with their types in `ox_state::db`. The CLI uses them to
-submit a run, leave it, and record later how its jobs ended.
+SLURM's Rust API is **unstable**: `SlurmExecutor::observe`, `SubmissionContext`
+with its `Interruption`, `Submission`, the `JobRecords` trait with `Recorded`
+and `Turn`, `never_ran` and `still_with_slurm`, and the `job_trace` module. So
+are `StateDb::record_submission`, `record_submissions`, `settle_submissions`,
+`close_finished_submissions`, `reset_rows_for_submission`, `open_submission`,
+`end_submission`, `job_holder`, `jobs_with_slurm`, `mark_with_slurm`,
+`relocate_log` and `forget_submissions`, which takes the session lease in
+seconds, with their types in `ox_state::db`.
+The CLI uses them to submit a run, leave it, and record later how its jobs
+ended.
+
+The claim of a job is an **unstable** Rust API: `ox_core::traits::claim`, whose
+`ClaimOutcome` has a `Cancelled` variant for a job the user cancelled before it
+started, `StateJobClaimer::with_slurm_jobs` and `StateDb::cancel_and_hold`.
 
 The public `ox_exec_local::worker_pool` Rust API is **unstable**.
 `WorkerPool::dispatch` returns `DispatchUsage` rather than `()`, and
@@ -427,6 +437,8 @@ for remote submissions, cancellable jobs and current run membership are
 **unstable** Rust APIs.
 
 `Executor::executor_name`, `Executor::uses_resource_budget`,
+`Executor::ended_cancelled` — which tells a cancellation from a fault, so the
+scheduler does not retry it —
 `LocalOverrideExecutor`, `LocalOverrideError`, and
 `StateDb::finalize_job_history_with_executors` are **unstable** Rust APIs.
 The routing adapter preserves per-job selection through workspace preparation,

@@ -18,6 +18,7 @@ use ox_core::job_graph::JobGraph;
 use ox_core::model::{JobId, OutputRef};
 use ox_core::resolver::ResolveRequest;
 
+use super::slurm_records::LiveJob;
 use super::{common, slurm_records, submit_lock};
 
 // ---------------------------------------------------------------------------
@@ -76,9 +77,13 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     // Jobs that have ended are not cancelled. When SLURM cannot say, the
     // attempt to cancel below decides.
-    if let Err(error) = slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
-        eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
-    }
+    let live = match slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
+        Ok(reconciled) => reconciled.live,
+        Err(error) => {
+            eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
+            HashMap::new()
+        }
+    };
 
     // Collect PIDs of running jobs before cancelling so we can send signals.
     let running_before = db.running_jobs_detail()?;
@@ -90,12 +95,21 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         let session_id = resolve_session_id(&db, args.session)?;
         db.cancellable_job_ids(args.rule.as_deref(), session_id.as_deref())?
     };
+    // One that SLURM has completed is not cancelled either. Its row still says
+    // `running` when an `ox` waits for it: that one has yet to ask SLURM, and
+    // writes the end (#85).
+    let (completed, selected): (Vec<String>, Vec<String>) = selected
+        .into_iter()
+        .partition(|id| live.get(id).is_some_and(LiveJob::completed_at_slurm));
+    for id in &completed {
+        eprintln!("{id}: SLURM has completed it, so it is not cancelled");
+    }
     // A queued remote driver must be stopped before local rows are cancelled.
     // A failed stop leaves those rows retryable. One Ray driver owns the DAG,
     // so selecting any member also cancels its active siblings.
     let selected = super::ray_remote::stop_selected(&db, selected)?;
     let slurm = slurm_records::cancel(&db, &selected, || slurm_records::file_token(&args.file))?;
-    let slurm_cancelled = slurm.count;
+    let slurm_cancelled = slurm.jobs.len();
     // A job SLURM was not asked to cancel keeps its row: it is still running
     // there, and its submission ID is the only way back to it.
     let stranded: std::collections::HashSet<&str> = slurm
@@ -108,23 +122,43 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         .into_iter()
         .filter(|id| !stranded.contains(id.as_str()))
         .collect();
-    let cancelled_ids = db.cancel_job_ids(&selected)?;
+    let cancelled_ids = db.cancel_and_hold(&selected)?;
     // The history row of each SLURM job goes in now, while its `jobs` row is
     // still this run's: a later run that submits the job again takes that row
     // over, and the hours of the cancelled attempt belong to this one.
     slurm_records::record_cancelled(&db, &cancelled_ids)?;
-    slurm_records::close_runs(&db)?;
+    slurm_records::close_runs(&db, None)?;
 
     // Send SIGTERM to processes that were running (not just pending).
+    //
+    // Never for a job SLURM runs: the signal would stop the whole `ox` run
+    // instead of the one job the command named. When SLURM has the job,
+    // `scancel` took it back, and the `ox` waiting for it sees that in its next
+    // question to SLURM. When the job was still waiting to be submitted, that
+    // `ox` finds its row cancelled at its turn. Either way it ends that job
+    // alone (#85).
     let mut signalled = 0usize;
+    let mut signalled_ids: HashSet<&str> = HashSet::new();
     for detail in &running_before {
         if cancelled_ids.contains(&detail.id)
+            && !detail.for_slurm
+            && !slurm.jobs.contains_key(&detail.id)
             && let Some(pid) = find_job_pid(&db, &detail.id)?
         {
             send_sigterm(pid);
             signalled += 1;
+            signalled_ids.insert(detail.id.as_str());
         }
     }
+
+    // What was done to each job the command cancelled.
+    let done = |id: &str| -> String {
+        match (slurm.jobs.get(id), signalled_ids.contains(id)) {
+            (Some(submission), _) => format!("SLURM job {submission} cancelled"),
+            (None, true) => "running process signalled".into(),
+            (None, false) => "had not started".into(),
+        }
+    };
 
     if args.json {
         let json = serde_json::json!({
@@ -132,22 +166,32 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
             "signalled": signalled,
             "slurm_cancelled": slurm_cancelled,
             "job_ids": cancelled_ids,
+            // What was done to each job: the SLURM job cancelled by its
+            // number, the `ox` process signalled, or neither.
+            "jobs": cancelled_ids
+                .iter()
+                .map(|id| serde_json::json!({
+                    "job_id": id,
+                    "slurm_job_id": slurm.jobs.get(id),
+                    "signalled": signalled_ids.contains(id.as_str()),
+                }))
+                .collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else if cancelled_ids.is_empty() {
         println!("No running or pending jobs to cancel.");
     } else {
-        let slurm = match slurm_cancelled {
+        let cancelled_at_slurm = match slurm_cancelled {
             0 => String::new(),
             n => format!(", {n} SLURM job(s) cancelled"),
         };
         println!(
-            "Cancelled {} job(s) ({} running process(es) signalled{slurm}).",
+            "Cancelled {} job(s) ({} running process(es) signalled{cancelled_at_slurm}).",
             cancelled_ids.len(),
             signalled,
         );
         for id in &cancelled_ids {
-            println!("  {id}");
+            println!("  {id}: {}", done(id));
         }
     }
 

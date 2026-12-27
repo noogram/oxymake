@@ -9,10 +9,12 @@
 //!
 //! # Protocol as the scheduler drives it
 //!
-//! 1. When a job becomes ready, the scheduler calls [`JobClaim::claim`].
+//! 1. When a job is about to start — it is ready, and a slot and its
+//!    resources are free — the scheduler calls [`JobClaim::claim`].
 //!    [`ClaimOutcome::Won`] means this session owns the job and launches it.
 //!    [`ClaimOutcome::Lost`] means a peer session owns it: the job is **not**
-//!    launched here.
+//!    launched here. [`ClaimOutcome::Cancelled`] means the user cancelled it
+//!    while it waited: it ends cancelled, with what depends on it.
 //! 2. A lost job is polled with [`JobClaim::peer_state`] until the owner
 //!    records a terminal state, which the waiting session then *consumes* as
 //!    its own outcome — `Completed` promotes the downstream jobs as if the
@@ -34,8 +36,7 @@ use crate::model::JobId;
 pub enum ClaimOutcome {
     /// This session owns the job and must execute it. Claiming a job this
     /// session already owns is also `Won` (the claim is idempotent per
-    /// session), so a job deferred after a successful claim can be claimed
-    /// again on the next dispatch attempt.
+    /// session), so an attempt that failed is claimed again for the next one.
     Won,
     /// Another session owns the job (or has already terminalized it). The
     /// scheduler must not launch it and should wait for the owner's
@@ -44,6 +45,9 @@ pub enum ClaimOutcome {
         /// Identifier of the owning session, when the implementation knows it.
         owner: Option<String>,
     },
+    /// The user cancelled the job while it waited to start. No session runs
+    /// it: the scheduler ends it cancelled, with the jobs that depend on it.
+    Cancelled,
 }
 
 /// What the shared state records about a job owned by a peer session.

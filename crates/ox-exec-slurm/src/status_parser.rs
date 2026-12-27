@@ -43,6 +43,13 @@ pub fn slurm_state_to_job_status(state: &str) -> JobStatus {
     }
 }
 
+/// Whether the job was cancelled by someone's decision, which no retry may
+/// undo. SLURM also ends a job to give its node to another one: that decided
+/// nothing about the job itself, and it may run again.
+pub fn is_cancelled(state: &str) -> bool {
+    state_name(state) != "PREEMPTED" && slurm_state_to_job_status(state) == JobStatus::Cancelled
+}
+
 /// For a terminal SLURM state, returns the reason the job must be treated
 /// as failed regardless of the exit code sacct reports, or `None` when the
 /// state is a genuine success (`COMPLETED`).
@@ -102,6 +109,16 @@ mod tests {
     #[test]
     fn completed() {
         assert_eq!(slurm_state_to_job_status("COMPLETED"), JobStatus::Completed);
+    }
+
+    /// `scancel` decided that the job must not run; giving its node to
+    /// another job did not.
+    #[test]
+    fn a_preemption_is_not_a_cancellation() {
+        assert!(is_cancelled("CANCELLED by 1000"));
+        for state in ["PREEMPTED", "TIMEOUT", "NODE_FAIL", "COMPLETED"] {
+            assert!(!is_cancelled(state), "{state}");
+        }
     }
 
     #[test]

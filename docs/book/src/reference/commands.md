@@ -65,8 +65,11 @@ ox run --no-cache               # Ignore the cache, re-run everything
   command returns: see **Detached SLURM runs** below.
   A SLURM graph with an active rule declaring `executor = "local"` uses
   scheduler dispatch and waits for completion, including without `--follow`,
-  so such a run cannot be detached.
-  `--jobs` bounds cluster submissions too (default: 1); `ox` must stay alive.
+  so such a run cannot be detached. Its SLURM jobs are recorded as they are
+  submitted, so the same command takes over what an earlier one left with
+  SLURM rather than submitting it twice.
+  `--jobs` bounds cluster submissions too (default: 1); `ox` must stay alive
+  for the run to go on.
   Ray DAG runs reject active local overrides. Pruned or cached local jobs do
   not change dispatch. See [Executor override](format.md#executor-override).
 - `--ray-python PATH` -- Python executable on Ray hosts for the native DAG
@@ -168,7 +171,9 @@ asked for, since the jobs out there will write the same outputs. The error
 names those jobs and `ox clean --state-only --force`, which forgets them for a
 copy of the project that no longer belongs to that cluster. `ox run` with any
 other executor also refuses when SLURM *answers* that it still has a job of the
-graph. A job in flight that
+graph, and so does a SLURM run that would submit to another address than the
+one the job was given to, or in which the job's rule is `executor = "local"` by
+now. A job in flight that
 `--forcerun` selects, whose rule changed, whose input changed after it started,
 or that depends on a job which has to run again, stops the run before any
 submission, naming the job and `ox cancel <job>`.
@@ -190,14 +195,36 @@ a job that has not exited after the grace period (default 10 s,
 `OX_SHUTDOWN_GRACE_SECS` overrides; `0` escalates immediately) is killed with
 `SIGKILL`, so a child that traps or ignores `SIGTERM` cannot hold the run
 open. A second signal force-exits with `130`, cancelling this session's
-still-running rows on the way out. Either way no row of the interrupted
-session is left `running`, and rows owned by a *concurrent* session are never
+still-running rows on the way out. Either way no row of a job that ran on this
+host is left `running`, and rows owned by a *concurrent* session are never
 touched (ADR-012).
 
 A job failure without `--keep-going` is not an interruption: the run stops
 dispatching new jobs and lets the ones already running finish, then exits
 `1`. A Ctrl+C during that wait cancels them with the same bounded shutdown;
 the exit code stays `1`, since a job did fail.
+
+A SLURM job this run is waiting for is cancelled with `scancel` on the same
+path, and one that was waiting to be submitted is not submitted. The run then
+ends when SLURM says that these jobs have, which it asks at its usual pace: up
+to two minutes with the default `poll_interval`. When SLURM refuses the
+cancellation or does not answer, or when a second signal ends the run before
+SLURM has confirmed it, the job stays recorded as running and the run says so:
+`N job(s) may still be with SLURM`. `ox status` follows such a job
+and `ox cancel` tries again. That is what an interruption is: a choice. A
+connection lost, or an `ox` killed outright, is not — its SLURM jobs then stay
+with SLURM, recorded, for `ox status`, `ox cancel` and the same `ox run` to
+find. A job SLURM reports as cancelled, by `ox cancel` or by anyone else, ends
+as cancelled and is **not** tried again whatever the rule's `retries`; the
+run's other jobs go on and it exits `1`. A preempted job was cancelled by
+nobody: `retries` applies to it.
+
+Ctrl+C while a run hands its whole graph to SLURM stops it between two
+submissions and cancels nothing: the jobs SLURM has are recorded, the message
+says how many, and the same `ox run` submits the others. The `sbatch` under way
+does not receive the Ctrl+C, since it may be the only one to know the number of
+a job SLURM has just taken. A second Ctrl+C stops it too; the run then says so,
+and `squeue --me` tells whether SLURM has the job.
 
 **Remote follow (`--executor ray|slurm --follow`).** Polling stops with exit
 code `1` after **three consecutive rounds containing a poll error**. An entirely
@@ -229,7 +256,7 @@ these outcomes emit `run_follow_stopped` with reason `interrupted` or
 
 **Exit codes:**
 - `0` -- Success (all jobs succeeded or were cached)
-- `1` -- Runtime error or one or more jobs failed
+- `1` -- Runtime error, or one or more jobs failed or were cancelled
 - `2` -- Command-line usage error
 - `130` -- Interrupted by Ctrl+C / `SIGTERM`
 
@@ -328,9 +355,14 @@ ended is closed. `ox status` never writes a cache entry (ADR-022) — the next
 per unit: `job_id`, `rule`, `wildcards` (object), `outputs`, `state`
 (`pending`, `running`, `orphaned`, `completed`, `failed`, `skipped`,
 `cancelled` or `unknown`), `executor`, `endpoint`, `submission_id`, `node`,
-`started_at` and `ended_at` (Unix seconds), `exit_code`, and `cache_hit`. This is how a
-dashboard that reads OxyMake only through its commands learns which cluster and
-node ran each unit of a DAG split across several `ox run` invocations.
+`started_at` and `ended_at` (Unix seconds), `exit_code`, `cache_hit`, `attempt` (the
+last execution that started, for a rule that resumes after its time limit) and
+`slurm_state`. This is how a dashboard that reads OxyMake only through its
+commands learns which cluster and node ran each unit of a DAG split across
+several `ox run` invocations. `slurm_state` is SLURM's last answer for a job
+whose end is not recorded yet, as `squeue` and `sacct` name it: a final one,
+such as `COMPLETED`, means that the `ox` waiting for the job has still to
+record it.
 `endpoint` is the address the DAG was submitted to — the Ray dashboard, or
 `slurmrestd` when `--slurm-api` selected REST mode — or, for a local job, the
 host name; a SLURM submission through `sbatch` records none, so it is `null`.
@@ -465,8 +497,9 @@ the site counts in — threads on a site with simultaneous multithreading, cores
 elsewhere — and `billing_hours` is the site's own charging unit; a site's own
 accounting remains the reference. A figure the source does not report is
 `null`, never zero: that is the case for a job read only from `squeue` or
-through `slurmrestd`, and for the SLURM jobs of a mixed run, all of which
-count in `hours_unknown`. See
+through `slurmrestd`, which count in `hours_unknown`. The SLURM jobs of a
+mixed run are read from accounting like any other, and count there only when
+accounting reported nothing. See
 [SLURM integration](../concepts/slurm-integration.md#allocated-hours-in-run-history).
 
 Local cold launches on Linux and macOS record the child's `wait4` RSS in
@@ -658,8 +691,20 @@ ox cancel stats-alice       # Cancel a specific job
 `ox cancel` marks the jobs cancelled in `.oxymake/state.db` and sends
 `SIGTERM` to the owning `ox run`, which handles it on the same graceful path
 as Ctrl+C — including the bounded `SIGTERM` → `SIGKILL` escalation described
-under [`ox run`](#ox-run).
-It has no run selector: job/output selection and sibling-driver cancellation
+under [`ox run`](#ox-run). **A job SLURM holds gets no signal sent on its
+behalf**: `scancel` takes that job back by its number, whether or not the `ox`
+that submitted it is still running, and a signal would have stopped that whole
+run instead of the one job named. The `ox` waiting for it ends as a run with a
+cancelled job does — its other jobs go on, and it exits `1`.
+
+**A job that has not started will not start.** The run that would have started
+it, on this host or on SLURM, ends it as cancelled when its turn comes, with
+the jobs that depend on it; it goes on with the others and exits `1`. The next
+`ox run` that wants the job runs it. Started while the first run is still going,
+it lifts the cancellation for both: whichever comes to the job first runs it,
+once.
+
+`ox cancel` has no run selector: job/output selection and sibling-driver cancellation
 retain their existing meanings.
 
 `ox cancel` first asks SLURM which jobs have already ended and records those
@@ -667,12 +712,17 @@ ends; when SLURM cannot be read it warns and tries `scancel` anyway. It then
 cancels the jobs SLURM may still have with `scancel` **before** it marks any
 job cancelled locally, so a refused `scancel` fails the command and leaves
 `state.db` naming the jobs: a retry still finds them. A job that has already
-ended is not an error. Before any of this it takes the same lock as
+ended is not an error; one that SLURM has completed while the `ox` waiting for
+it has yet to ask is named and left to that `ox`. Before any of this it takes
+the same lock as
 `ox run --executor slurm`, waiting for a submission in progress to finish:
 a job submitted while `ox cancel` worked would otherwise be left with SLURM
 while its row said `cancelled`. The summary line adds
-`, N SLURM job(s) cancelled`, and `--json` adds `slurm_cancelled` beside
-`cancelled`, `signalled` and `job_ids`.
+`, N SLURM job(s) cancelled`, and names each job and what was done to it —
+`SLURM job 1234 cancelled`, `running process signalled`, or `had not started`.
+`--json` adds `slurm_cancelled` beside `cancelled`, `signalled` and `job_ids`,
+and a `jobs` array whose entries give `job_id`, `slurm_job_id` and
+`signalled`.
 
 Cancelling a job also cancels its downstream dependents, and SLURM itself
 cancels the dependents of a job that fails (`--kill-on-invalid-dep=yes`). A

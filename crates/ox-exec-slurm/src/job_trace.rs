@@ -75,6 +75,13 @@ impl JobTrace {
         log_path.parent().map(Self::new)
     }
 
+    /// Whether this is the directory of one job: its script is there. The
+    /// path of a log also leads to the directory every log of the project ends
+    /// in, which belongs to no job.
+    pub fn is_job_directory(&self) -> bool {
+        self.dir.join(SCRIPT).is_file()
+    }
+
     /// Write the job's script, with the identity of what it computes for a
     /// later run to compare. Returns the script's path.
     pub async fn write_script(
@@ -139,6 +146,19 @@ impl JobTrace {
             .read(STARTED)
             .ok_or(TraceMismatch::Unrecorded("inputs"))?;
         check(&inputs_of(job), &record).map_err(TraceMismatch::InputChanged)
+    }
+
+    /// Why this job does not compute what `job` does, `definition` being the
+    /// identity of `job`: its rule, or an input, has changed since. A job that
+    /// did not record them, or has not started, is taken for the same.
+    pub fn changed(&self, job: &ConcreteJob, definition: &str) -> Option<String> {
+        if self.definition().is_some_and(|own| own != definition) {
+            return Some("its rule has changed since it was submitted".into());
+        }
+        match self.check_inputs(job) {
+            Err(changed @ TraceMismatch::InputChanged(_)) => Some(changed.to_string()),
+            _ => None,
+        }
     }
 
     /// Check that the outputs of `job` are still those it left.

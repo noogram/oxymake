@@ -338,6 +338,8 @@ impl EffectiveCounts {
 /// An upstream job that still blocks a pending one, with its effective status.
 #[derive(Debug, Clone)]
 pub struct BlockingUpstream {
+    /// Job identifier.
+    pub id: String,
     /// Rule name of the blocking upstream job.
     pub rule_name: String,
     /// What that upstream job effectively is.
@@ -372,7 +374,7 @@ impl PendingJobView {
 /// Terminal history fills each missing job independently (ADR-012 read path).
 const RUN_JOBS: &str = "WITH run_jobs AS (
     SELECT id, rule_name, wildcards, status, started_at, completed_at, exit_code,
-           COALESCE(cached, 0) AS cached, session_id, executor_submission_id, run_id
+           COALESCE(cached, 0) AS cached, session_id, executor_submission_id, run_id, locked_by
     FROM jobs WHERE run_id = ?1
     UNION ALL
     SELECT h.job_id, h.rule_name, h.wildcards,
@@ -381,7 +383,7 @@ const RUN_JOBS: &str = "WITH run_jobs AS (
                                   ELSE 'unknown' END),
            h.started_at, h.completed_at, h.exit_code,
            CASE WHEN h.status IS NULL THEN NULL ELSE h.cached END,
-           NULL, CASE WHEN h.status IS NULL THEN NULL ELSE h.submission_id END, h.run_id
+           NULL, CASE WHEN h.status IS NULL THEN NULL ELSE h.submission_id END, h.run_id, NULL
     FROM job_history h
     WHERE h.run_id = ?1 AND NOT EXISTS (
         SELECT 1 FROM jobs live WHERE live.id = h.job_id AND live.run_id = ?1)
@@ -442,9 +444,15 @@ impl UnitPlace {
         let history_executor: Option<String> = row.get(4)?;
         let history_host: Option<String> = row.get(5)?;
         let output_hashes: Option<String> = row.get(7)?;
-        let executor = dag_executor.or(history_executor);
-        let endpoint = dag_address
-            .or_else(|| history_host.filter(|_| executor.as_deref().is_none_or(|e| e == "local")));
+        // What the job's own history says comes first: a mixed run records a
+        // submission for the whole run, and the rule that ran on the
+        // submitting host is not a SLURM job of it (#85).
+        let executor = history_executor.or(dag_executor);
+        let endpoint = match executor.as_deref() {
+            Some("local") => history_host,
+            Some(_) => dag_address,
+            None => dag_address.or(history_host),
+        };
         let outputs = output_hashes
             .and_then(|json| {
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json).ok()
@@ -532,7 +540,13 @@ impl StateDb {
     ) -> Result<Vec<UnitView>, StateError> {
         let mut stmt = self.conn().prepare(&format!(
             "{RUN_JOBS}
-             SELECT j.id, d.executor, d.dashboard_address, j.executor_submission_id,
+             SELECT j.id,
+                    -- A session claims a job for SLURM under another name than
+                    -- its own (see the `claim` module): this one it runs.
+                    CASE WHEN d.executor = 'slurm' AND j.locked_by = j.session_id
+                              AND j.executor_submission_id IS NULL
+                         THEN 'local' ELSE d.executor END,
+                    d.dashboard_address, j.executor_submission_id,
                     h.executor, h.hostname, h.node, h.output_hashes, j.cached
              FROM run_jobs j
              LEFT JOIN dag_submissions d ON d.run_id = j.run_id
@@ -614,6 +628,7 @@ impl StateDb {
                 waiting_for: blockers
                     .into_iter()
                     .map(|b| BlockingUpstream {
+                        id: b.id,
                         rule_name: b.rule_name,
                         effective: b.effective,
                     })
@@ -756,6 +771,38 @@ mod tests {
             assert_eq!(unit.view.exit_code, exit);
             assert_eq!(unit.cache_hit, Some(false));
         }
+    }
+
+    /// A run that submits to SLURM and has jobs of its own host says which is
+    /// which before any of them has ended (#85).
+    #[test]
+    fn a_unit_of_a_mixed_run_names_what_runs_it() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = StateDb::open(tmp.path()).unwrap();
+        let api = "http://slurm:6820";
+        db.begin_run("run-1", None, 3, None).unwrap();
+        db.record_dag_submission("run-1", "slurm", Some(api), 3)
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO sessions (id, pid, hostname, started_at, heartbeat_at, status)
+            VALUES ('s', 1, 'h', 1, 1, 'active');
+            INSERT INTO jobs (id, rule_name, run_id, status, session_id, locked_by,
+                              executor_submission_id)
+            VALUES ('here', 'r', 'run-1', 'running', 's', 's', NULL),
+                   ('there', 'r', 'run-1', 'running', 's', 'slurm', NULL),
+                   ('followed', 'r', 'run-1', 'running', 's', 's', '41');",
+            )
+            .unwrap();
+        let units = db.unit_views("run-1", NOW, LEASE).unwrap();
+        let place = |id: &str| {
+            let unit = units.iter().find(|unit| unit.view.id == id).unwrap();
+            (unit.executor.as_deref(), unit.endpoint.as_deref())
+        };
+        assert_eq!(place("here"), (Some("local"), None));
+        assert_eq!(place("there"), (Some("slurm"), Some(api)));
+        // `--follow` claims under its own name the jobs it submitted.
+        assert_eq!(place("followed"), (Some("slurm"), Some(api)));
     }
 
     #[test]

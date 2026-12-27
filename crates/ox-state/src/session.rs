@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
+use crate::claim::WITH_SLURM;
 use crate::db::StateDb;
 use crate::error::StateError;
 
@@ -278,17 +279,22 @@ impl StateDb {
 /// The statements of [`StateDb::reclaim_stale_jobs_if_stale`], to be run
 /// inside a transaction the caller owns (`BEGIN IMMEDIATE`, so that the
 /// heartbeat read by the guards cannot move until the caller commits).
+///
+/// A job SLURM may still have goes on saying so: its session is dead, the job
+/// is not (#85).
 pub(crate) fn reclaim_jobs_unless_live_in(
     conn: &rusqlite::Connection,
     session_id: &str,
     cutoff: u64,
 ) -> Result<usize, StateError> {
     let reclaimed = conn.execute(
-        "UPDATE jobs SET status = 'pending', session_id = NULL, locked_by = NULL,
-                         started_at = NULL
-         WHERE session_id = ?1 AND status = 'running'
-           AND NOT EXISTS (SELECT 1 FROM sessions
-                           WHERE id = ?1 AND status = 'active' AND heartbeat_at > ?2)",
+        &format!(
+            "UPDATE jobs SET status = 'pending', session_id = NULL, started_at = NULL,
+                             locked_by = CASE WHEN {WITH_SLURM} THEN locked_by END
+             WHERE session_id = ?1 AND status = 'running'
+               AND NOT EXISTS (SELECT 1 FROM sessions
+                               WHERE id = ?1 AND status = 'active' AND heartbeat_at > ?2)"
+        ),
         rusqlite::params![session_id, cutoff],
     )?;
     // Only an `active` session is flipped: a session that already
