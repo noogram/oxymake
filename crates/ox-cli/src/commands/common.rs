@@ -107,8 +107,9 @@ pub fn parse_override(argument: &str) -> std::result::Result<String, String> {
 /// Apply `--set KEY=VALUE` overrides to a resolver [`Config`].
 ///
 /// Each override is expected in `KEY=VALUE` form.  A comma-separated value
-/// (e.g. `samples=A,B,C`) is inserted as a list; a plain value is inserted as
-/// a scalar *and* replaces the corresponding list entry if one exists.
+/// (e.g. `samples=A,B,C`) is inserted as a list, and replaces the scalar as it
+/// is written if one exists; a plain value is inserted as a scalar *and*
+/// replaces the corresponding list entry if one exists.
 pub fn apply_overrides(config: &mut Config, overrides: &[String]) {
     for entry in overrides {
         if let Some((key, value)) = entry.split_once('=') {
@@ -118,6 +119,9 @@ pub fn apply_overrides(config: &mut Config, overrides: &[String]) {
             if value.contains(',') {
                 // Comma-separated → list override.
                 let items: Vec<String> = value.split(',').map(|s| s.trim().to_string()).collect();
+                if let Some(scalar) = config.scalars.get_mut(&key) {
+                    *scalar = value.to_string();
+                }
                 config.lists.insert(key, items);
             } else {
                 // Scalar override.
@@ -326,6 +330,16 @@ shell = "echo generated > {output}"
             .insert("sample".into(), vec!["A".into(), "B".into()]);
         apply_overrides(&mut config, &["sample=X,Y,Z".into()]);
         assert_eq!(config.lists["sample"], vec!["X", "Y", "Z"]);
+    }
+
+    /// The rules read `{config.gpus}` in the scalars: left there, the file's
+    /// value would win over the command line's without a word.
+    #[test]
+    fn apply_overrides_keeps_the_commas_of_a_scalar() {
+        let mut config = Config::default();
+        config.scalars.insert("gpus".into(), "0".into());
+        apply_overrides(&mut config, &["gpus=0,1".into()]);
+        assert_eq!(config.scalars["gpus"], "0,1");
     }
 
     #[test]

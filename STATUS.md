@@ -121,6 +121,8 @@ selector.
 - `ox run --ray-allow-pending` opts out of Ray's live-node capacity check;
   it does not disable resource validation. Ray custom names reject surrounding
   whitespace and collisions with built-in names or reserved prefixes.
+- `ox plan --set KEY=VALUE` and `ox plan --profile NAME` give the plan the
+  configuration `ox run` would resolve with the same options.
 
 - **All other subcommands**: `dag`, `snapshot`, `gate`, `serve`,
   `subscribe`, `top`, `dashboard`, `test`, `check-consistency`,

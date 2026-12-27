@@ -43,9 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path, and `ox run --set sample=c` built the samples of the file and
   exited 0. A target written with `{config.X}` had the same defect, and so had
   a resource: with `mem = "{config.mem}"`, `--set mem=8G` changed the command
-  and not what the job asked for (#96).
-- **A `--set` argument without `=` is refused.** It used to be ignored (#96).
-
+  and not what the job asked for. `--set cache_validation=…` had no effect
+  (#96).
+- **A `--set` argument without `=` is refused, and one with a comma reaches a
+  key that holds a single value.** Both used to be ignored: with `gpus = "0"`
+  in the file, `--set gpus=0,1` ran the commands with `0` (#96).
 - **`--executor ray` applies `environment`, `shell`, `timeout` and
   `retries`.** They used to do nothing, without a word, while the result
   entered the cache under a key naming them. Now: the command is the one the
