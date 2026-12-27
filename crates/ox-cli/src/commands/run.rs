@@ -32,7 +32,7 @@ use ox_core::traits::cache::{CacheCheck, OutputHashes};
 use ox_core::traits::executor::{ExecContext, Executor, JobResult};
 use ox_exec_local::executor::LocalExecutor;
 use ox_exec_ray::{RayConfig, RayExecutor};
-use ox_exec_slurm::{SlurmConfig, SlurmExecutor, SubmissionContext};
+use ox_exec_slurm::{SlurmConfig, SlurmExecutor};
 use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
 
@@ -2427,7 +2427,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // The whole DAG goes to SLURM or Ray, which run it without the scheduler.
     let slurm_dag = args.executor == "slurm" && !mixed_slurm;
     let remote_dag = args.executor == "ray" || slurm_dag;
-    if !slurm_dag && !live.is_empty() {
+    // A SLURM run takes over what an earlier one left, mixed or not: the
+    // refusals of `keep_live_jobs` above are what guard it. A run with
+    // another executor cannot reach those jobs at all, and still refuses.
+    if args.executor != "slurm" && !live.is_empty() {
         let mut ids: Vec<&str> = live.keys().map(|id| id.as_str()).collect();
         ids.sort_unstable();
         bail!(
@@ -2448,7 +2451,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         eprintln!(
             "Notice: this run contains a local override and uses scheduler dispatch instead of DAG submission. \
              --jobs={} bounds concurrent jobs, including cluster submissions (default: 1). \
-             The ox process must stay alive until the run completes.",
+             The ox process must stay alive until the run completes; if it dies, its SLURM jobs stay \
+             and the same command takes them over.",
             args.jobs
         );
     }
@@ -2610,8 +2614,11 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             &metadata,
         )?;
         // Before the jobs: those SLURM still has move to this run, and must
-        // not be without the executor that has them.
-        if slurm_dag {
+        // not be without the executor that has them. A mixed run records the
+        // same row: without it the numbers its jobs are given join to nothing
+        // and stay invisible to `ox status`, `ox cancel` and the next run
+        // (#85).
+        if slurm_dag || mixed_slurm {
             let address = args
                 .slurm_api
                 .as_deref()
@@ -2653,7 +2660,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             if remote_dag {
                 db.reset_rows_for_submission(&to_run, lease_secs)
             } else {
-                db.forget_submissions(&to_run)
+                db.forget_submissions(&to_run, lease_secs)
             }
         });
         if let Err(e) = reset {
@@ -2739,6 +2746,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // CPU time and node, likewise only where the executor measured them.
     let job_cpu_times_ms: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let job_nodes: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    // What SLURM said each job's allocation used, as the executor read it with
+    // the job's end. Written into job history below, once its rows exist.
+    let slurm_usage: slurm_records::Usage = Default::default();
 
     // Set once the first shutdown signal is seen, so the post-scheduler
     // finalisation knows this run was interrupted rather than merely finished
@@ -3125,13 +3135,39 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 })?;
 
                 if mixed_slurm {
+                    // Each job reaches state.db as soon as `sbatch` answers,
+                    // through the same record a detached run writes, and a
+                    // job an earlier run left with SLURM is waited for
+                    // instead of submitted again (#85).
+                    executor
+                        .set_submission_context(
+                            slurm_records::submission_context(
+                                &state_db_path,
+                                &oxymake_dir,
+                                &job_graph,
+                                &live,
+                                &scheduler_config.skip_jobs,
+                                true,
+                                &slurm_usage,
+                            )
+                            .map_err(|e| {
+                                ox_core::error::OxError::Exec(
+                                    ox_core::error::ExecError::Executor {
+                                        message: format!("{e:#}"),
+                                    },
+                                )
+                            })?,
+                        )
+                        .await;
                     let executor = ox_core::traits::local_override::LocalOverrideExecutor::new(
                         executor,
                         local_executor(&args, &event_bus),
                         &job_graph,
                     );
                     // The scheduler submits as it goes and lives as long as
-                    // the run: holding the lock would block every other `ox`.
+                    // the run: holding the lock for all of it would block
+                    // every other `ox`. Each submission takes it for the
+                    // moment between `sbatch` and the record, and no longer.
                     drop(submit_lock.take());
                     scheduler::run_scheduler_with_claims(
                         &job_graph,
@@ -3163,48 +3199,26 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             message,
                         })
                     };
-                    let recorder = ox_state::db::StateDb::open(&state_db_path)
-                        .map(std::sync::Mutex::new)
-                        .map_err(|e| failed(format!("state database unavailable: {e}")))?;
-                    let accepted = Arc::clone(&slurm_accepted);
-                    executor
-                        .set_submission_context(SubmissionContext {
-                            in_flight: live
-                                .iter()
-                                .map(|(id, job)| (id.clone(), job.slurm_job_id.clone()))
-                                .collect(),
-                            definitions: job_graph
-                                .job_ids()
-                                .into_iter()
-                                .filter(|id| !scheduler_config.skip_jobs.contains(*id))
-                                .filter_map(|id| job_graph.get_job(id))
-                                .map(|job| (job.id.clone(), job_definition(job)))
-                                .collect(),
-                            on_submitted: Some(Box::new(move |jobs| {
-                                let db = recorder.lock().map_err(|e| e.to_string())?;
-                                // One `sbatch` is one record: every task of an
-                                // array reaches state.db or none does.
-                                db.record_submissions(
-                                    &jobs
-                                        .iter()
-                                        .map(|job| {
-                                            (
-                                                job.job_id.to_string(),
-                                                job.slurm_job_id.to_string(),
-                                                job.log_path.to_string_lossy().into_owned(),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )
-                                .map_err(|e| e.to_string())?;
-                                // Counted only now: a job state.db does not
-                                // hold cannot be run again or cancelled, and
-                                // the message below tells the user which it is.
-                                accepted.fetch_add(jobs.len(), std::sync::atomic::Ordering::SeqCst);
-                                Ok(())
-                            })),
-                        })
-                        .await;
+                    let mut context = slurm_records::submission_context(
+                        &state_db_path,
+                        &oxymake_dir,
+                        &job_graph,
+                        &live,
+                        &scheduler_config.skip_jobs,
+                        false,
+                        &slurm_usage,
+                    )
+                    .map_err(|e| failed(format!("{e:#}")))?;
+                    // Jobs are counted as they are recorded: one state.db
+                    // does not hold can neither be run again nor cancelled,
+                    // and the message below tells the user which it is.
+                    context.records = context.records.map(|records| {
+                        Arc::new(slurm_records::Counted::new(
+                            records,
+                            Arc::clone(&slurm_accepted),
+                        )) as Arc<dyn ox_exec_slurm::JobRecords>
+                    });
+                    executor.set_submission_context(context).await;
 
                     // DAG-level submission: submit uncached jobs via sbatch
                     // with --dependency=afterok chains for the DAG edges.
@@ -3580,6 +3594,17 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             &job_cpu_times_ms.blocking_lock(),
             &job_nodes.blocking_lock(),
         );
+        // The allocation of each SLURM job this run waited for, from the same
+        // accounting its end was read from (#85). After the rows above: it
+        // completes them, and would otherwise find none.
+        slurm_records::record_usage(db, &run_id, &slurm_usage);
+        // A run whose `ox` died keeps rows until a later run takes them over.
+        // This run just did, so that one has nothing left of its own and must
+        // not stay open: only a command that reads SLURM closes it, and a
+        // mixed run is one (#85).
+        if mixed_slurm {
+            let _ = slurm_records::close_runs(db);
+        }
 
         // A stopped follow did not complete, even without a signal. Close it
         // as interrupted; completed sessions also preserve prior interruption.
@@ -3722,6 +3747,14 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             // conventional signal exit code instead of success.
             if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
                 std::process::exit(130);
+            }
+            // A SLURM job `ox cancel` ended did not run, and neither did
+            // what depends on it: the run is no more a success than one with
+            // a failed job. Only for a mixed run -- a local cancellation
+            // reaches the process as a signal and exits 130 just above, and a
+            // detached run has no scheduler result to read (#85).
+            if mixed_slurm && sched_result.cancelled > 0 {
+                std::process::exit(1);
             }
             Ok(())
         }

@@ -110,9 +110,50 @@ pub struct Submission {
     pub log_path: PathBuf,
 }
 
+/// Where an earlier run left a job: what SLURM numbered it, and the directory
+/// it writes its log, its record and its end in.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub slurm_job_id: SubmissionId,
+    /// The job's own directory, as the recorded log path names it. Absent
+    /// when no log was recorded with the number.
+    pub work_dir: Option<PathBuf>,
+}
+
+/// The record of the jobs of a run, as the caller keeps it.
+///
+/// A job submitted to SLURM outlives the `ox` process that submitted it — a
+/// lost ssh session is enough — so the number `sbatch` answers has to be kept
+/// before anything else happens, and the run that follows has to find it
+/// there instead of submitting the job a second time (#85).
+pub trait JobRecords: Send + Sync {
+    /// Taken before `sbatch` and dropped once the submission is recorded.
+    /// Between the two no other `ox` may read the record as if nothing had
+    /// been submitted. Dropping the returned value releases it.
+    fn lock(&self) -> Result<Box<dyn Send>, String>;
+
+    /// What the record holds for `job`, read under that lock: a job an
+    /// earlier run left with SLURM is waited for, not submitted again.
+    fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String>;
+
+    /// Record what SLURM accepted, before the lock is released. An error
+    /// stops the submission: the caller cancels the job it names.
+    fn record(&self, submissions: &[Submission]) -> Result<(), String>;
+
+    /// Say where the job's log is now that its directory is gone.
+    fn relocate(&self, job: &JobId, log_path: &std::path::Path) -> Result<(), String>;
+
+    /// What SLURM says the job's allocation used, as read with its end: the
+    /// hours of a job this process waited for come from that same answer,
+    /// and are unknown only when accounting did not give them.
+    fn used(&self, _job: &JobId, _record: &slurm_cli::SacctRecord) {}
+}
+
 /// What [`SlurmExecutor::submit_dag`] needs to know beyond the graph and the
-/// jobs to skip.
-#[derive(Default)]
+/// jobs to skip. [`SlurmExecutor::execute`] reads the same context, because a
+/// run the scheduler drives submits one job at a time and records it the same
+/// way.
+#[derive(Default, Clone)]
 pub struct SubmissionContext {
     /// Jobs of an earlier run that are still queued or running, with their
     /// SLURM IDs. They are not submitted again; jobs that need them depend
@@ -121,11 +162,10 @@ pub struct SubmissionContext {
     /// Identity of what each job computes, kept in the job's directory for a
     /// later run to compare.
     pub definitions: HashMap<JobId, String>,
-    /// Records each job as soon as SLURM accepts it and before the next one,
-    /// so that a submission cut short does not lose the jobs SLURM already
-    /// has. An error stops the submission.
-    #[allow(clippy::type_complexity)]
-    pub on_submitted: Option<Box<dyn Fn(&[Submission]) -> Result<(), String> + Send + Sync>>,
+    /// Where each job is recorded as soon as SLURM accepts it and before the
+    /// next one, so that a submission cut short does not lose the jobs SLURM
+    /// already has.
+    pub records: Option<Arc<dyn JobRecords>>,
 }
 
 impl std::fmt::Debug for SubmissionContext {
@@ -133,7 +173,7 @@ impl std::fmt::Debug for SubmissionContext {
         f.debug_struct("SubmissionContext")
             .field("in_flight", &self.in_flight)
             .field("definitions", &self.definitions.len())
-            .field("on_submitted", &self.on_submitted.is_some())
+            .field("records", &self.records.is_some())
             .finish()
     }
 }
@@ -208,14 +248,49 @@ enum Absent<T> {
 /// it lost — `sacct` knows every job of the day — while `slurmrestd` keeps
 /// waiting, because it may not show a job it has just accepted.
 ///
-/// This is never a task of an array: a run that waits for its jobs submits
-/// them one by one.
+/// A run that submits its jobs one by one never waits for a task of an
+/// array, but one that adopts what an earlier run left may: a detached run
+/// submits a sweep as an array, and a local rule can be active again by the
+/// time the next run takes those tasks over. SLURM keeps no record of a task
+/// cancelled before it started, so [`never_ran`] settles that case.
 fn absent_outcome<T>(end: Option<T>, cli: bool) -> Absent<T> {
     match (end, cli) {
         (Some(end), _) => Absent::Ended(end),
         (None, true) => Absent::Lost,
         (None, false) => Absent::Waiting,
     }
+}
+
+/// Whether a job SLURM has no answer for never ran.
+///
+/// A task of an array whose log SLURM never opened did not run: what it
+/// waited for failed, or it was cancelled before it started. SLURM keeps no
+/// record of either, and a task that did run is judged like any other job —
+/// even one whose environment could not be prepared and that recorded
+/// nothing itself (#75).
+pub fn never_ran(slurm_job_id: &SubmissionId, has_log: bool) -> bool {
+    slurm_job_id.task().is_some() && !has_log
+}
+
+/// What to say when a job SLURM accepted could not be recorded.
+///
+/// A number `state.db` does not hold can neither be cancelled nor adopted,
+/// so the job is taken back at once and the message names it. When the
+/// cancellation could not be made either, the message says so and leaves the
+/// `scancel` to the operator: what `ox` records must be what happened.
+fn unrecorded_job(
+    job_id: &JobId,
+    submitted: &SubmissionId,
+    failure: &str,
+    cancelled: Result<(), SlurmError>,
+) -> SlurmError {
+    let taken_back = match cancelled {
+        Ok(()) => format!("it has been cancelled ('scancel {submitted}')"),
+        Err(e) => format!("cancelling it failed too ({e}); cancel it with 'scancel {submitted}'"),
+    };
+    SlurmError::SubmitFailed(format!(
+        "SLURM accepted {job_id} as job {submitted}, which could not be recorded: {failure}; {taken_back}"
+    ))
 }
 
 /// What to say when SLURM accepted a submission that could not be recorded.
@@ -320,6 +395,22 @@ pub struct SlurmExecutor {
     rest_client: Option<SlurmRestClient>,
     /// One question per round for every job in flight.
     round: Mutex<Round>,
+    /// One submission at a time in this process. The lock a record is taken
+    /// under belongs to the operating system, so a second `execute` waiting
+    /// for it would block a runtime thread while the holder awaits `sbatch`.
+    submitting: Mutex<()>,
+    /// The directory of a job this run adopted rather than submitted: the
+    /// one the earlier run gave it, which holds its log and its end.
+    adopted: Mutex<HashMap<String, PathBuf>>,
+    /// Jobs this process has already submitted or adopted. A retry asks for
+    /// the same job again while its row still holds the number of the
+    /// attempt that failed: only the first attempt may adopt it, or the
+    /// retry would wait for a job that has already ended (#85).
+    attempted: Mutex<HashSet<String>>,
+    /// Jobs SLURM ended by a cancellation. A cancellation is a decision,
+    /// not a fault, so the scheduler does not retry them (#85). Read
+    /// without awaiting, from [`Executor::ended_cancelled`].
+    cancelled: std::sync::Mutex<HashSet<String>>,
 }
 
 /// Resolve a JWT token for slurmrestd authentication.
@@ -474,6 +565,10 @@ impl SlurmExecutor {
             submission: Mutex::new(SubmissionContext::default()),
             rest_client,
             round: Mutex::new(Round::default()),
+            submitting: Mutex::new(()),
+            adopted: Mutex::new(HashMap::new()),
+            attempted: Mutex::new(HashSet::new()),
+            cancelled: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -520,10 +615,23 @@ impl SlurmExecutor {
             .collect())
     }
 
-    /// Set the context of the next DAG submission. Call this before
-    /// `submit_dag()`.
+    /// Set the context of the next submission, whichever path makes it.
+    /// Call this before `submit_dag()`, or before the scheduler dispatches
+    /// the first job of a run it drives.
     pub async fn set_submission_context(&self, context: SubmissionContext) {
         *self.submission.lock().await = context;
+    }
+
+    /// Where the jobs of this run are recorded, when the caller keeps a
+    /// record at all.
+    async fn records(&self) -> Option<Arc<dyn JobRecords>> {
+        self.submission.lock().await.records.clone()
+    }
+
+    /// Identity of what `job` computes, written beside its script so a later
+    /// run can tell whether its rule has changed.
+    async fn definition_of(&self, job: &JobId) -> Option<String> {
+        self.submission.lock().await.definitions.get(job).cloned()
     }
 
     /// Cancel jobs by SLURM ID. Jobs that have already ended are not an error.
@@ -553,6 +661,112 @@ impl SlurmExecutor {
     /// Get the list of excluded nodes (for reporting at workflow end).
     pub async fn excluded_nodes(&self) -> Vec<String> {
         self.excluded_nodes.lock().await.iter().cloned().collect()
+    }
+
+    /// Tell the record what SLURM said the job's allocation used.
+    async fn used(&self, job_id: &JobId, record: &slurm_cli::SacctRecord) {
+        if let Some(records) = self.records().await {
+            records.used(job_id, record);
+        }
+    }
+
+    /// Keep a cancellation apart from a fault, so the scheduler does not
+    /// retry it. A time limit, a lost node and memory stay failures.
+    fn note_cancellation(&self, job_id: &JobId, state: &str) {
+        if status_parser::slurm_state_to_job_status(state) == JobStatus::Cancelled
+            && let Ok(mut cancelled) = self.cancelled.lock()
+        {
+            cancelled.insert(job_id.to_string());
+        }
+    }
+
+    /// Submit one job and return what SLURM numbered it.
+    async fn submit(
+        &self,
+        job: &ConcreteJob,
+        script_path: &std::path::Path,
+        ctx: &ExecContext,
+    ) -> Result<SubmissionId, SlurmError> {
+        let slurm_job_id = if let Some(ref client) = self.rest_client {
+            let script_content = tokio::fs::read_to_string(script_path).await?;
+            let work_dir = script_path.parent().unwrap_or(script_path);
+            let log_path = work_dir.join(job_script::log_name("%j"));
+            let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
+            let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
+                script: &script_content,
+                job_name: &format!("ox_{}_{}", job.rule, job.id),
+                config: &self.config,
+                log_path: &log_path.display().to_string(),
+                excluded_nodes: &excluded,
+                working_dir: &ctx.project_dir.display().to_string(),
+                env_vars: &std::collections::HashMap::new(),
+                options: &job_script::options(job, &self.config)?,
+            });
+            SubmissionId::of_job(client.submit_job(&request).await?)
+        } else {
+            slurm_cli::sbatch(script_path).await?
+        };
+        self.emit_message(format!("Submitted {} as SLURM job {slurm_job_id}", job.id));
+        Ok(slurm_job_id)
+    }
+
+    /// The same, for a run that keeps a record of its jobs: it adopts the job
+    /// an earlier run left with SLURM, and records its own submission before
+    /// anything else may read that record.
+    ///
+    /// The record is locked from before `sbatch` until the number is in it.
+    /// A number that could not be recorded is cancelled at once: no later
+    /// command could reach that job, and the next run would submit it again.
+    async fn submit_recorded(
+        &self,
+        job: &ConcreteJob,
+        script_path: &std::path::Path,
+        ctx: &ExecContext,
+        records: &Arc<dyn JobRecords>,
+    ) -> Result<(SubmissionId, PathBuf), SlurmError> {
+        let failed = |message: String| SlurmError::SubmitFailed(message);
+        // One at a time in this process, because the lock below is held by
+        // the operating system and a second waiter would block a runtime
+        // thread while this one awaits `sbatch`.
+        let _one_at_a_time = self.submitting.lock().await;
+        let taking = Arc::clone(records);
+        let locked = tokio::task::spawn_blocking(move || taking.lock())
+            .await
+            .map_err(|e| failed(format!("could not take the submission lock: {e}")))?
+            .map_err(failed)?;
+
+        let first_attempt = self.attempted.lock().await.insert(job.id.to_string());
+        if first_attempt && let Some(recorded) = records.recorded(&job.id).map_err(failed)? {
+            let work_dir = recorded
+                .work_dir
+                .unwrap_or_else(|| script_path.parent().unwrap_or(script_path).to_path_buf());
+            drop(locked);
+            self.adopted
+                .lock()
+                .await
+                .insert(job.id.to_string(), work_dir.clone());
+            self.emit_message(format!(
+                "{} is SLURM job {} from an earlier run — waiting for it instead of submitting it",
+                job.id, recorded.slurm_job_id
+            ));
+            return Ok((recorded.slurm_job_id, work_dir));
+        }
+
+        let work_dir = script_path.parent().unwrap_or(script_path).to_path_buf();
+        let slurm_job_id = self.submit(job, script_path, ctx).await?;
+        let submission = Submission {
+            job_id: job.id.clone(),
+            slurm_job_id: slurm_job_id.clone(),
+            log_path: work_dir.join(job_script::log_name(&slurm_job_id)),
+        };
+        if let Err(failure) = records.record(std::slice::from_ref(&submission)) {
+            let cancelled = self
+                .cancel_slurm_jobs(std::slice::from_ref(&slurm_job_id))
+                .await;
+            return Err(unrecorded_job(&job.id, &slurm_job_id, &failure, cancelled));
+        }
+        drop(locked);
+        Ok((slurm_job_id, work_dir))
     }
 }
 
@@ -648,6 +862,13 @@ impl Executor for SlurmExecutor {
         self.config.max_submit
     }
 
+    fn ended_cancelled(&self, job_id: &JobId) -> bool {
+        self.cancelled
+            .lock()
+            .map(|cancelled| cancelled.contains(job_id.as_str()))
+            .unwrap_or(false)
+    }
+
     async fn prepare_workspace(
         &self,
         job: &ConcreteJob,
@@ -662,8 +883,11 @@ impl Executor for SlurmExecutor {
         let script_content =
             job_script::generate(job, &self.config, &run_staging, &excluded, &ctx.project_dir)?;
 
+        // The definition goes in with the script: `ox cancel`, `ox status`
+        // and the next `ox run` compare it before they take the job over.
+        let definition = self.definition_of(&job.id).await;
         let script_path = JobTrace::new(&job_staging)
-            .write_script(&script_content, None)
+            .write_script(&script_content, definition.as_deref())
             .await?;
 
         Ok(Workspace::with_state(
@@ -683,26 +907,20 @@ impl Executor for SlurmExecutor {
     ) -> Result<JobResult, Self::Error> {
         let script_path = workspace.work_dir.join("job.sh");
 
-        // Submit the job (REST or CLI).
-        let slurm_job_id = if let Some(ref client) = self.rest_client {
-            let script_content = tokio::fs::read_to_string(&script_path).await?;
-            let log_path = workspace.work_dir.join(job_script::log_name("%j"));
-            let excluded: Vec<String> = self.excluded_nodes.lock().await.iter().cloned().collect();
-            let request = slurm_rest::build_submit_request(&slurm_rest::SubmitParams {
-                script: &script_content,
-                job_name: &format!("ox_{}_{}", job.rule, job.id),
-                config: &self.config,
-                log_path: &log_path.display().to_string(),
-                excluded_nodes: &excluded,
-                working_dir: &ctx.project_dir.display().to_string(),
-                env_vars: &std::collections::HashMap::new(),
-                options: &job_script::options(job, &self.config)?,
-            });
-            SubmissionId::of_job(client.submit_job(&request).await?)
-        } else {
-            slurm_cli::sbatch(&script_path).await?
+        // The number, and the directory the job writes in: its own, or the
+        // one of the earlier run this one takes the job over from.
+        let (slurm_job_id, work_dir) = match self.records().await {
+            Some(records) => {
+                self.submit_recorded(job, &script_path, ctx, &records)
+                    .await?
+            }
+            // Without a record there is nothing to adopt and nothing to keep
+            // the number in: a submission by `submit_dag` records its own.
+            None => (
+                self.submit(job, &script_path, ctx).await?,
+                workspace.work_dir.clone(),
+            ),
         };
-        self.emit_message(format!("Submitted {} as SLURM job {slurm_job_id}", job.id));
 
         // Track the job.
         {
@@ -734,6 +952,8 @@ impl Executor for SlurmExecutor {
                             record.node
                         ));
                     }
+                    self.note_cancellation(&job.id, &record.state);
+                    self.used(&job.id, &record).await;
                     self.running_jobs.lock().await.remove(job.id.as_str());
                     let log_path = ctx.log_dir.join(format!("{}.log", job.id));
                     return Ok(record_to_job_result(&job.id, &record, log_path));
@@ -742,16 +962,32 @@ impl Executor for SlurmExecutor {
                 // the queue: it is asked about twice before anything is
                 // concluded.
                 Seen::Absent(rounds) if rounds > 1 => {
-                    let trace = JobTrace::new(&workspace.work_dir);
-                    match absent_outcome(trace.end(), self.rest_client.is_none()) {
+                    let trace = JobTrace::new(&work_dir);
+                    let end = trace.end();
+                    // A task of an array SLURM has no answer for and whose
+                    // log it never opened did not run: it was cancelled
+                    // before it started, or what it waited for failed.
+                    let log = work_dir.join(job_script::log_name(&slurm_job_id));
+                    if end.is_none() && never_ran(&slurm_job_id, log.exists()) {
+                        self.note_cancellation(&job.id, "CANCELLED");
+                        self.running_jobs.lock().await.remove(job.id.as_str());
+                        let log_path = ctx.log_dir.join(format!("{}.log", job.id));
+                        let record = slurm_cli::SacctRecord::from_state(
+                            slurm_job_id.clone(),
+                            "CANCELLED".into(),
+                        );
+                        self.used(&job.id, &record).await;
+                        return Ok(record_to_job_result(&job.id, &record, log_path));
+                    }
+                    match absent_outcome(end, self.rest_client.is_none()) {
                         Absent::Ended(end) => {
+                            let record =
+                                slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end);
+                            self.note_cancellation(&job.id, &record.state);
+                            self.used(&job.id, &record).await;
                             self.running_jobs.lock().await.remove(job.id.as_str());
                             let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                            return Ok(record_to_job_result(
-                                &job.id,
-                                &slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end),
-                                log_path,
-                            ));
+                            return Ok(record_to_job_result(&job.id, &record, log_path));
                         }
                         Absent::Lost => {
                             self.running_jobs.lock().await.remove(job.id.as_str());
@@ -771,13 +1007,20 @@ impl Executor for SlurmExecutor {
         workspace: Workspace,
         result: &JobResult,
     ) -> Result<(), Self::Error> {
+        // The job's own directory: the one this run gave it, or the one of
+        // the earlier run it adopted the job from.
+        let adopted = self.adopted.lock().await.remove(result.job_id.as_str());
+        let work_dir = adopted
+            .clone()
+            .unwrap_or_else(|| workspace.work_dir.clone());
+
         // Keep the job's log where `ox logs` looks for it. A retry leaves the
         // log of its last attempt.
         if let Some(log_path) = &result.log_path {
             if let Some(parent) = log_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let mut entries = tokio::fs::read_dir(&workspace.work_dir).await?;
+            let mut entries = tokio::fs::read_dir(&work_dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -788,14 +1031,30 @@ impl Executor for SlurmExecutor {
                     self.emit_message(format!("Warning: failed to copy {name}: {e}"));
                 }
             }
+            // The directory goes next, so the record has to name the copy
+            // instead: `ox logs` and `ox status` read the recorded path.
+            if let Some(records) = self.records().await
+                && let Err(e) = records.relocate(&result.job_id, log_path)
+            {
+                self.emit_message(format!(
+                    "Warning: could not record the log of {}: {e}",
+                    result.job_id
+                ));
+            }
         }
 
-        // Clean up the job staging directory.
-        if let Err(e) = tokio::fs::remove_dir_all(&workspace.work_dir).await {
-            self.emit_message(format!(
-                "Warning: failed to clean staging dir {}: {e}",
-                workspace.work_dir.display()
-            ));
+        // Clean up the job staging directory, and the one this run prepared
+        // for a job it adopted and never submitted.
+        for dir in [Some(work_dir), adopted.map(|_| workspace.work_dir.clone())]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+                self.emit_message(format!(
+                    "Warning: failed to clean staging dir {}: {e}",
+                    dir.display()
+                ));
+            }
         }
 
         Ok(())
@@ -1115,7 +1374,7 @@ impl Executor for SlurmExecutor {
             // on a shared file system take long enough that an `ox` stopped
             // meanwhile would leave tasks `state.db` does not know, which the
             // next run would submit again beside the ones already queued.
-            if let Some(on_submitted) = &context.on_submitted {
+            if let Some(records) = &context.records {
                 let submissions: Vec<Submission> = unit
                     .tasks
                     .iter()
@@ -1127,7 +1386,9 @@ impl Executor for SlurmExecutor {
                         log_path: job_staging.join(job_script::log_name(slurm_job_id)),
                     })
                     .collect();
-                on_submitted(&submissions).map_err(|e| unrecorded(unit, &submitted, &e))?;
+                records
+                    .record(&submissions)
+                    .map_err(|e| unrecorded(unit, &submitted, &e))?;
             }
 
             for ((task, slurm_job_id), (_, script_path, _)) in
@@ -1442,6 +1703,43 @@ mod tests {
         let executor = SlurmExecutor::new(SlurmConfig::default(), EventBus::new());
         assert!(executor.capabilities().supports_gpu);
         assert!(!executor.capabilities().supports_memory_passing);
+    }
+
+    /// A number that could not be recorded is named, and so is the single
+    /// `scancel` that takes the job back — or the fact that it failed, since
+    /// the operator then has to run it (#85).
+    #[test]
+    fn an_unrecorded_job_is_named_with_what_was_done_to_it() {
+        let job = JobId::from("train");
+        let submitted = SubmissionId::of_job(4321);
+
+        let taken_back = unrecorded_job(&job, &submitted, "disk full", Ok(())).to_string();
+        assert!(taken_back.contains("job 4321"), "{taken_back}");
+        assert!(taken_back.contains("disk full"), "{taken_back}");
+        assert!(taken_back.contains("scancel 4321"), "{taken_back}");
+
+        let left = unrecorded_job(
+            &job,
+            &submitted,
+            "disk full",
+            Err(SlurmError::CancelFailed(
+                "no route to the controller".into(),
+            )),
+        )
+        .to_string();
+        assert!(left.contains("job 4321"), "{left}");
+        assert!(left.contains("no route to the controller"), "{left}");
+        assert!(left.contains("scancel 4321"), "{left}");
+    }
+
+    /// A task of an array that never started leaves SLURM no record at all,
+    /// and is a cancellation rather than a loss. A job of its own, and a task
+    /// that did run and wrote a log, are judged like any other job (#75).
+    #[test]
+    fn only_a_task_without_a_log_never_ran() {
+        assert!(never_ran(&SubmissionId::of_task(1001, 2), false));
+        assert!(!never_ran(&SubmissionId::of_task(1001, 2), true));
+        assert!(!never_ran(&SubmissionId::of_job(1001), false));
     }
 
     /// Regression test for ox-pfu: init() must fail when SLURM CLI tools
