@@ -99,7 +99,18 @@ pub struct CacheStore {
     /// How output files are validated against cache entries.
     validation: CacheValidation,
     /// In-memory session cache for input file hashes (avoids repeated SQLite lookups).
-    input_memo: HashMap<PathBuf, ContentHash>,
+    input_memo: HashMap<PathBuf, Memo>,
+}
+
+/// What a memoized input hash was computed from.
+///
+/// A run can be long: a job may start hours after the hash of its inputs was
+/// taken. The entry therefore carries the size and the modification time the
+/// file had, and counts only while the file still has them (#95).
+struct Memo {
+    hash: ContentHash,
+    mtime: u64,
+    size: u64,
 }
 
 /// Which journal `conn` is on now.
@@ -855,7 +866,14 @@ impl CacheStore {
                 ],
             )
             .map_err(|e| CacheError::Manifest(format!("sqlite input hash: {e}")))?;
-            self.input_memo.insert(input_path, h.clone());
+            self.input_memo.insert(
+                input_path,
+                Memo {
+                    hash: h.clone(),
+                    mtime: mt,
+                    size: sz,
+                },
+            );
         }
 
         tx.commit()
@@ -896,19 +914,27 @@ impl CacheStore {
     /// repeated cache-key computations for large, unchanged input files into
     /// metadata checks instead of a full file read.
     ///
-    /// Results are memoized in memory for the duration of this session and
-    /// persisted in SQLite for fast lookup across runs. Canonical paths share
-    /// one hash across aliases; recording a produced output refreshes it.
+    /// Results are memoized in memory and persisted in SQLite for fast lookup
+    /// across runs. Canonical paths share one hash across aliases; recording a
+    /// produced output refreshes it. A memoized hash is believed only while
+    /// the file still has the size and the modification time it was computed
+    /// from, so that a job which starts long after its inputs were hashed is
+    /// keyed on what it will actually read (#95).
     pub fn hash_input_cached(&mut self, path: &Path) -> Result<ContentHash, CacheError> {
         let input_path = std::fs::canonicalize(path)?;
         let path = input_path.as_path();
-        // 1. Session memo — no file read or SQLite lookup.
-        if let Some(h) = self.input_memo.get(path) {
-            return Ok(h.clone());
-        }
 
-        // 2. Current file metadata (single stat call).
+        // 1. Current file metadata (single stat call).
         let (current_mtime, current_size) = hash::file_meta(path)?;
+
+        // 2. Session memo — no file read or SQLite lookup, as long as the file
+        //    is the one that was hashed.
+        if let Some(memo) = self.input_memo.get(path)
+            && memo.mtime == current_mtime
+            && memo.size == current_size
+        {
+            return Ok(memo.hash.clone());
+        }
 
         // 3. Check SQLite for a stored hash with matching mtime+size.
         let key = path.to_string_lossy().to_string();
@@ -928,7 +954,14 @@ impl CacheStore {
             // A corrupted/forged stored hash falls through to re-hashing
             // instead of being trusted as-is.
             if let Ok(h) = ContentHash::from_hex(hash_str as String) {
-                self.input_memo.insert(path.to_path_buf(), h.clone());
+                self.input_memo.insert(
+                    path.to_path_buf(),
+                    Memo {
+                        hash: h.clone(),
+                        mtime: current_mtime,
+                        size: current_size,
+                    },
+                );
                 return Ok(h);
             }
         }
@@ -942,7 +975,14 @@ impl CacheStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![&key, h.as_str(), current_mtime as i64, current_size as i64],
         );
-        self.input_memo.insert(path.to_path_buf(), h.clone());
+        self.input_memo.insert(
+            path.to_path_buf(),
+            Memo {
+                hash: h.clone(),
+                mtime: current_mtime,
+                size: current_size,
+            },
+        );
         Ok(h)
     }
 
@@ -2684,6 +2724,42 @@ mod tests {
 
         let status = CacheStore::check_mtime_stateless(&[], &[out.as_path()]).unwrap();
         assert_eq!(status, CacheHitStatus::Hit);
+    }
+
+    /// A memoized hash counts only while the file still has the size and the
+    /// modification time it was computed from. A run can be long: an input that
+    /// changes while it goes on is hashed again under the same store, and one
+    /// that was only touched is not (#95).
+    #[test]
+    fn a_memoized_hash_stops_counting_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let oxdir = dir.path().join(".oxymake");
+        let input = dir.path().join("changing.dat");
+        std::fs::write(&input, b"version 1").unwrap();
+        let mut store = make_store(&oxdir);
+
+        let first = store.hash_input_cached(&input).unwrap();
+        assert_eq!(first, hash::hash_file(&input).unwrap());
+
+        // Touched and not changed: the same bytes hash the same.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&input, b"version 1").unwrap();
+        assert_eq!(store.hash_input_cached(&input).unwrap(), first);
+
+        // Changed while the store that hashed it is still open.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&input, b"version 2").unwrap();
+        let second = store.hash_input_cached(&input).unwrap();
+        assert_ne!(second, first, "the memo outlived the file it described");
+        assert_eq!(second, hash::hash_file(&input).unwrap());
+
+        // And again, from content of the same size: the modification time is
+        // all that tells the two apart.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&input, b"version 3").unwrap();
+        let third = store.hash_input_cached(&input).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(third, hash::hash_file(&input).unwrap());
     }
 
     #[test]

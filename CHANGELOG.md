@@ -69,6 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it would otherwise have had from the script itself, so a stopped or a resumed
   job behaves as it does under `bash`. A rule that declares no shell keeps its
   job script byte for byte (#88).
+- **A result is cached under the inputs it was computed from.** `ox run` hashed
+  a job's inputs when it decided whether the job had to run and kept those
+  hashes for the whole run. A job can start long after that decision — waiting
+  for a slot, or in SLURM's queue — and an input that changed in between was
+  computed with its new content and recorded under the old one; when the old
+  content came back the next run called the job `cached` and kept the wrong
+  output. A memoized input hash now counts only while the file still has the
+  size and the modification time it was hashed with, and a job whose inputs
+  changed between its last check and its end is **not** recorded: a warning
+  names the job and the input, and the next run computes it again. An input
+  that was only touched has the same content, so it costs nothing (#95).
 - **`ox run` no longer says that a SLURM run ignores `retries`.** A **mixed**
   run — one with a rule that declares `executor = "local"` — is driven by the
   scheduler, which submits a failed job again and writes its `benchmark`; only a

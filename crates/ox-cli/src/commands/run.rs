@@ -931,6 +931,12 @@ struct SchedulerCache {
     /// it, so the run can write it into the audit trail afterwards (#12).
     /// Keyed by `JobId`; a job the cache layer never keyed is absent.
     provenance: Mutex<HashMap<String, ox_state::db::JobProvenance>>,
+    /// What the inputs of each job hashed to when it was last checked, just
+    /// before it was claimed. A job can start much later — waiting for a slot,
+    /// or in SLURM's queue — so its result is recorded only under the inputs it
+    /// was computed from (#95). A job the cache layer never keyed, and one
+    /// SLURM already had, is absent.
+    checked_inputs: Mutex<HashMap<JobId, Vec<(String, String)>>>,
 }
 
 /// Build the audit-trail provenance for one job from the components its
@@ -975,6 +981,7 @@ impl SchedulerCache {
             remote,
             with_slurm,
             provenance: Mutex::new(HashMap::new()),
+            checked_inputs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1203,6 +1210,12 @@ impl CacheCheck for SchedulerCache {
                 None => return Err(RunReason::NotCacheable),
             };
             let cache_key = components.cache_key.clone();
+            // What this decision was keyed on, for the recording at the end of
+            // the job this decision may start (#95).
+            self.checked_inputs
+                .lock()
+                .await
+                .insert(job.id.clone(), components.input_hashes.clone());
             if let Some(remote) = &self.remote
                 && remote
                     .restore(
@@ -1296,12 +1309,43 @@ impl CacheCheck for SchedulerCache {
                 return;
             }
             let mut store = self.store.lock().await;
+            // The inputs are hashed again here: the job may have started long
+            // after it was checked, and a result computed from content the
+            // cache key does not name must not be recorded under that key
+            // (#95). An input that was only touched hashes the same.
+            let checked = self.checked_inputs.lock().await.remove(&job.id);
+            if let Some(checked) = checked
+                && let Some(now) = job_cache_key_with_components(job, Some(&mut *store))
+                && let Some(changed) = first_difference(&checked, &now.input_hashes)
+            {
+                eprintln!(
+                    "warning: not caching job {}: input {} changed while it ran; the next run \
+                     computes it again",
+                    job.id.as_str(),
+                    changed
+                );
+                return;
+            }
             let recorded = record_outputs(&mut store, self.remote.as_deref(), job, hashes).await;
             if let Some(provenance) = recorded {
                 self.note_provenance(job, provenance).await;
             }
         })
     }
+}
+
+/// The first input whose hash is not the one it had when the job was checked,
+/// or that one of the two lists does not hold at all (#95).
+fn first_difference(checked: &[(String, String)], now: &[(String, String)]) -> Option<String> {
+    for (path, hash) in checked {
+        match now.iter().find(|(p, _)| p == path) {
+            Some((_, current)) if current == hash => {}
+            _ => return Some(path.clone()),
+        }
+    }
+    now.iter()
+        .find(|(path, _)| !checked.iter().any(|(p, _)| p == path))
+        .map(|(path, _)| path.clone())
 }
 
 /// Record the outputs of a completed job in `store`, and in the remote cache
