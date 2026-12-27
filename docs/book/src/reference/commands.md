@@ -171,7 +171,9 @@ asked for, since the jobs out there will write the same outputs. The error
 names those jobs and `ox clean --state-only --force`, which forgets them for a
 copy of the project that no longer belongs to that cluster. `ox run` with any
 other executor also refuses when SLURM *answers* that it still has a job of the
-graph. A job in flight that
+graph, and so does a SLURM run that would submit to another address than the
+one the job was given to, or in which the job's rule is `executor = "local"` by
+now. A job in flight that
 `--forcerun` selects, whose rule changed, whose input changed after it started,
 or that depends on a job which has to run again, stops the run before any
 submission, naming the job and `ox cancel <job>`.
@@ -698,7 +700,9 @@ cancelled job does — its other jobs go on, and it exits `1`.
 **A job that has not started will not start.** The run that would have started
 it, on this host or on SLURM, ends it as cancelled when its turn comes, with
 the jobs that depend on it; it goes on with the others and exits `1`. The next
-`ox run` that wants the job runs it.
+`ox run` that wants the job runs it. Started while the first run is still going,
+it lifts the cancellation for both: whichever comes to the job first runs it,
+once.
 
 `ox cancel` has no run selector: job/output selection and sibling-driver cancellation
 retain their existing meanings.
@@ -708,7 +712,9 @@ ends; when SLURM cannot be read it warns and tries `scancel` anyway. It then
 cancels the jobs SLURM may still have with `scancel` **before** it marks any
 job cancelled locally, so a refused `scancel` fails the command and leaves
 `state.db` naming the jobs: a retry still finds them. A job that has already
-ended is not an error. Before any of this it takes the same lock as
+ended is not an error; one that SLURM has completed while the `ox` waiting for
+it has yet to ask is named and left to that `ox`. Before any of this it takes
+the same lock as
 `ox run --executor slurm`, waiting for a submission in progress to finish:
 a job submitted while `ox cancel` worked would otherwise be left with SLURM
 while its row said `cancelled`. The summary line adds

@@ -91,7 +91,15 @@ run again
 
 The same refusal names `--forcerun`, an input that changed after the job
 started, or an upstream job that has to run again. Two writers on one set of
-outputs is the failure this prevents; cancel the job or wait for it.
+outputs is the failure this prevents; cancel the job or wait for it. For the
+same reason a job SLURM still has does not run on the submitting host when its
+rule has become `executor = "local"` in the meantime.
+
+**A second `ox run` that submits another way.** The number of a job means
+something only to the SLURM that gave it. When jobs of the graph are still in
+flight and the new run would use another `slurmrestd` address, or `sbatch`
+instead of `slurmrestd`, it submits nothing and names both. Submit the same way
+as before, wait for the jobs, or cancel them.
 
 **A failed job and its dependents.** Dependents are submitted with
 `--kill-on-invalid-dep=yes`, so SLURM cancels them as soon as the dependency
@@ -288,7 +296,9 @@ on retries, checks the outputs and fills the cache. `ox status` and another
 open; `ox status` prints `ended at SLURM, not yet recorded` for a job whose
 end the waiting `ox` has not seen yet. `ox cancel` reads it the same way — it
 settles nothing it did not do — but the cancellation is its own act, so it
-does record that, once `scancel` has answered. "Alive" here is what the
+does record that, once `scancel` has answered. A job SLURM has completed by
+then is not cancelled: the command names it and leaves it to the `ox` waiting
+for it. "Alive" here is what the
 claim protocol means by it (ADR-012): a session marked `active` whose
 heartbeat is younger than the lease, which holds between two login nodes where
 a process id would not. A killed `ox` therefore still counts as alive until

@@ -409,12 +409,13 @@ shared, unstable workflow-relative discovery and cache-provenance policy used by
 CLI, MCP and `SessionBuilder`.
 
 SLURM's Rust API is **unstable**: `SlurmExecutor::observe`, `SubmissionContext`
-with its `Interruption`, `Submission`, the `JobRecords` trait with `Recorded`,
-`never_ran` and `still_with_slurm`, and the `job_trace` module. So are
-`StateDb::record_submission`, `settle_submissions`,
+with its `Interruption`, `Submission`, the `JobRecords` trait with `Recorded`
+and `Turn`, `never_ran` and `still_with_slurm`, and the `job_trace` module. So
+are `StateDb::record_submission`, `record_submissions`, `settle_submissions`,
 `close_finished_submissions`, `reset_rows_for_submission`, `open_submission`,
-`end_submission`, `jobs_with_slurm`, `relocate_log` and `forget_submissions`,
-which takes the session lease in seconds, with their types in `ox_state::db`.
+`end_submission`, `job_holder`, `jobs_with_slurm`, `mark_with_slurm`,
+`relocate_log` and `forget_submissions`, which takes the session lease in
+seconds, with their types in `ox_state::db`.
 The CLI uses them to submit a run, leave it, and record later how its jobs
 ended.
 
