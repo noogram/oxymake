@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
@@ -164,6 +165,19 @@ impl Fake {
     /// `OX_SESSION_LEASE_SECS` makes a killed session read as dead in
     /// seconds instead of a minute and a half.
     pub fn spawn_env(&self, args: &[&str], name: &str, env: &[(&str, &str)]) -> Child {
+        self.logged(args, name, env).spawn().unwrap()
+    }
+
+    /// The same as `spawn`, in a process group of its own, as a shell starts
+    /// a command in a terminal: `ctrl_c` reaches it with all it runs there.
+    pub fn spawn_in_terminal(&self, args: &[&str], name: &str) -> Child {
+        self.logged(args, name, &[])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    fn logged(&self, args: &[&str], name: &str, env: &[(&str, &str)]) -> StdCommand {
         let log = fs::File::create(self.at(&format!("{name}.log"))).unwrap();
         let mut command = StdCommand::new(env!("CARGO_BIN_EXE_ox"));
         command
@@ -175,9 +189,8 @@ impl Fake {
         }
         command
             .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::from(log));
+        command
     }
 
     /// Run `ox` to its end with further environment variables of its own.
@@ -476,17 +489,23 @@ impl Fake {
     /// Submission ID state.db holds for each job, by OxyMake job ID, as
     /// SLURM wrote it: `1234`, or `1234_7` for one task of an array.
     pub fn ids(&self) -> HashMap<String, String> {
+        self.pairs(
+            "SELECT id, executor_submission_id FROM jobs WHERE executor_submission_id IS NOT NULL",
+        )
+    }
+
+    /// The rows of a two-column query on state.db. None while `ox` has not
+    /// created the file, or not yet the tables in it.
+    fn pairs(&self, query: &str) -> HashMap<String, String> {
         if !self.at(".oxymake/state.db").exists() {
             return HashMap::new();
         }
         let db = self.db();
-        let mut stmt = db
-            .prepare("SELECT id, executor_submission_id FROM jobs WHERE executor_submission_id IS NOT NULL")
-            .unwrap();
+        let Ok(mut stmt) = db.prepare(query) else {
+            return HashMap::new();
+        };
         let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
         rows.map(Result::unwrap).collect()
     }
@@ -524,25 +543,27 @@ impl Fake {
 
     /// Status of each job row in state.db, by OxyMake job ID.
     pub fn statuses(&self) -> HashMap<String, String> {
-        if !self.at(".oxymake/state.db").exists() {
-            return HashMap::new();
-        }
-        let db = self.db();
-        let mut stmt = db.prepare("SELECT id, status FROM jobs").unwrap();
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap();
-        rows.map(Result::unwrap).collect()
+        self.pairs("SELECT id, status FROM jobs")
     }
 }
 
-/// Send SIGINT to a running `ox`, as Ctrl+C does.
+/// Send SIGINT to a running `ox`, and to it alone.
 pub fn interrupt(child: &Child) {
     let status = StdCommand::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(status.success(), "could not interrupt ox");
+}
+
+/// Press Ctrl+C in the terminal of an `ox` started by `spawn_in_terminal`:
+/// the whole foreground group receives SIGINT.
+pub fn ctrl_c(child: &Child) {
+    let status = StdCommand::new("kill")
+        .args(["-s", "INT", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not interrupt the group of ox");
 }
 
 pub fn shell_quote(value: &str) -> String {
@@ -603,16 +624,19 @@ if [ -e "$F/down" ]; then
     echo "sbatch: error: Batch job submission failed: Unable to contact slurm controller" >&2
     exit 1
 fi
-# Hold the submission open until the test releases it, so a second `ox` can
-# start while this one is between its first sbatch and its last. Bounded: a
-# killed `ox` must not leave this script spinning for ever.
-if [ -e "$F/hold" ]; then
+trap 'touch "$F/sbatch_stopped"; exit 143' TERM
+# Wait until the test releases the submission. Bounded: a killed `ox` must not
+# leave this script spinning for ever.
+held() {
     waited=0
     while [ ! -e "$F/release" ] && [ "$waited" -lt 2400 ]; do
         sleep 0.05
         waited=$((waited + 1))
     done
-fi
+}
+# Held open before SLURM has the job, so a second `ox` can start while this
+# one is between its first sbatch and its last.
+if [ -e "$F/hold" ]; then held; fi
 for argument do script="$argument"; done
 # `--array=<indexes>[%<cap>]`: one submission, one task per index.
 array=$(sed -n 's/^#SBATCH --array=//p' "$script" | head -1)
@@ -680,6 +704,8 @@ else
     started="$id"
 fi
 rm "$F/next_id.lock"
+# Held open once SLURM has the job and before its number is known.
+if [ -e "$F/hold_answer" ]; then held; fi
 echo "$id"
 for one in $started; do
     # A job SLURM cancels before it runs; sacct then names the author.

@@ -1651,6 +1651,50 @@ fn a_submission_refused_half_way_keeps_what_slurm_accepted() {
     assert_eq!(fake.calls("sbatch").len(), 3);
 }
 
+/// Ctrl+C in a terminal reaches every process `ox` runs there. `sbatch` is
+/// left to finish, so the job SLURM already has is recorded; the next one is
+/// not submitted, and a later run submits it.
+#[test]
+fn a_ctrl_c_during_a_submission_loses_no_job() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    fake.flag("hold_answer", true);
+    let args = ["run", "b.txt", "--executor", "slurm"];
+
+    let mut run = fake.spawn_in_terminal(&args, "run");
+    assert!(
+        fake.wait_for(|| fake.state(FIRST_ID) == "PENDING"),
+        "SLURM never had the job: {}",
+        fake.log("run")
+    );
+    ctrl_c(&run);
+    assert!(
+        fake.wait_for(|| fake.log("run").contains("Interrupted")),
+        "{}",
+        fake.log("run")
+    );
+    fake.flag("release", true);
+
+    let status = ended(&mut run, "the interrupted run");
+    let said = fake.log("run");
+    assert_eq!(status.code(), Some(130), "{said}");
+    assert!(
+        said.contains("1 job(s) had already been submitted"),
+        "{said}"
+    );
+    let jobs = fake.submissions();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs["a"], FIRST_ID, "{jobs:?}");
+    assert_eq!(fake.sbatch_calls(), 1, "a job was submitted after Ctrl+C");
+
+    let again = fake.output(&args);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let jobs = fake.submissions();
+    assert_eq!(jobs["a"], FIRST_ID, "the first job was submitted again");
+    assert_eq!(jobs["b"], FIRST_ID + 1, "{jobs:?}");
+    assert_eq!(fake.sbatch_calls(), 2);
+}
+
 /// A job in flight that this run leaves out keeps the run that submitted it:
 /// that run is what its end is counted against.
 #[test]

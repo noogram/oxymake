@@ -141,6 +141,19 @@ impl JobTrace {
         check(&inputs_of(job), &record).map_err(TraceMismatch::InputChanged)
     }
 
+    /// Why this job does not compute what `job` does, `definition` being the
+    /// identity of `job`: its rule, or an input, has changed since. A job that
+    /// did not record them, or has not started, is taken for the same.
+    pub fn changed(&self, job: &ConcreteJob, definition: &str) -> Option<String> {
+        if self.definition().is_some_and(|own| own != definition) {
+            return Some("its rule has changed since it was submitted".into());
+        }
+        match self.check_inputs(job) {
+            Err(changed @ TraceMismatch::InputChanged(_)) => Some(changed.to_string()),
+            _ => None,
+        }
+    }
+
     /// Check that the outputs of `job` are still those it left.
     pub fn check_outputs(&self, job: &ConcreteJob) -> Result<(), TraceMismatch> {
         let record = self

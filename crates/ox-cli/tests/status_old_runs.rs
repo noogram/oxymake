@@ -95,11 +95,11 @@ fn current_status_units_snapshot() {
                 {"job_id":"j", "rule":"j", "wildcards":{}, "outputs":[],
                  "state":"completed", "executor":"local", "endpoint":"", "submission_id":null,
                  "node":null, "started_at":null, "ended_at":null, "exit_code":0, "cache_hit":true,
-                 "attempt":null},
+                 "attempt":null, "slurm_state":null},
                 {"job_id":"k", "rule":"k", "wildcards":{}, "outputs":[],
                  "state":"skipped", "executor":"local", "endpoint":"", "submission_id":null,
                  "node":null, "started_at":null, "ended_at":null, "exit_code":null,
-                 "cache_hit":false, "attempt":null}
+                 "cache_hit":false, "attempt":null, "slurm_state":null}
             ]
         })
     );

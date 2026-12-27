@@ -51,13 +51,13 @@ executor = "local"
 shell = "cat a.txt > tail.txt"
 "#;
 
-/// A local rule that holds the run at its first line until a `go` file
-/// appears, so a test can act between the rows being registered and the
-/// first `sbatch`.
+/// A local rule that says `held`, then holds the run at its first line until a
+/// `go` file appears, so a test can act between the rows being registered and
+/// the first `sbatch`.
 const GATED_LOCAL: &str = r#"[rule.seed]
 output = ["seed.txt"]
 executor = "local"
-shell = "until [ -e go ]; do sleep 0.1; done; echo seed > seed.txt"
+shell = "touch held; until [ -e go ]; do sleep 0.1; done; echo seed > seed.txt"
 [rule.a]
 input = ["seed.txt"]
 output = ["a.txt"]
@@ -77,6 +77,10 @@ retries = 3
 shell = "cat seed.txt > a.txt"
 "#;
 
+/// What a run says under `-vv` when it takes a job over. Without it, a run
+/// that waits for a peer says "waiting for its result", which is not that.
+const TAKEN_OVER: &str = "waiting for it instead of submitting it";
+
 /// Start a mixed run for `targets` and kill it with SIGKILL once `jobs`
 /// submissions are recorded, as a lost login node does.
 fn killed_mixed_run(fake: &Fake, targets: &[&str], jobs: usize) {
@@ -85,6 +89,16 @@ fn killed_mixed_run(fake: &Fake, targets: &[&str], jobs: usize) {
     command.extend_from_slice(&["--executor", "slurm"]);
     let mut child = fake.spawn_env(&command, "un", &SHORT_LEASE);
     fake.kill_after_submission(&mut child, jobs);
+}
+
+/// Wait until a run of [`GATED_LOCAL`] has started its local rule, which then
+/// holds it until the test writes `go`.
+fn held_at_its_local_rule(fake: &Fake) {
+    assert!(
+        fake.wait_for(|| fake.at("held").exists()),
+        "the run never started its local rule: {}",
+        fake.log("un")
+    );
 }
 
 /// A project of `rules` with the fake SLURM on `ox`'s path.
@@ -155,12 +169,12 @@ fn a_queued_job_is_adopted_not_submitted_again() {
     let jobs = fake.submissions();
 
     let mut second = fake.spawn_env(
-        &["run", "tail.txt", "--executor", "slurm"],
+        &["run", "tail.txt", "--executor", "slurm", "-vv"],
         "deux",
         &SHORT_LEASE,
     );
     assert!(
-        fake.wait_for(|| fake.log("deux").contains("waiting for it")),
+        fake.wait_for(|| fake.log("deux").contains(TAKEN_OVER)),
         "the second run did not take the queued job over: {}",
         fake.log("deux")
     );
@@ -186,12 +200,12 @@ fn a_running_job_is_adopted_not_submitted_again() {
     fake.set_state(jobs["a"], "RUNNING");
 
     let mut second = fake.spawn_env(
-        &["run", "tail.txt", "--executor", "slurm"],
+        &["run", "tail.txt", "--executor", "slurm", "-vv"],
         "deux",
         &SHORT_LEASE,
     );
     assert!(
-        fake.wait_for(|| fake.log("deux").contains("waiting for it")),
+        fake.wait_for(|| fake.log("deux").contains(TAKEN_OVER)),
         "the second run did not take the job over: {}",
         fake.log("deux")
     );
@@ -270,12 +284,12 @@ fn the_next_run_waits_for_the_dead_peer_then_adopts_the_job() {
     assert_eq!(fake.statuses()["a"], "running");
 
     let mut second = fake.spawn_env(
-        &["run", "tail.txt", "--executor", "slurm"],
+        &["run", "tail.txt", "--executor", "slurm", "-vv"],
         "deux",
         &SHORT_LEASE,
     );
     assert!(
-        fake.wait_for(|| fake.log("deux").contains("waiting for it")),
+        fake.wait_for(|| fake.log("deux").contains(TAKEN_OVER)),
         "the second run never took the job over: {}",
         fake.log("deux")
     );
@@ -286,6 +300,90 @@ fn the_next_run_waits_for_the_dead_peer_then_adopts_the_job() {
         fake.log("deux")
     );
     assert_eq!(fake.sbatch_calls(), 1, "the job was submitted twice");
+}
+
+/// The next run starts while the first is alive and its job not submitted yet,
+/// so it has nothing to compare then. When the first dies, what it left with
+/// SLURM is compared before it is taken over: the rule has changed in between,
+/// and the two jobs would write the same file. What the run says to do about
+/// it reaches that job.
+#[test]
+fn a_job_submitted_since_the_run_started_is_compared_before_it_is_taken_over() {
+    let fake = mixed(GATED_LOCAL);
+    let run = ["run", "a.txt", "--executor", "slurm"];
+    let mut first = fake.spawn_env(&run, "un", &SHORT_LEASE);
+    held_at_its_local_rule(&fake);
+    let first_run = fake.run_of("a");
+    // The new `a` also reads what `late` writes, which keeps the second run
+    // from claiming it before the first has submitted its own.
+    let changed = GATED_LOCAL.replace(
+        r#"input = ["seed.txt"]"#,
+        r#"input = ["seed.txt", "late.txt"]"#,
+    ) + r#"[rule.late]
+output = ["late.txt"]
+executor = "local"
+shell = "until [ -e go_on ]; do sleep 0.1; done; echo late > late.txt"
+"#;
+    fake.write("Oxymakefile.toml", &workflow(None, &changed));
+    let mut second = fake.spawn_env(&run, "deux", &SHORT_LEASE);
+    assert!(
+        fake.wait_for(|| fake.run_of("a") != first_run),
+        "the second run never registered its jobs: {}",
+        fake.log("deux")
+    );
+
+    fake.write("go", "");
+    fake.kill_after_submission(&mut first, 1);
+    fake.write("go_on", "");
+    let jobs = fake.submissions();
+    let status = ended(&mut second, "the second run");
+    let said = fake.log("deux");
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(&format!("still with SLURM (job {})", jobs["a"]))
+            && said.contains("its rule has changed since it was submitted"),
+        "{said}"
+    );
+    assert_eq!(fake.sbatch_calls(), 1, "a job was submitted beside it");
+    assert_eq!(
+        fake.state(jobs["a"]),
+        "PENDING",
+        "the job was not left alone"
+    );
+
+    let output = fake.output(&["cancel", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fake.is_cancelled(jobs["a"]), "{}", fake.state(jobs["a"]));
+}
+
+/// `--forcerun` submits a job whose outputs are up to date. Its row says so
+/// and names it for as long as SLURM has it, like that of any other.
+#[test]
+fn a_forced_job_is_recorded_while_slurm_has_it() {
+    let fake = mixed(MIXED_CHAIN);
+    fake.flag("auto_run", true);
+    let output = fake.output_env(&["run", "tail.txt", "--executor", "slurm"], &SHORT_LEASE);
+    assert!(output.status.success(), "{}", stderr(&output));
+    fake.flag("auto_run", false);
+
+    let mut run = fake.spawn_env(
+        &["run", "tail.txt", "--executor", "slurm", "--forcerun", "a"],
+        "un",
+        &SHORT_LEASE,
+    );
+    let again = FIRST_ID + 1;
+    assert!(
+        fake.wait_for(|| fake.submissions().get("a") == Some(&again)),
+        "the forced job was not recorded: {}",
+        fake.log("un")
+    );
+    assert_eq!(fake.statuses()["a"], "running");
+    fake.run_job(again);
+    assert!(
+        ended(&mut run, "the forced run").success(),
+        "{}",
+        fake.log("un")
+    );
 }
 
 /// The run of an `ox` that died does not stay open once a later run has taken
@@ -348,6 +446,144 @@ fn cancelling_one_slurm_job_leaves_the_other_and_the_ox_alone() {
     assert!(fake.at("b.txt").exists(), "the other job did not finish");
     assert_eq!(fake.statuses()["a"], "cancelled");
     assert_eq!(fake.statuses()["b"], "completed");
+}
+
+/// With one slot, the second job waits for the first to end. Cancelled there,
+/// it was never with SLURM, and the `ox` that would have submitted it goes on
+/// with the first.
+#[test]
+fn cancelling_a_job_that_waits_for_a_slot_leaves_the_run_alone() {
+    let fake = mixed(MIXED_TWO);
+    let mut run = fake.spawn_env(
+        &["run", "a.txt", "b.txt", "--executor", "slurm", "-j", "1"],
+        "un",
+        &SHORT_LEASE,
+    );
+    assert!(
+        fake.wait_for(|| fake.submissions().len() == 1),
+        "no job was submitted: {}",
+        fake.log("un")
+    );
+    let jobs = fake.submissions();
+    let (submitted, waiting) = match jobs.contains_key("a") {
+        true => ("a", "b"),
+        false => ("b", "a"),
+    };
+
+    let output = fake.output(&["cancel", waiting]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        said.contains(&format!("{waiting}: had not started")),
+        "{said}"
+    );
+
+    fake.run_job(jobs[submitted]);
+    let status = ended(&mut run, "the mixed run");
+    assert_eq!(status.code(), Some(1), "{}", fake.log("un"));
+    let statuses = fake.statuses();
+    assert_eq!(statuses[submitted], "completed");
+    assert_eq!(statuses[waiting], "cancelled");
+    assert_eq!(fake.sbatch_calls(), 1, "the cancelled job was submitted");
+}
+
+/// Two slots, and one submission at a time: the second job is claimed and
+/// waits its turn. Cancelled there it is cancelled alone, whether its turn
+/// comes before the command or after it.
+#[test]
+fn cancelling_a_job_that_waits_its_turn_leaves_the_run_alone() {
+    let fake = mixed(MIXED_TWO);
+    fake.flag("hold", true);
+    let mut run = fake.spawn_env(
+        &["run", "a.txt", "b.txt", "--executor", "slurm", "-j", "4"],
+        "un",
+        &SHORT_LEASE,
+    );
+    assert!(
+        fake.wait_for(|| {
+            let statuses = fake.statuses();
+            let claimed = |job| statuses.get(job).is_some_and(|status| status == "running");
+            fake.sbatch_calls() == 1 && claimed("a") && claimed("b")
+        }),
+        "no submission was under way: {}",
+        fake.log("un")
+    );
+    let (submitted, waiting) = match fake.calls("sbatch")[0].ends_with("/a/job.sh") {
+        true => ("a", "b"),
+        false => ("b", "a"),
+    };
+
+    let mut cancel = fake.spawn(&["cancel", waiting], "annule");
+    fake.flag("release", true);
+    assert!(
+        ended(&mut cancel, "ox cancel").success(),
+        "{}",
+        fake.log("annule")
+    );
+    assert!(
+        fake.wait_for(|| fake.submissions().contains_key(submitted)),
+        "the other job was not recorded: {}",
+        fake.log("un")
+    );
+    fake.run_job(fake.submissions()[submitted]);
+    let status = ended(&mut run, "the mixed run");
+    assert_eq!(status.code(), Some(1), "{}", fake.log("un"));
+    let statuses = fake.statuses();
+    assert_eq!(statuses[submitted], "completed");
+    assert_eq!(statuses[waiting], "cancelled");
+    if let Some(number) = fake.submissions().get(waiting) {
+        assert!(fake.is_cancelled(number), "{}", fake.state(number));
+    }
+}
+
+/// A job cancelled while it waits for another one does not run when that one
+/// ends. The hold is for the runs of that moment: asked for again, it runs.
+#[test]
+fn a_job_cancelled_before_its_turn_is_not_submitted() {
+    let fake = mixed(GATED_LOCAL);
+    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &SHORT_LEASE);
+    held_at_its_local_rule(&fake);
+    let output = fake.output(&["cancel", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    fake.write("go", "");
+    let status = ended(&mut run, "the mixed run");
+    assert_eq!(status.code(), Some(1), "{}", fake.log("un"));
+    assert_eq!(fake.sbatch_calls(), 0, "the cancelled job was submitted");
+    let statuses = fake.statuses();
+    assert_eq!(statuses["seed"], "completed");
+    assert_eq!(statuses["a"], "cancelled");
+
+    fake.flag("auto_run", true);
+    let output = fake.output(&["run", "a.txt", "--executor", "slurm", "--follow"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fake.statuses()["a"], "completed");
+}
+
+/// SLURM took the node back for another job, which decided nothing about this
+/// one: its rule asks for three attempts, and it gets the second.
+#[test]
+fn a_preempted_job_is_tried_again() {
+    let fake = mixed(MIXED_RETRIED);
+    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &SHORT_LEASE);
+    assert!(
+        fake.wait_for(|| fake.submissions().len() == 1),
+        "the job was never submitted: {}",
+        fake.log("un")
+    );
+    fake.set_state(FIRST_ID, "PREEMPTED");
+    let again = FIRST_ID + 1;
+    assert!(
+        fake.wait_for(|| fake.submissions().get("a") == Some(&again)),
+        "the preempted job was not submitted again: {}",
+        fake.log("un")
+    );
+    fake.run_job(again);
+    assert!(
+        ended(&mut run, "the mixed run").success(),
+        "{}",
+        fake.log("un")
+    );
 }
 
 /// A cancellation is a decision, not a fault: a rule that asks for three
@@ -459,6 +695,114 @@ fn status_says_what_slurm_says_and_settles_nothing() {
     assert_eq!(fake.statuses()["a"], "completed");
 }
 
+/// SLURM still has the job of an `ox` that died: it is queued there, and
+/// `ox status` does not call it abandoned.
+#[test]
+fn the_queued_job_of_a_dead_ox_is_said_to_be_queued() {
+    let fake = mixed(MIXED_CHAIN);
+    killed_mixed_run(&fake, &["tail.txt"], 1);
+    let number = fake.submissions()["a"].to_string();
+    // Its lease is over.
+    fake.db()
+        .execute_batch("UPDATE sessions SET heartbeat_at = 0")
+        .unwrap();
+
+    let status = json(&fake.output(&["status", "--json"]).stdout);
+    assert_eq!(status["jobs"]["orphaned"], 0, "{status}");
+    assert_eq!(status["jobs"]["pending"], 2, "{status}");
+    let pending = |rule: &str| -> serde_json::Value {
+        status["pending_jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["name"] == rule)
+            .unwrap_or_else(|| panic!("no {rule} in {status}"))
+            .clone()
+    };
+    assert_eq!(pending("a")["submission_id"], number, "{status}");
+    assert_eq!(
+        pending("tail")["waiting_for_orphaned"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    let output = fake.output(&["status"]);
+    let said = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        said.contains(&format!("queued as SLURM job {number}")),
+        "{said}"
+    );
+}
+
+/// Before any job has ended, each unit of a mixed run names what runs it.
+#[test]
+fn status_tells_the_local_job_of_a_live_run_from_those_of_slurm() {
+    let fake = mixed(GATED_LOCAL);
+    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &[]);
+    let executor = |rule: &str| -> serde_json::Value {
+        let status = json(&fake.output(&["status", "--json", "--units"]).stdout);
+        let units = status["units"].as_array().unwrap().clone();
+        units.iter().find(|unit| unit["rule"] == rule).unwrap()["executor"].clone()
+    };
+    held_at_its_local_rule(&fake);
+    assert_eq!(executor("seed"), "local");
+    fake.write("go", "");
+    assert!(
+        fake.wait_for(|| fake.submissions().len() == 1),
+        "the job was never submitted: {}",
+        fake.log("un")
+    );
+    assert_eq!(executor("a"), "slurm");
+    fake.run_job(FIRST_ID);
+    assert!(
+        ended(&mut run, "the mixed run").success(),
+        "{}",
+        fake.log("un")
+    );
+}
+
+/// A later run registers the jobs of a living one as its own, which leaves
+/// the first without a row. Another command does not close it for all that.
+#[test]
+fn a_command_does_not_close_the_run_of_a_living_ox() {
+    let fake = mixed(GATED_LOCAL);
+    let run = ["run", "a.txt", "--executor", "slurm"];
+    let mut first = fake.spawn_env(&run, "un", &[]);
+    held_at_its_local_rule(&fake);
+    let first_run = fake.run_of("a");
+    let mut second = fake.spawn_env(&run, "deux", &[]);
+    assert!(
+        fake.wait_for(|| fake.run_of("a") != first_run),
+        "the second run never registered its jobs: {}",
+        fake.log("deux")
+    );
+
+    let output = fake.output(&["status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let (completed_at, _, _) = fake.run_row(&first_run);
+    assert_eq!(completed_at, None, "status closed the run of a living ox");
+
+    fake.write("go", "");
+    assert!(
+        fake.wait_for(|| fake.submissions().len() == 1),
+        "the job was never submitted: {}",
+        fake.log("un")
+    );
+    fake.run_job(FIRST_ID);
+    assert!(
+        ended(&mut first, "the first run").success(),
+        "{}",
+        fake.log("un")
+    );
+    assert!(
+        ended(&mut second, "the second run").success(),
+        "{}",
+        fake.log("deux")
+    );
+    let (completed_at, succeeded, _) = fake.run_row(&first_run);
+    assert!(completed_at.is_some(), "the first run did not close itself");
+    assert_eq!(succeeded, Some(2));
+}
+
 /// A second `ox run` while the first is alive neither submits the job again
 /// nor settles it: the claim makes it wait for its peer.
 #[test]
@@ -475,7 +819,11 @@ fn a_peer_run_neither_submits_nor_settles() {
     // The peer runs with the default lease, so the first `ox` reads as alive,
     // and its own `tail` is still to do, so it is a mixed run too: the claim
     // makes it wait instead of touching the job.
-    let mut peer = fake.spawn_env(&["run", "tail.txt", "--executor", "slurm"], "deux", &[]);
+    let mut peer = fake.spawn_env(
+        &["run", "tail.txt", "--executor", "slurm", "-vv"],
+        "deux",
+        &[],
+    );
     fake.run_job(jobs["a"]);
     assert!(
         ended(&mut first, "the first run").success(),
@@ -491,7 +839,7 @@ fn a_peer_run_neither_submits_nor_settles() {
     assert_eq!(fake.statuses()["a"], "completed");
     let peer_said = fake.log("deux");
     assert!(
-        !peer_said.contains("waiting for it instead of submitting it"),
+        !peer_said.contains(TAKEN_OVER),
         "the peer took a job of a living run over: {peer_said}"
     );
     assert!(
@@ -541,11 +889,13 @@ fn a_submission_that_cannot_be_recorded_is_cancelled() {
     );
 }
 
-/// Ctrl+C: the run cancels the SLURM jobs it has in flight and says so.
+/// Ctrl+C: the run cancels the SLURM jobs it has in flight and says so. It asks
+/// SLURM once: the grace period, here none, is for the processes of this host.
 #[test]
 fn an_interrupted_mixed_run_cancels_its_slurm_jobs() {
     let fake = mixed(MIXED_ONE);
-    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &SHORT_LEASE);
+    let no_grace = [SHORT_LEASE[0], ("OX_SHUTDOWN_GRACE_SECS", "0")];
+    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &no_grace);
     assert!(
         fake.wait_for(|| fake.submissions().len() == 1),
         "the job was never submitted: {}",
@@ -557,9 +907,155 @@ fn an_interrupted_mixed_run_cancels_its_slurm_jobs() {
     let status = ended(&mut run, "the interrupted run");
     assert_eq!(status.code(), Some(130), "{}", fake.log("un"));
     assert!(fake.is_cancelled(jobs["a"]), "{}", fake.state(jobs["a"]));
+    let orders = fake.calls("scancel");
+    assert_eq!(orders.len(), 1, "{orders:?}");
     // And it says so, rather than leave the job unaccounted for.
     let said = fake.log("un");
     assert!(said.contains("cancel"), "{said}");
+}
+
+/// Ctrl+C while a submission is under way: the job `sbatch` has is cancelled
+/// once SLURM has numbered it, and those that wait their turn are not
+/// submitted.
+#[test]
+fn an_interrupted_run_submits_nothing_more() {
+    let fake = mixed(MIXED_THREE);
+    fake.flag("hold", true);
+    let mut run = fake.spawn_env(
+        &[
+            "run",
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "--executor",
+            "slurm",
+            "-j",
+            "4",
+        ],
+        "un",
+        &SHORT_LEASE,
+    );
+    let with_status = |wanted: &str| {
+        let statuses = fake.statuses();
+        statuses.values().filter(|status| *status == wanted).count()
+    };
+    assert!(
+        fake.wait_for(|| fake.sbatch_calls() == 1 && with_status("running") == 3),
+        "no submission was under way: {}",
+        fake.log("un")
+    );
+    interrupt(&run);
+    assert!(
+        fake.wait_for(|| with_status("cancelled") == 3),
+        "the interruption was not recorded: {:?} {}",
+        fake.statuses(),
+        fake.log("un")
+    );
+    fake.flag("release", true);
+
+    let status = ended(&mut run, "the interrupted run");
+    assert_eq!(status.code(), Some(130), "{}", fake.log("un"));
+    assert_eq!(fake.sbatch_calls(), 1, "a job was submitted after Ctrl+C");
+    assert!(fake.is_cancelled(FIRST_ID), "{}", fake.state(FIRST_ID));
+    assert_eq!(with_status("cancelled"), 3, "{:?}", fake.statuses());
+}
+
+/// Ctrl+C in a terminal reaches every process `ox` runs there. `sbatch` is
+/// left to finish: SLURM may already have the job, and only its number
+/// cancels it.
+#[test]
+fn a_ctrl_c_during_a_submission_cancels_its_job() {
+    let fake = mixed(MIXED_ONE);
+    fake.flag("hold_answer", true);
+    let mut run = fake.spawn_in_terminal(&["run", "a.txt", "--executor", "slurm"], "un");
+    assert!(
+        fake.wait_for(|| fake.state(FIRST_ID) == "PENDING"),
+        "SLURM never had the job: {}",
+        fake.log("un")
+    );
+    ctrl_c(&run);
+    assert!(
+        fake.wait_for(|| fake.log("un").contains("Interrupted")),
+        "{}",
+        fake.log("un")
+    );
+    fake.flag("release", true);
+
+    let status = ended(&mut run, "the interrupted run");
+    assert_eq!(status.code(), Some(130), "{}", fake.log("un"));
+    assert!(fake.is_cancelled(FIRST_ID), "{}", fake.state(FIRST_ID));
+    assert_eq!(fake.statuses()["a"], "cancelled", "{:?}", fake.statuses());
+}
+
+/// A second Ctrl+C leaves at once and takes `sbatch` along: nothing submits a
+/// job once `ox` is gone, and the run says that SLURM may have one.
+#[test]
+fn a_second_ctrl_c_stops_sbatch_too() {
+    let fake = mixed(MIXED_ONE);
+    fake.flag("hold", true);
+    let mut run = fake.spawn_in_terminal(&["run", "a.txt", "--executor", "slurm"], "un");
+    assert!(
+        fake.wait_for(|| fake.sbatch_calls() == 1),
+        "the job was never submitted: {}",
+        fake.log("un")
+    );
+    ctrl_c(&run);
+    assert!(
+        fake.wait_for(|| fake.log("un").contains("Interrupted")),
+        "{}",
+        fake.log("un")
+    );
+    ctrl_c(&run);
+
+    let status = ended(&mut run, "the interrupted run");
+    let said = fake.log("un");
+    assert_eq!(status.code(), Some(130), "{said}");
+    assert!(said.contains("a submission was cut short"), "{said}");
+    assert!(
+        fake.wait_for(|| fake.at("slurm/sbatch_stopped").exists()),
+        "sbatch outlived ox"
+    );
+    assert_eq!(fake.statuses()["a"], "cancelled", "{:?}", fake.statuses());
+}
+
+/// Ctrl+C while SLURM does not answer, and again to leave at once: the job
+/// could not be cancelled. The run says so, and the row still leads to it.
+#[test]
+fn a_job_an_interruption_could_not_cancel_stays_recorded() {
+    let fake = mixed(MIXED_ONE);
+    let mut run = fake.spawn_env(&["run", "a.txt", "--executor", "slurm"], "un", &SHORT_LEASE);
+    assert!(
+        fake.wait_for(|| fake.submissions().len() == 1),
+        "the job was never submitted: {}",
+        fake.log("un")
+    );
+    let job = fake.submissions()["a"];
+    fake.flag("down", true);
+    interrupt(&run);
+    assert!(
+        fake.wait_for(|| fake
+            .log("un")
+            .contains(&format!("SLURM job {job} was not cancelled"))),
+        "{}",
+        fake.log("un")
+    );
+    interrupt(&run);
+    let status = ended(&mut run, "the interrupted run");
+    let said = fake.log("un");
+    assert_eq!(status.code(), Some(130), "{said}");
+    assert!(said.contains("1 job(s) may still be with SLURM"), "{said}");
+    assert!(!said.contains("a submission was cut short"), "{said}");
+
+    fake.flag("down", false);
+    let output = fake.output(&["status"]);
+    let said = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        said.contains(&format!("queued as SLURM job {job}")),
+        "{said}"
+    );
+    let output = fake.output(&["cancel", "a"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fake.is_cancelled(job), "{}", fake.state(job));
 }
 
 /// A retry replaces the number of the attempt that failed, so only the last
@@ -642,22 +1138,21 @@ shell = "cat out/a.txt out/b.txt > tail.txt"
     );
     // `tail` is local, so this run is mixed: the scheduler dispatches each
     // task, reads the `<array>_<index>` number of its row and waits for that
-    // task. Both are still queued, so what shows it took one over is that it
-    // asks SLURM about a task without submitting anything. The notice it
-    // emits is not rendered for the tasks of a sweep.
+    // task.
     let before = fake.sbatch_calls();
     let mut second = fake.spawn_env(
-        &["run", "tail.txt", "--executor", "slurm"],
+        &["run", "tail.txt", "--executor", "slurm", "-vv", "-j", "2"],
         "deux",
         &SHORT_LEASE,
     );
     assert!(
         fake.wait_for(|| {
-            fake.calls("sacct")
+            let said = fake.log("deux");
+            tasks
                 .iter()
-                .any(|call| tasks.iter().any(|task| call.contains(task.as_str())))
+                .all(|task| said.contains(&format!("SLURM job {task} from an earlier run")))
         }),
-        "the run did not wait for a task of the array: {} (rows {:?})",
+        "the run did not take the tasks of the array over: {} (rows {:?})",
         fake.log("deux"),
         fake.statuses()
     );

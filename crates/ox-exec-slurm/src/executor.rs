@@ -2,7 +2,7 @@
 //! completion via `sacct`/`squeue`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use ox_core::traits::executor::*;
 use crate::error::SlurmError;
 use crate::job_array::{self, JobArrayConfig};
 use crate::job_trace::JobTrace;
+use crate::slurm_cli::Interruption;
 use crate::slurm_rest::SlurmRestClient;
 use crate::status_parser;
 use crate::submission::SubmissionId;
@@ -132,6 +133,10 @@ pub trait JobRecords: Send + Sync {
     /// been submitted. Dropping the returned value releases it.
     fn lock(&self) -> Result<Box<dyn Send>, String>;
 
+    /// Whether `job` was cancelled since this run took it, read under that
+    /// lock: such a job is not submitted.
+    fn cancelled(&self, job: &JobId) -> Result<bool, String>;
+
     /// What the record holds for `job`, read under that lock: a job an
     /// earlier run left with SLURM is waited for, not submitted again.
     fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String>;
@@ -141,12 +146,16 @@ pub trait JobRecords: Send + Sync {
     fn record(&self, submissions: &[Submission]) -> Result<(), String>;
 
     /// Say where the job's log is now that its directory is gone.
-    fn relocate(&self, job: &JobId, log_path: &std::path::Path) -> Result<(), String>;
+    fn relocate(&self, job: &JobId, log_path: &Path) -> Result<(), String>;
 
-    /// What SLURM says the job's allocation used, as read with its end: the
-    /// hours of a job this process waited for come from that same answer,
-    /// and are unknown only when accounting did not give them.
-    fn used(&self, _job: &JobId, _record: &slurm_cli::SacctRecord) {}
+    /// How SLURM says the job ended, and what its allocation used: the hours
+    /// of a job this process waited for come from that same answer, and are
+    /// unknown only when accounting did not give them.
+    ///
+    /// Until this is called SLURM may still have the job, and the record must
+    /// lead back to it: a run that stops waiting calls its jobs cancelled or
+    /// failed whether or not SLURM did as it was told.
+    fn ended(&self, job: &JobId, record: &slurm_cli::SacctRecord);
 }
 
 /// What [`SlurmExecutor::submit_dag`] needs to know beyond the graph and the
@@ -166,6 +175,8 @@ pub struct SubmissionContext {
     /// next one, so that a submission cut short does not lose the jobs SLURM
     /// already has.
     pub records: Option<Arc<dyn JobRecords>>,
+    /// Whether the user stopped the run, read before each submission.
+    pub interruption: Arc<Interruption>,
 }
 
 impl std::fmt::Debug for SubmissionContext {
@@ -174,6 +185,7 @@ impl std::fmt::Debug for SubmissionContext {
             .field("in_flight", &self.in_flight)
             .field("definitions", &self.definitions.len())
             .field("records", &self.records.is_some())
+            .field("interruption", &self.interruption)
             .finish()
     }
 }
@@ -343,14 +355,88 @@ fn submit_refusal(unit: &job_array::Unit, refusal: SlurmError) -> SlurmError {
     ))
 }
 
-/// Internal tracking info for a submitted SLURM job.
-#[derive(Debug, Clone)]
-struct SlurmJobInfo {
-    slurm_job_id: SubmissionId,
-    #[allow(dead_code)] // Used in production for log collection
-    script_path: PathBuf,
-    #[allow(dead_code)] // Used for timeout detection
-    submitted_at: Instant,
+/// Where a job this process has in hand stands with SLURM.
+///
+/// Jobs are submitted one at a time, so a run of many jobs has some that wait
+/// their turn, and one `sbatch` has and has not numbered. Whoever cancels a job
+/// must not leave either to reach SLURM behind it (#85).
+#[derive(Debug)]
+enum Standing {
+    /// `sbatch` has the job: its number is about to be known.
+    Submitting,
+    /// SLURM has the job under this number.
+    At(SubmissionId),
+    /// SLURM took the order to cancel the job of this number, and has not
+    /// said that it ended.
+    Ending(SubmissionId),
+    /// Cancelled before `sbatch` was asked: the job is not submitted.
+    Withdrawn,
+}
+
+impl Standing {
+    fn number(&self) -> Option<&SubmissionId> {
+        match self {
+            Self::At(id) | Self::Ending(id) => Some(id),
+            Self::Submitting | Self::Withdrawn => None,
+        }
+    }
+}
+
+/// What became of a job this run had to give to SLURM.
+enum Placed {
+    /// SLURM has it: its number, and the directory it writes in.
+    At(SubmissionId, PathBuf),
+    /// It was cancelled before SLURM had it.
+    Cancelled,
+    /// An earlier run left SLURM another job under the same name. The two
+    /// would write the same files, so this one cannot run yet.
+    Refused(String),
+}
+
+/// What a job another `ox` left with SLURM is to this run.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// The job this run wants: it waits for that one.
+    Ours,
+    /// Nothing to wait for: this run submits its own.
+    Nothing,
+    /// A job of the same name that computes something else, and why.
+    Other(String),
+}
+
+/// Judge a job a peer left, from the `state` SLURM gives it, the exit code its
+/// own record ends with, and what `changed` since it was submitted.
+///
+/// A completion is this run's as well. A failure or a cancellation is not: it
+/// was about the run of the peer, and this one submits the job again, as a run
+/// started later would (ADR-012). A job SLURM does not know has ended, except
+/// through `slurmrestd`, which may not show one it has just accepted.
+fn left_by_a_peer(
+    state: Option<&str>,
+    exit_code: Option<i32>,
+    changed: Option<String>,
+    cli: bool,
+) -> Left {
+    let (over, completed) = match state {
+        Some(state) => (
+            status_parser::is_terminal(state),
+            status_parser::slurm_state_to_job_status(state) == JobStatus::Completed,
+        ),
+        None => (exit_code.is_some() || cli, exit_code == Some(0)),
+    };
+    match changed {
+        Some(why) if !over => Left::Other(why),
+        None if !over || completed => Left::Ours,
+        _ => Left::Nothing,
+    }
+}
+
+/// Why a job that SLURM still has keeps this run from running its own.
+pub fn still_with_slurm(job: &JobId, slurm_job_id: &SubmissionId, why: &str) -> String {
+    format!(
+        "job '{job}' is still with SLURM (job {slurm_job_id}), but {why}; cancel it with \
+         'ox cancel {job}' or wait for its end, then run again"
+    )
 }
 
 /// Workspace state held between `prepare_workspace` and `finalize_workspace`.
@@ -380,8 +466,10 @@ struct SlurmWorkspaceState {
 #[derive(Debug)]
 pub struct SlurmExecutor {
     config: SlurmConfig,
-    /// Maps OxyMake job IDs to SLURM job tracking info.
-    running_jobs: Arc<Mutex<HashMap<String, SlurmJobInfo>>>,
+    /// Where each job stands with SLURM, by OxyMake job ID.
+    standing: Mutex<HashMap<String, Standing>>,
+    /// Told when a submission has ended, whatever it gave.
+    numbered: tokio::sync::Notify,
     /// Nodes that failed during this run — excluded from future submissions.
     excluded_nodes: Arc<Mutex<HashSet<String>>>,
     /// Event bus for structured diagnostic output.
@@ -395,9 +483,7 @@ pub struct SlurmExecutor {
     rest_client: Option<SlurmRestClient>,
     /// One question per round for every job in flight.
     round: Mutex<Round>,
-    /// One submission at a time in this process. The lock a record is taken
-    /// under belongs to the operating system, so a second `execute` waiting
-    /// for it would block a runtime thread while the holder awaits `sbatch`.
+    /// One submission at a time in this process: see [`Self::place`].
     submitting: Mutex<()>,
     /// The directory of a job this run adopted rather than submitted: the
     /// one the earlier run gave it, which holds its log and its end.
@@ -495,13 +581,7 @@ impl SlurmExecutor {
             }
             // The lock is held across the question, so one of them is asked
             // and every other job of the round reads its answer.
-            let ids: Vec<SubmissionId> = self
-                .running_jobs
-                .lock()
-                .await
-                .values()
-                .map(|info| info.slurm_job_id.clone())
-                .collect();
+            let ids = self.numbers().await;
             let answer = self.observe(&ids).await.ok();
             let asked: HashSet<SubmissionId> = ids.iter().cloned().collect();
             round.state.retain(|id, _| asked.contains(id));
@@ -558,7 +638,8 @@ impl SlurmExecutor {
         });
         Self {
             config,
-            running_jobs: Arc::new(Mutex::new(HashMap::new())),
+            standing: Mutex::new(HashMap::new()),
+            numbered: tokio::sync::Notify::new(),
             excluded_nodes: Arc::new(Mutex::new(HashSet::new())),
             event_bus,
             skip_jobs: Mutex::new(HashSet::new()),
@@ -628,6 +709,10 @@ impl SlurmExecutor {
         self.submission.lock().await.records.clone()
     }
 
+    async fn interruption(&self) -> Arc<Interruption> {
+        Arc::clone(&self.submission.lock().await.interruption)
+    }
+
     /// Identity of what `job` computes, written beside its script so a later
     /// run can tell whether its rule has changed.
     async fn definition_of(&self, job: &JobId) -> Option<String> {
@@ -650,6 +735,18 @@ impl SlurmExecutor {
         Ok(())
     }
 
+    /// Cancel one job of this process, and say so when that failed: whoever
+    /// asked may have no one to report it to, and SLURM still has the job.
+    async fn take_back(&self, slurm_job_id: &SubmissionId) -> Result<(), SlurmError> {
+        let cancelled = self
+            .cancel_slurm_jobs(std::slice::from_ref(slurm_job_id))
+            .await;
+        if let Err(e) = &cancelled {
+            eprintln!("warning: SLURM job {slurm_job_id} was not cancelled: {e}");
+        }
+        cancelled
+    }
+
     /// Emit a structured diagnostic message on the event bus.
     fn emit_message(&self, message: impl Into<String>) {
         self.event_bus.emit(Event::ExecutorMessage {
@@ -663,29 +760,47 @@ impl SlurmExecutor {
         self.excluded_nodes.lock().await.iter().cloned().collect()
     }
 
-    /// Tell the record what SLURM said the job's allocation used.
-    async fn used(&self, job_id: &JobId, record: &slurm_cli::SacctRecord) {
-        if let Some(records) = self.records().await {
-            records.used(job_id, record);
+    /// Take note of how SLURM says a job of this run ended.
+    async fn ended(
+        &self,
+        job_id: &JobId,
+        record: &slurm_cli::SacctRecord,
+        ctx: &ExecContext,
+    ) -> JobResult {
+        if status_parser::is_cancelled(&record.state) {
+            self.note_cancellation(job_id);
         }
+        if let Some(records) = self.records().await {
+            records.ended(job_id, record);
+        }
+        self.standing.lock().await.remove(job_id.as_str());
+        let log_path = ctx.log_dir.join(format!("{job_id}.log"));
+        record_to_job_result(job_id, record, log_path)
     }
 
     /// Keep a cancellation apart from a fault, so the scheduler does not
-    /// retry it. A time limit, a lost node and memory stay failures.
-    fn note_cancellation(&self, job_id: &JobId, state: &str) {
-        if status_parser::slurm_state_to_job_status(state) == JobStatus::Cancelled
-            && let Ok(mut cancelled) = self.cancelled.lock()
-        {
+    /// retry it. A time limit, a lost node, a preemption and memory stay
+    /// failures.
+    fn note_cancellation(&self, job_id: &JobId) {
+        if let Ok(mut cancelled) = self.cancelled.lock() {
             cancelled.insert(job_id.to_string());
         }
+    }
+
+    /// The jobs SLURM has from this process, by number.
+    async fn numbers(&self) -> Vec<SubmissionId> {
+        let standing = self.standing.lock().await;
+        let numbers = standing.values().filter_map(Standing::number);
+        numbers.cloned().collect()
     }
 
     /// Submit one job and return what SLURM numbered it.
     async fn submit(
         &self,
         job: &ConcreteJob,
-        script_path: &std::path::Path,
+        script_path: &Path,
         ctx: &ExecContext,
+        interruption: &Interruption,
     ) -> Result<SubmissionId, SlurmError> {
         let slurm_job_id = if let Some(ref client) = self.rest_client {
             let script_content = tokio::fs::read_to_string(script_path).await?;
@@ -704,70 +819,180 @@ impl SlurmExecutor {
             });
             SubmissionId::of_job(client.submit_job(&request).await?)
         } else {
-            slurm_cli::sbatch(script_path).await?
+            slurm_cli::sbatch(script_path, interruption).await?
         };
         self.emit_message(format!("Submitted {} as SLURM job {slurm_job_id}", job.id));
         Ok(slurm_job_id)
     }
 
-    /// The same, for a run that keeps a record of its jobs: it adopts the job
-    /// an earlier run left with SLURM, and records its own submission before
-    /// anything else may read that record.
+    /// Give `job` to SLURM, or take over what an earlier run gave it, and
+    /// keep where the job then stands.
+    async fn place(
+        &self,
+        job: &ConcreteJob,
+        script_path: &Path,
+        ctx: &ExecContext,
+    ) -> Result<Placed, SlurmError> {
+        // One at a time in this process: the lock a record is taken under
+        // belongs to the operating system, and a second waiter would block a
+        // runtime thread while this one awaits `sbatch`.
+        let _one_at_a_time = self.submitting.lock().await;
+        let placed = match self.records().await {
+            Some(records) => self.place_recorded(job, script_path, ctx, &records).await,
+            // Without a record there is nothing to adopt and nothing to keep
+            // the number in: a submission by `submit_dag` records its own.
+            None => self.sbatch(job, script_path, ctx).await,
+        };
+        let withdrawn = {
+            let mut standing = self.standing.lock().await;
+            let before = standing.remove(job.id.as_str());
+            if let Ok(Placed::At(id, _)) = &placed {
+                standing.insert(job.id.to_string(), Standing::At(id.clone()));
+            }
+            matches!(before, Some(Standing::Withdrawn))
+        };
+        self.numbered.notify_waiters();
+        match placed {
+            // Cancelled while it was being taken over: SLURM has it all the
+            // same, under the number the record gave.
+            Ok(Placed::At(id, _)) if withdrawn => {
+                let _ = self.take_back(&id).await;
+                self.standing.lock().await.remove(job.id.as_str());
+                Ok(Placed::Cancelled)
+            }
+            placed => placed,
+        }
+    }
+
+    /// Submit `job`, unless it was cancelled while it waited its turn.
+    async fn sbatch(
+        &self,
+        job: &ConcreteJob,
+        script_path: &Path,
+        ctx: &ExecContext,
+    ) -> Result<Placed, SlurmError> {
+        {
+            let mut standing = self.standing.lock().await;
+            if matches!(standing.get(job.id.as_str()), Some(Standing::Withdrawn)) {
+                return Ok(Placed::Cancelled);
+            }
+            standing.insert(job.id.to_string(), Standing::Submitting);
+        }
+        let interruption = self.interruption().await;
+        let slurm_job_id = self.submit(job, script_path, ctx, &interruption).await?;
+        Ok(Placed::At(slurm_job_id, directory_of(script_path)))
+    }
+
+    /// The same, for a run that keeps a record of its jobs: it takes over the
+    /// job an earlier run left with SLURM, and records its own submission
+    /// before anything else may read that record.
     ///
     /// The record is locked from before `sbatch` until the number is in it.
     /// A number that could not be recorded is cancelled at once: no later
     /// command could reach that job, and the next run would submit it again.
-    async fn submit_recorded(
+    async fn place_recorded(
         &self,
         job: &ConcreteJob,
-        script_path: &std::path::Path,
+        script_path: &Path,
         ctx: &ExecContext,
         records: &Arc<dyn JobRecords>,
-    ) -> Result<(SubmissionId, PathBuf), SlurmError> {
+    ) -> Result<Placed, SlurmError> {
         let failed = |message: String| SlurmError::SubmitFailed(message);
-        // One at a time in this process, because the lock below is held by
-        // the operating system and a second waiter would block a runtime
-        // thread while this one awaits `sbatch`.
-        let _one_at_a_time = self.submitting.lock().await;
         let taking = Arc::clone(records);
         let locked = tokio::task::spawn_blocking(move || taking.lock())
             .await
             .map_err(|e| failed(format!("could not take the submission lock: {e}")))?
             .map_err(failed)?;
+        if records.cancelled(&job.id).map_err(failed)? {
+            return Ok(Placed::Cancelled);
+        }
 
-        let first_attempt = self.attempted.lock().await.insert(job.id.to_string());
+        let first_attempt = !self.attempted.lock().await.contains(job.id.as_str());
         if first_attempt && let Some(recorded) = records.recorded(&job.id).map_err(failed)? {
+            let id = recorded.slurm_job_id;
             let work_dir = recorded
                 .work_dir
-                .unwrap_or_else(|| script_path.parent().unwrap_or(script_path).to_path_buf());
-            drop(locked);
-            self.adopted
-                .lock()
-                .await
-                .insert(job.id.to_string(), work_dir.clone());
-            self.emit_message(format!(
-                "{} is SLURM job {} from an earlier run — waiting for it instead of submitting it",
-                job.id, recorded.slurm_job_id
-            ));
-            return Ok((recorded.slurm_job_id, work_dir));
+                .unwrap_or_else(|| directory_of(script_path));
+            match self.left(job, &id, &work_dir).await? {
+                Left::Ours => {
+                    self.attempted.lock().await.insert(job.id.to_string());
+                    let mut adopted = self.adopted.lock().await;
+                    adopted.insert(job.id.to_string(), work_dir.clone());
+                    self.emit_message(format!(
+                        "{} is SLURM job {id} from an earlier run — waiting for it instead of submitting it",
+                        job.id
+                    ));
+                    return Ok(Placed::At(id, work_dir));
+                }
+                Left::Other(why) => {
+                    return Ok(Placed::Refused(still_with_slurm(&job.id, &id, &why)));
+                }
+                Left::Nothing => {}
+            }
         }
 
-        let work_dir = script_path.parent().unwrap_or(script_path).to_path_buf();
-        let slurm_job_id = self.submit(job, script_path, ctx).await?;
-        let submission = Submission {
-            job_id: job.id.clone(),
-            slurm_job_id: slurm_job_id.clone(),
-            log_path: work_dir.join(job_script::log_name(&slurm_job_id)),
+        self.attempted.lock().await.insert(job.id.to_string());
+        let interruption = self.interruption().await;
+        let Some(_until_recorded) = interruption.submitting() else {
+            return Ok(Placed::Cancelled);
         };
-        if let Err(failure) = records.record(std::slice::from_ref(&submission)) {
-            let cancelled = self
-                .cancel_slurm_jobs(std::slice::from_ref(&slurm_job_id))
-                .await;
-            return Err(unrecorded_job(&job.id, &slurm_job_id, &failure, cancelled));
+        let placed = self.sbatch(job, script_path, ctx).await?;
+        if let Placed::At(id, work_dir) = &placed {
+            let submission = Submission {
+                job_id: job.id.clone(),
+                slurm_job_id: id.clone(),
+                log_path: work_dir.join(job_script::log_name(id)),
+            };
+            if let Err(failure) = records.record(std::slice::from_ref(&submission)) {
+                let cancelled = self.cancel_slurm_jobs(std::slice::from_ref(id)).await;
+                return Err(unrecorded_job(&job.id, id, &failure, cancelled));
+            }
         }
         drop(locked);
-        Ok((slurm_job_id, work_dir))
+        Ok(placed)
     }
+
+    /// What the job SLURM numbered `id` for another `ox`, in `work_dir`, is to
+    /// this run.
+    ///
+    /// Those SLURM had when the run started were compared then, and asking
+    /// about each of them again would cost a question a job. One recorded
+    /// since — by a peer this run waited for, and that died — was not.
+    async fn left(
+        &self,
+        job: &ConcreteJob,
+        id: &SubmissionId,
+        work_dir: &Path,
+    ) -> Result<Left, SlurmError> {
+        let (known, definition) = {
+            let context = self.submission.lock().await;
+            (
+                context.in_flight.get(&job.id) == Some(id),
+                context.definitions.get(&job.id).cloned(),
+            )
+        };
+        if known {
+            return Ok(Left::Ours);
+        }
+        let trace = JobTrace::new(work_dir);
+        let changed = definition.and_then(|definition| trace.changed(job, &definition));
+        let state = self
+            .observe(std::slice::from_ref(id))
+            .await?
+            .remove(id)
+            .map(|record| record.state);
+        Ok(left_by_a_peer(
+            state.as_deref(),
+            trace.end().map(|end| end.exit_code),
+            changed,
+            self.rest_client.is_none(),
+        ))
+    }
+}
+
+/// The directory of a job, from the path of its script.
+fn directory_of(script_path: &Path) -> PathBuf {
+    script_path.parent().unwrap_or(script_path).to_path_buf()
 }
 
 impl Executor for SlurmExecutor {
@@ -817,15 +1042,8 @@ impl Executor for SlurmExecutor {
         // Cancel all tracked jobs, one by one: a refusal must not spare the
         // others. A task of an array is named as such, so cancelling one
         // leaves the others.
-        let ids: Vec<SubmissionId> = self
-            .running_jobs
-            .lock()
-            .await
-            .values()
-            .map(|info| info.slurm_job_id.clone())
-            .collect();
-        for id in ids {
-            let _ = self.cancel_slurm_jobs(&[id]).await;
+        for id in self.numbers().await {
+            let _ = self.take_back(&id).await;
         }
 
         // Report excluded nodes.
@@ -909,31 +1127,23 @@ impl Executor for SlurmExecutor {
 
         // The number, and the directory the job writes in: its own, or the
         // one of the earlier run this one takes the job over from.
-        let (slurm_job_id, work_dir) = match self.records().await {
-            Some(records) => {
-                self.submit_recorded(job, &script_path, ctx, &records)
-                    .await?
-            }
-            // Without a record there is nothing to adopt and nothing to keep
-            // the number in: a submission by `submit_dag` records its own.
-            None => (
-                self.submit(job, &script_path, ctx).await?,
-                workspace.work_dir.clone(),
-            ),
+        let not_run = |why: String| JobResult {
+            job_id: job.id.clone(),
+            exit_code: 1,
+            duration: Duration::ZERO,
+            peak_memory_bytes: None,
+            cpu_time: None,
+            log_path: None,
+            stderr_tail: Some(why),
         };
-
-        // Track the job.
-        {
-            let mut running = self.running_jobs.lock().await;
-            running.insert(
-                job.id.to_string(),
-                SlurmJobInfo {
-                    slurm_job_id: slurm_job_id.clone(),
-                    script_path: script_path.clone(),
-                    submitted_at: Instant::now(),
-                },
-            );
-        }
+        let (slurm_job_id, work_dir) = match self.place(job, &script_path, ctx).await? {
+            Placed::At(slurm_job_id, work_dir) => (slurm_job_id, work_dir),
+            Placed::Cancelled => {
+                self.note_cancellation(&job.id);
+                return Ok(not_run("cancelled before it was submitted to SLURM".into()));
+            }
+            Placed::Refused(why) => return Ok(not_run(why)),
+        };
 
         // Wait for the job's end, one question a round for every job this
         // process has in flight.
@@ -941,7 +1151,7 @@ impl Executor for SlurmExecutor {
         loop {
             let (round, seen) = self.next_round(&slurm_job_id, read).await;
             read = round;
-            match seen {
+            let record = match seen {
                 Seen::Known(record) if status_parser::is_terminal(&record.state) => {
                     // Handle node failure — add to exclusion set.
                     if status_parser::is_node_failure(&record.state) && !record.node.is_empty() {
@@ -952,53 +1162,36 @@ impl Executor for SlurmExecutor {
                             record.node
                         ));
                     }
-                    self.note_cancellation(&job.id, &record.state);
-                    self.used(&job.id, &record).await;
-                    self.running_jobs.lock().await.remove(job.id.as_str());
-                    let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                    return Ok(record_to_job_result(&job.id, &record, log_path));
+                    *record
                 }
                 // Accounting may lag behind the end of a job that has left
                 // the queue: it is asked about twice before anything is
                 // concluded.
                 Seen::Absent(rounds) if rounds > 1 => {
-                    let trace = JobTrace::new(&work_dir);
-                    let end = trace.end();
+                    let end = JobTrace::new(&work_dir).end();
                     // A task of an array SLURM has no answer for and whose
                     // log it never opened did not run: it was cancelled
                     // before it started, or what it waited for failed.
                     let log = work_dir.join(job_script::log_name(&slurm_job_id));
                     if end.is_none() && never_ran(&slurm_job_id, log.exists()) {
-                        self.note_cancellation(&job.id, "CANCELLED");
-                        self.running_jobs.lock().await.remove(job.id.as_str());
-                        let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                        let record = slurm_cli::SacctRecord::from_state(
-                            slurm_job_id.clone(),
-                            "CANCELLED".into(),
-                        );
-                        self.used(&job.id, &record).await;
-                        return Ok(record_to_job_result(&job.id, &record, log_path));
-                    }
-                    match absent_outcome(end, self.rest_client.is_none()) {
-                        Absent::Ended(end) => {
-                            let record =
-                                slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end);
-                            self.note_cancellation(&job.id, &record.state);
-                            self.used(&job.id, &record).await;
-                            self.running_jobs.lock().await.remove(job.id.as_str());
-                            let log_path = ctx.log_dir.join(format!("{}.log", job.id));
-                            return Ok(record_to_job_result(&job.id, &record, log_path));
+                        slurm_cli::SacctRecord::from_state(slurm_job_id.clone(), "CANCELLED".into())
+                    } else {
+                        match absent_outcome(end, self.rest_client.is_none()) {
+                            Absent::Ended(end) => {
+                                slurm_cli::SacctRecord::from_end(slurm_job_id.clone(), &end)
+                            }
+                            Absent::Lost => {
+                                self.standing.lock().await.remove(job.id.as_str());
+                                return Err(SlurmError::JobNotFound { slurm_job_id });
+                            }
+                            Absent::Waiting => continue,
                         }
-                        Absent::Lost => {
-                            self.running_jobs.lock().await.remove(job.id.as_str());
-                            return Err(SlurmError::JobNotFound { slurm_job_id });
-                        }
-                        Absent::Waiting => {}
                     }
                 }
                 // A failed question says nothing about any job of the round.
-                Seen::Known(_) | Seen::Absent(_) | Seen::Unavailable => {}
-            }
+                Seen::Known(_) | Seen::Absent(_) | Seen::Unavailable => continue,
+            };
+            return Ok(self.ended(&job.id, &record, ctx).await);
         }
     }
 
@@ -1060,29 +1253,57 @@ impl Executor for SlurmExecutor {
         Ok(())
     }
 
+    /// Once this returns, SLURM does not have the job or was told to cancel
+    /// it, wherever the submission stood.
+    ///
+    /// It is told once. The scheduler comes back here every grace period, to
+    /// kill what outlives its cancellation; SLURM does that on its own clock,
+    /// and a run of many jobs would only repeat itself to a shared controller.
+    /// A refusal is another matter: that job is named again.
     async fn cancel(&self, job_id: &JobId) -> Result<(), Self::Error> {
-        let slurm_job_id = self
-            .running_jobs
-            .lock()
-            .await
-            .get(job_id.as_str())
-            .map(|info| info.slurm_job_id.clone());
-        match slurm_job_id {
-            Some(id) => self.cancel_slurm_jobs(&[id]).await,
-            None => Ok(()),
+        loop {
+            // Listened to before the state is read, so that a number given
+            // in between is not missed.
+            let numbered = self.numbered.notified();
+            tokio::pin!(numbered);
+            numbered.as_mut().enable();
+            let slurm_job_id = {
+                let mut standing = self.standing.lock().await;
+                match standing.get(job_id.as_str()) {
+                    Some(Standing::At(id)) => Some(id.clone()),
+                    Some(Standing::Submitting) => None,
+                    Some(Standing::Ending(_)) => return Ok(()),
+                    Some(Standing::Withdrawn) | None => {
+                        standing.insert(job_id.to_string(), Standing::Withdrawn);
+                        return Ok(());
+                    }
+                }
+            };
+            let Some(id) = slurm_job_id else {
+                numbered.await;
+                continue;
+            };
+            self.take_back(&id).await?;
+            let mut standing = self.standing.lock().await;
+            if let Some(standing) = standing.get_mut(job_id.as_str())
+                && standing.number() == Some(&id)
+            {
+                *standing = Standing::Ending(id);
+            }
+            return Ok(());
         }
     }
 
     async fn poll_status(&self, job_id: &JobId) -> Result<JobStatus, Self::Error> {
         let slurm_job_id = {
-            let running = self.running_jobs.lock().await;
-            running
+            let standing = self.standing.lock().await;
+            standing
                 .get(job_id.as_str())
+                .and_then(Standing::number)
+                .cloned()
                 .ok_or_else(|| SlurmError::JobNotTracked {
                     job_id: job_id.to_string(),
                 })?
-                .slurm_job_id
-                .clone()
             // The lock is released before the query.
         };
         let record = self
@@ -1299,6 +1520,10 @@ impl Executor for SlurmExecutor {
                 scripts[0].1.clone()
             };
 
+            let _until_recorded = context
+                .interruption
+                .submitting()
+                .ok_or(SlurmError::Interrupted)?;
             let mut retried = false;
             let submitted = loop {
                 let outcome = if let Some(ref client) = self.rest_client {
@@ -1332,6 +1557,7 @@ impl Executor for SlurmExecutor {
                             after_ok: &after,
                             corresponding_array: corresponding.as_deref(),
                         },
+                        &context.interruption,
                     )
                     .await
                 };
@@ -1391,19 +1617,13 @@ impl Executor for SlurmExecutor {
                     .map_err(|e| unrecorded(unit, &submitted, &e))?;
             }
 
-            for ((task, slurm_job_id), (_, script_path, _)) in
-                unit.tasks.iter().zip(&identifiers).zip(&scripts)
-            {
+            for (task, slurm_job_id) in unit.tasks.iter().zip(&identifiers) {
                 ox_to_slurm.insert(task.job.clone(), slurm_job_id.clone());
                 job_submissions.insert(task.job.to_string(), slurm_job_id.to_string());
-                self.running_jobs.lock().await.insert(
-                    task.job.to_string(),
-                    SlurmJobInfo {
-                        slurm_job_id: slurm_job_id.clone(),
-                        script_path: script_path.clone(),
-                        submitted_at: Instant::now(),
-                    },
-                );
+                self.standing
+                    .lock()
+                    .await
+                    .insert(task.job.to_string(), Standing::At(slurm_job_id.clone()));
             }
 
             if after.is_empty() && corresponding.is_none() {
@@ -1549,6 +1769,72 @@ mod tests {
         assert_eq!(absent_outcome(Some(7), false), Absent::Ended(7));
         assert_eq!(absent_outcome(None::<u32>, true), Absent::Lost);
         assert_eq!(absent_outcome(None::<u32>, false), Absent::Waiting);
+    }
+
+    /// A run that waited for a peer finds the job that peer left with SLURM
+    /// when it died. It waits for that job, takes its completion, or submits
+    /// its own — and never beside one that still runs (#85).
+    #[test]
+    fn a_job_a_dead_peer_left_is_judged_before_it_is_taken_over() {
+        use super::{Left, left_by_a_peer};
+        let same = |state, exit_code, cli| left_by_a_peer(state, exit_code, None, cli);
+        for state in ["PENDING", "RUNNING", "COMPLETING", "COMPLETED"] {
+            assert_eq!(same(Some(state), None, true), Left::Ours, "{state}");
+        }
+        for state in ["CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL"] {
+            assert_eq!(same(Some(state), None, true), Left::Nothing, "{state}");
+        }
+        // SLURM no longer names the job: its own record tells its end, and
+        // without one only `slurmrestd` leaves a doubt.
+        assert_eq!(same(None, Some(0), true), Left::Ours);
+        assert_eq!(same(None, Some(3), true), Left::Nothing);
+        assert_eq!(same(None, None, true), Left::Nothing);
+        assert_eq!(same(None, None, false), Left::Ours);
+
+        // The rule or an input has changed: what the job computes is not what
+        // this run wants, and the two would write the same files.
+        let changed = |state, cli| left_by_a_peer(state, None, Some("its rule".into()), cli);
+        let other = Left::Other("its rule".into());
+        assert_eq!(changed(Some("RUNNING"), true), other);
+        assert_eq!(changed(None, false), other);
+        assert_eq!(changed(Some("COMPLETED"), true), Left::Nothing);
+        assert_eq!(changed(None, true), Left::Nothing);
+    }
+
+    /// A run submits its jobs one at a time. One cancelled while it waits its
+    /// turn never reaches `sbatch`; one that `sbatch` has is cancelled as soon
+    /// as it has a number (#85).
+    #[tokio::test]
+    async fn a_cancellation_finds_a_job_wherever_its_submission_stands() {
+        let executor = Arc::new(SlurmExecutor::new(SlurmConfig::default(), EventBus::new()));
+        let job = JobId::from("a");
+        executor.cancel(&job).await.unwrap();
+        let standing = executor.standing.lock().await;
+        assert!(matches!(standing.get("a"), Some(Standing::Withdrawn)));
+        drop(standing);
+
+        // `sbatch` has it: the cancellation waits for the answer, here a
+        // refusal, and only then says there is nothing left to cancel.
+        let job = JobId::from("b");
+        executor
+            .standing
+            .lock()
+            .await
+            .insert("b".into(), Standing::Submitting);
+        let cancelling = {
+            let executor = Arc::clone(&executor);
+            let job = job.clone();
+            tokio::spawn(async move { executor.cancel(&job).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!cancelling.is_finished(), "the submission is not over");
+        executor.standing.lock().await.remove("b");
+        executor.numbered.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), cancelling)
+            .await
+            .expect("the cancellation saw the end of the submission")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

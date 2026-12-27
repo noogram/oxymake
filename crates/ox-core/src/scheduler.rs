@@ -124,6 +124,10 @@ const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// `0` escalates immediately; a value that does not parse is ignored.
 const SHUTDOWN_GRACE_ENV: &str = "OX_SHUTDOWN_GRACE_SECS";
 
+/// Shortest time before a job that outlived its kill is killed again, so that
+/// a grace period of 0 does not make a busy loop of it.
+const KILL_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
 /// The shutdown grace period for this process.
 fn shutdown_grace() -> Duration {
     std::env::var(SHUTDOWN_GRACE_ENV)
@@ -493,7 +497,9 @@ pub async fn run_scheduler_with_cache<E: Executor + 'static>(
 /// (ADR-012, issue #3).
 ///
 /// When a `claimer` is provided, every job is claimed through
-/// [`JobClaim::claim`] **before** it is dispatched. A job whose claim is lost
+/// [`JobClaim::claim`] **before** it is dispatched, and only once it can
+/// start: a job that waits for a slot or for resources stays unclaimed, free
+/// for a peer to run and for the user to cancel. A job whose claim is lost
 /// is never launched by this session: it stays `Pending` while the scheduler
 /// polls [`JobClaim::peer_state`] every gate poll interval (500 ms, observing the
 /// `shutdown` signal like a pending gate) and then consumes the owner's
@@ -700,6 +706,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
     // still in flight is hard-killed. `None` once the escalation has fired
     // (or while no shutdown is in progress).
     let mut hard_kill_at: Option<Instant> = None;
+    let mut escalated = false;
     // Gates this run has already registered with the checker and announced
     // via `GateReached`; the poll loop revisits pending gates every
     // GATE_POLL_INTERVAL and must not re-register or re-announce them.
@@ -770,33 +777,62 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                     dispatch_reasons.remove(job_id);
                 }
 
-                // Cooperative claim (ADR-012): ask the shared state whether a
-                // peer session already owns this job. A lost claim is the
-                // scheduling gate — the job is parked in `peer_waits` and this
-                // session never launches it. A cache hit needs no claim: the
-                // job is not executed here either way. The claim is idempotent
-                // per session, so a job deferred below (budget / semaphore) is
-                // simply claimed again on its next dispatch attempt.
-                if !cached
-                    && let Some(ref claimer) = claimer
-                    && let ClaimOutcome::Lost { owner } = claimer.claim(job_id).await
-                {
-                    let parked = {
+                // Cooperative claim (ADR-012): ask the shared state whether this
+                // session may run the job. A lost claim is the scheduling gate —
+                // the job is parked in `peer_waits` and never launched here. A
+                // cache hit needs no claim, because the job is not executed
+                // either way, unless something forces it to run again.
+                //
+                // Only a job that can start now is claimed: `ox cancel` and the
+                // peers read a claim as "that session is running it", so a job
+                // that waits for a slot has to stay `pending` (#85). This loop
+                // alone takes slots and budget, so what is free here still is at
+                // the dispatch lock below.
+                let runs = !cached || state.lock().await.force_rerun.contains(job_id);
+                if runs && let Some(ref claimer) = claimer {
+                    {
                         let mut s = state.lock().await;
-                        if matches!(s.get_status(job_id), Some(JobLifecycle::Ready)) {
-                            s.set_status(job_id.clone(), JobLifecycle::Pending);
-                            true
-                        } else {
-                            false // cancelled meanwhile (H6) — drop it
+                        if !s.resource_budget.fits_units(&demands[job_id]) {
+                            s.defer(job_id);
+                            continue;
                         }
-                    };
-                    if parked {
-                        // The peer may change outputs before we reclaim
-                        // this job, making our earlier reason obsolete.
-                        dispatch_reasons.remove(job_id);
-                        peer_waits.park(job_id.clone(), owner, event_bus);
+                        if semaphore.available_permits() == 0 {
+                            ready[idx..].iter().for_each(|waiting| s.defer(waiting));
+                            break;
+                        }
                     }
-                    continue;
+                    match claimer.claim(job_id).await {
+                        ClaimOutcome::Won => {}
+                        ClaimOutcome::Lost { owner } => {
+                            // The peer may change outputs before we reclaim
+                            // this job, making our earlier reason obsolete.
+                            dispatch_reasons.remove(job_id);
+                            if state
+                                .lock()
+                                .await
+                                .leave_ready(job_id, JobLifecycle::Pending)
+                            {
+                                peer_waits.park(job_id.clone(), owner, event_bus);
+                            }
+                            continue;
+                        }
+                        ClaimOutcome::Cancelled => {
+                            if state
+                                .lock()
+                                .await
+                                .leave_ready(job_id, JobLifecycle::Cancelled)
+                            {
+                                event_bus.emit(Event::JobCancelled {
+                                    job_id: job_id.clone(),
+                                    reason: "cancelled by the user before it started".into(),
+                                });
+                                let executor = executor.as_ref();
+                                cancel_downstream(job_id, &state, graph, event_bus, executor).await;
+                                skipped_this_iter = true;
+                            }
+                            continue;
+                        }
+                    }
                 }
 
                 // A shutdown signalled while this job was being checked (cache
@@ -845,18 +881,14 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                     } else if !s.resource_budget.fits_units(&demands[job_id]) {
                         // 1. Resource budget gate — defer this job if it
                         //    doesn't fit; smaller jobs may still proceed.
-                        s.ready_frontier.insert(job_id.clone());
-                        s.set_status(job_id.clone(), JobLifecycle::Pending);
+                        s.defer(job_id);
                         DispatchOutcome::Deferred
                     } else {
                         // 2. Semaphore gate — stop dispatching entirely
                         //    when max_jobs is saturated.
                         match semaphore.clone().try_acquire_owned() {
                             Err(_) => {
-                                for remaining_id in &ready[idx..] {
-                                    s.ready_frontier.insert(remaining_id.clone());
-                                    s.set_status(remaining_id.clone(), JobLifecycle::Pending);
-                                }
+                                ready[idx..].iter().for_each(|waiting| s.defer(waiting));
                                 DispatchOutcome::SemaphoreFull
                             }
                             Ok(permit) => {
@@ -1103,7 +1135,13 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                 .iter()
                 .any(|j| matches!(s.get_status(j), Some(JobLifecycle::Cancelled)));
             if cancelled_in_flight {
-                hard_kill_at = Some(Instant::now() + shutdown_grace());
+                let grace = shutdown_grace();
+                let wait = if escalated {
+                    grace.max(KILL_AGAIN_AFTER)
+                } else {
+                    grace
+                };
+                hard_kill_at = Some(Instant::now() + wait);
             }
         }
 
@@ -1167,11 +1205,16 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                             st.set_status(job_id.clone(), JobLifecycle::Cancelled);
                         }
                     }
+                    // Said of all of them before the first is stopped, which
+                    // may take a while: the ledger then keeps a job that waits
+                    // its turn from being submitted meanwhile (#85).
                     for job_id in &cancelling {
                         event_bus.emit(Event::JobCancelled {
                             job_id: job_id.clone(),
                             reason: "run interrupted".into(),
                         });
+                    }
+                    for job_id in &cancelling {
                         // Send SIGTERM to the child.  finalize_workspace (in
                         // the spawned task) will clean up partial outputs.
                         let _ = executor.cancel(job_id).await;
@@ -1264,6 +1307,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                         let _ = executor.kill(job_id).await;
                     }
                     hard_kill_at = None;
+                    escalated = true;
                 }
             }
         } else if skipped_this_iter {
@@ -1856,6 +1900,23 @@ impl Frontier {
 
     fn get_status(&self, id: &JobId) -> Option<&JobLifecycle> {
         self.statuses.get(id)
+    }
+
+    /// Move a job off `Ready`. False when it had left it already — a job
+    /// cancelled between `find_ready_jobs` and its dispatch (H6) — and then
+    /// nothing changes.
+    fn leave_ready(&mut self, id: &JobId, next: JobLifecycle) -> bool {
+        let ready = matches!(self.get_status(id), Some(JobLifecycle::Ready));
+        if ready {
+            self.set_status(id.clone(), next);
+        }
+        ready
+    }
+
+    /// Put back a ready job that cannot start yet, for the next dispatch.
+    fn defer(&mut self, id: &JobId) {
+        self.ready_frontier.insert(id.clone());
+        self.set_status(id.clone(), JobLifecycle::Pending);
     }
 
     /// After a job reaches a "satisfied" terminal state (Succeeded or Skipped),
@@ -8911,11 +8972,10 @@ mod tests {
         drain(&mut rx);
     }
 
-    /// A job claimed and then deferred (semaphore full) is claimed again on
-    /// its next dispatch attempt: the scheduler relies on the claim being
-    /// idempotent per session, and executes the job exactly once.
+    /// A job that waits for a slot is not claimed: `ox cancel` and the peers
+    /// would read the claim as "that session is running it" (#85).
     #[tokio::test]
-    async fn deferred_job_is_reclaimed_idempotently_and_runs_once() {
+    async fn a_job_that_waits_for_a_slot_is_not_claimed() {
         let jobs = vec![
             make_job("A", "rA", vec![], vec!["a.txt"]),
             make_job("B", "rB", vec![], vec!["b.txt"]),
@@ -8942,11 +9002,132 @@ mod tests {
 
         assert_eq!(result.succeeded, 2);
         assert_eq!(executor.call_count.load(Ordering::SeqCst), 2);
-        let total = claimer.claims_for("A") + claimer.claims_for("B");
+        assert_eq!(claimer.claims_for("A"), 1);
+        assert_eq!(claimer.claims_for("B"), 1);
+    }
+
+    /// The same for a job whose resources are taken: a slot is free, and the
+    /// job is claimed when the one before it gives its resources back.
+    #[tokio::test]
+    async fn a_job_that_waits_for_its_resources_is_not_claimed() {
+        let on_gpu = |id: &str, output: &str| {
+            let mut job = make_job(id, id, vec![], vec![output]);
+            job.resources.insert("gpu".into(), ResourceValue::Int(1));
+            job
+        };
+        let graph = JobGraph::build(vec![on_gpu("A", "a.txt"), on_gpu("B", "b.txt")]).unwrap();
+        let bus = EventBus::new();
+        let claimer = Arc::new(ScriptedClaimer::new());
+        let config = SchedulerConfig {
+            max_jobs: 4,
+            resource_budget: BTreeMap::from([("gpu".to_string(), 1)]),
+            ..Default::default()
+        };
+
+        let result = run_with_claimer(
+            &graph,
+            Arc::new(MockExecutor::new()),
+            &config,
+            &bus,
+            claimer.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.succeeded, 2);
+        assert_eq!(claimer.claims_for("A"), 1);
+        assert_eq!(claimer.claims_for("B"), 1);
+    }
+
+    /// A job the user cancelled while it waited is never launched: it ends
+    /// cancelled with what depends on it, and the other jobs run.
+    #[tokio::test]
+    async fn a_job_cancelled_while_it_waited_ends_with_its_dependents() {
+        let jobs = vec![
+            make_job("A", "rA", vec![], vec!["a.txt"]),
+            make_job("B", "rB", vec![], vec!["b.txt"]),
+            make_job("after_B", "rC", vec!["b.txt"], vec!["c.txt"]),
+        ];
+        let graph = JobGraph::build(jobs).unwrap();
+        let executor = Arc::new(MockExecutor::new());
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let claimer =
+            Arc::new(ScriptedClaimer::new().script("B", vec![ClaimOutcome::Cancelled], vec![]));
+
+        let result = run_with_claimer(
+            &graph,
+            executor.clone(),
+            &SchedulerConfig::default(),
+            &bus,
+            claimer.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((result.succeeded, result.cancelled), (1, 2));
+        assert_eq!(executor.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
-            total, 3,
-            "one of the two jobs was deferred and claimed again"
+            claimer.poll_calls.load(Ordering::SeqCst),
+            0,
+            "no peer has it"
         );
+        let events = drain(&mut rx);
+        let reasons: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::JobCancelled { job_id, reason } if job_id.as_str() == "B" => {
+                    Some(reason.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["cancelled by the user before it started"]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ExecutorMessage { .. })),
+            "no session is said to run the cancelled job"
+        );
+    }
+
+    /// Outputs in the cache spare a job its claim only when they spare it the
+    /// execution: a job `--forcerun` names runs, so it is claimed.
+    #[tokio::test]
+    async fn a_cached_job_is_claimed_when_it_is_forced_to_run() {
+        let jobs = vec![
+            make_job("cached", "rA", vec![], vec!["a.txt"]),
+            make_job("forced", "rB", vec![], vec!["b.txt"]),
+        ];
+        let graph = JobGraph::build(jobs).unwrap();
+        let executor = Arc::new(MockExecutor::new());
+        let claimer = Arc::new(ScriptedClaimer::new());
+        let config = SchedulerConfig {
+            force_rerun: HashSet::from([JobId::from("forced")]),
+            ..Default::default()
+        };
+
+        let result = run_scheduler_with_claims(
+            &graph,
+            executor.clone(),
+            &config,
+            &EventBus::new(),
+            &default_ctx(),
+            Some(Arc::new(AllCachedMock)),
+            None,
+            None,
+            None,
+            None,
+            Some(claimer.clone() as Arc<dyn JobClaim>),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((result.succeeded, result.skipped), (1, 1));
+        assert_eq!(claimer.claims_for("forced"), 1);
+        assert_eq!(claimer.claims_for("cached"), 0);
     }
     #[path = "c2_tests.rs"]
     pub(super) mod c2_tests;

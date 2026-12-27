@@ -47,6 +47,7 @@ use ox_core::model::ContentHash;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::backend::StateBackend;
+use crate::claim::WITH_SLURM;
 use crate::error::StateError;
 use crate::migration;
 use crate::session::SessionInfo;
@@ -400,6 +401,22 @@ pub struct RunningJobDetail {
     pub wildcards: String,
     /// UNIX timestamp (seconds) when execution started.
     pub started_at: Option<u64>,
+    /// The session that claimed the job gives it to SLURM: the job is not a
+    /// process of that session, whether or not SLURM has numbered it yet.
+    pub for_slurm: bool,
+}
+
+impl RunningJobDetail {
+    /// A row of `id, rule_name, wildcards, started_at, for_slurm`.
+    fn of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            rule_name: row.get(1)?,
+            wildcards: row.get(2)?,
+            started_at: row.get(3)?,
+            for_slurm: row.get(4)?,
+        })
+    }
 }
 
 /// Detail of a pending job with its unsatisfied (blocking) upstream dependencies.
@@ -872,12 +889,23 @@ impl StateDb {
     ///
     /// Because SQLite serialises writers, only one session can win.
     pub fn claim_job(&self, job_id: &str, session_id: &str) -> Result<bool, StateError> {
+        self.claim_job_as(job_id, session_id, session_id)
+    }
+
+    /// [`claim_job`](Self::claim_job), with what `locked_by` then says: see
+    /// the [`claim`](crate::claim) module for its values.
+    pub(crate) fn claim_job_as(
+        &self,
+        job_id: &str,
+        session_id: &str,
+        locked_by: &str,
+    ) -> Result<bool, StateError> {
         let now = unix_now();
         let rows = self.conn.execute(
-            "UPDATE jobs SET status = 'running', session_id = ?1, locked_by = ?1,
-                             started_at = ?2
-             WHERE id = ?3 AND status = 'pending'",
-            rusqlite::params![session_id, now, job_id],
+            "UPDATE jobs SET status = 'running', session_id = ?1, locked_by = ?2,
+                             started_at = ?3
+             WHERE id = ?4 AND status = 'pending'",
+            rusqlite::params![session_id, locked_by, now, job_id],
         )?;
         Ok(rows > 0)
     }
@@ -893,6 +921,9 @@ impl StateDb {
     /// claim was reclaimed after a stale heartbeat must not terminalize
     /// the job once another session has re-claimed it — its output
     /// hashes would silently overwrite the new claim holder's run.
+    ///
+    /// A job SLURM may still have is not ended either: that takes SLURM's
+    /// word, through [`StateDb::end_submission`] (#85).
     pub fn complete_job(
         &self,
         job_id: &str,
@@ -902,9 +933,11 @@ impl StateDb {
     ) -> Result<bool, StateError> {
         let now = unix_now();
         let rows = self.conn.execute(
-            "UPDATE jobs SET status = 'completed', exit_code = ?1,
-                             output_hashes = ?2, completed_at = ?3
-             WHERE id = ?4 AND status = 'running' AND session_id = ?5",
+            &format!(
+                "UPDATE jobs SET status = 'completed', exit_code = ?1,
+                                 output_hashes = ?2, completed_at = ?3
+                 WHERE id = ?4 AND status = 'running' AND session_id = ?5 AND NOT {WITH_SLURM}"
+            ),
             rusqlite::params![exit_code, output_hashes, now, job_id, session_id],
         )?;
         Ok(rows > 0)
@@ -913,7 +946,7 @@ impl StateDb {
     /// Mark a job as failed with its exit code.
     ///
     /// Only transitions from `running` → `failed`, and only when the
-    /// job is still claimed by `session_id` (same zombie guard as
+    /// job is still claimed by `session_id` (same guards as
     /// [`StateDb::complete_job`]).  Returns `true` if the transition
     /// happened.
     pub fn fail_job(
@@ -924,8 +957,10 @@ impl StateDb {
     ) -> Result<bool, StateError> {
         let now = unix_now();
         let rows = self.conn.execute(
-            "UPDATE jobs SET status = 'failed', exit_code = ?1, completed_at = ?2
-             WHERE id = ?3 AND status = 'running' AND session_id = ?4",
+            &format!(
+                "UPDATE jobs SET status = 'failed', exit_code = ?1, completed_at = ?2
+                 WHERE id = ?3 AND status = 'running' AND session_id = ?4 AND NOT {WITH_SLURM}"
+            ),
             rusqlite::params![exit_code, now, job_id, session_id],
         )?;
         Ok(rows > 0)
@@ -1080,6 +1115,21 @@ impl StateDb {
     /// Only jobs with status `running` or `pending` are affected.
     /// Returns the IDs that were actually cancelled.
     pub fn cancel_job_ids(&self, ids: &[String]) -> Result<Vec<String>, StateError> {
+        self.cancel_rows(ids, None)
+    }
+
+    /// The same, as the user's decision: a run that is alive and has not
+    /// started one of these jobs does not start it later. See the
+    /// [`claim`](crate::claim) module.
+    pub fn cancel_and_hold(&self, ids: &[String]) -> Result<Vec<String>, StateError> {
+        self.cancel_rows(ids, Some(crate::claim::HELD_BY_CANCEL))
+    }
+
+    fn cancel_rows(
+        &self,
+        ids: &[String],
+        locked_by: Option<&str>,
+    ) -> Result<Vec<String>, StateError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1088,9 +1138,10 @@ impl StateDb {
         let tx = self.conn.unchecked_transaction()?;
         for id in ids {
             let affected = tx.execute(
-                "UPDATE jobs SET status = 'cancelled', completed_at = ?1
+                "UPDATE jobs SET status = 'cancelled', completed_at = ?1,
+                                 locked_by = COALESCE(?3, locked_by)
                  WHERE id = ?2 AND status IN ('running', 'pending')",
-                rusqlite::params![now, id],
+                rusqlite::params![now, id, locked_by],
             )?;
             if affected > 0 {
                 cancelled.push(id.clone());
@@ -1105,7 +1156,9 @@ impl StateDb {
     /// `session_id` owns. A `running` row owned by a *peer* session is left
     /// alone — under the dispatch-time claim (ADR-012) a session that lost a
     /// claim and stops waiting must not cancel the job its peer is still
-    /// executing. Returns the IDs that were actually cancelled.
+    /// executing. So is one whose job SLURM may still have: see
+    /// [`end_submission`](Self::end_submission). Returns the IDs that were
+    /// actually cancelled.
     pub fn cancel_job_ids_for_session(
         &self,
         ids: &[String],
@@ -1119,9 +1172,12 @@ impl StateDb {
         let tx = self.conn.unchecked_transaction()?;
         for id in ids {
             let affected = tx.execute(
-                "UPDATE jobs SET status = 'cancelled', completed_at = ?1
-                 WHERE id = ?2
-                   AND (status = 'pending' OR (status = 'running' AND session_id = ?3))",
+                &format!(
+                    "UPDATE jobs SET status = 'cancelled', completed_at = ?1
+                     WHERE id = ?2
+                       AND (status = 'pending' OR (status = 'running' AND session_id = ?3))
+                       AND NOT {WITH_SLURM}"
+                ),
                 rusqlite::params![now, id, session_id],
             )?;
             if affected > 0 {
@@ -1132,16 +1188,57 @@ impl StateDb {
         Ok(cancelled)
     }
 
-    /// Return the IDs of the rows this session currently owns as `running`.
+    /// Record that SLURM has ended the job it numbered `submission_id` for
+    /// `session_id`: until then no other call lets that session write the end
+    /// of the row (#85). SLURM's word is all there is to a cancellation, so the
+    /// row then ends here. Any other end is still the session's to judge: it
+    /// may retry a failure, or miss an output of a job that succeeded.
     ///
-    /// Scoped by `session_id` on purpose: it feeds the interrupt paths, which
-    /// may only terminalize their own claims — a peer's `running` row belongs
-    /// to the peer until its own session ends (ADR-012).
+    /// Nothing is done when the row has an end already, or a later submission.
+    pub fn end_submission(
+        &self,
+        job_id: &str,
+        submission_id: &str,
+        session_id: &str,
+        cancelled: bool,
+    ) -> Result<bool, StateError> {
+        let rows = self.conn.execute(
+            "UPDATE jobs SET locked_by = session_id,
+                             status = CASE WHEN ?1 THEN 'cancelled' ELSE status END,
+                             completed_at = CASE WHEN ?1 THEN ?2 ELSE completed_at END
+             WHERE id = ?3 AND executor_submission_id = ?4
+               AND status = 'running' AND session_id = ?5",
+            rusqlite::params![cancelled, unix_now(), job_id, submission_id, session_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// How many jobs of this session SLURM may still have. They outlive it,
+    /// and the next command reads their ends from SLURM.
+    pub fn jobs_with_slurm(&self, session_id: &str) -> Result<usize, StateError> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM jobs
+                 WHERE status = 'running' AND session_id = ?1 AND {WITH_SLURM}"
+            ),
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Return the IDs of the rows this session currently owns as `running`
+    /// and may end itself.
+    ///
+    /// Scoped by `session_id` on purpose: it feeds the paths that end a run
+    /// early, which may only terminalize their own claims — a peer's `running`
+    /// row belongs to the peer until its own session ends (ADR-012). Those of
+    /// [`jobs_with_slurm`](Self::jobs_with_slurm) are not listed.
     pub fn running_job_ids_for_session(&self, session_id: &str) -> Result<Vec<String>, StateError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM jobs WHERE status = 'running' AND session_id = ?1")?;
-        let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id FROM jobs
+             WHERE status = 'running' AND session_id = ?1 AND NOT {WITH_SLURM}"
+        ))?;
+        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
         for row in rows {
             ids.push(row?);
@@ -1313,17 +1410,13 @@ impl StateDb {
         run_id: &str,
     ) -> Result<Vec<RunningJobDetail>, StateError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, rule_name, COALESCE(wildcards, '{}'), started_at
+            "SELECT id, rule_name, COALESCE(wildcards, '{}'), started_at, locked_by IS ?2
              FROM jobs WHERE status = 'running' AND run_id = ?1",
         )?;
-        let rows = stmt.query_map(rusqlite::params![run_id], |row| {
-            Ok(RunningJobDetail {
-                id: row.get(0)?,
-                rule_name: row.get(1)?,
-                wildcards: row.get(2)?,
-                started_at: row.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            rusqlite::params![run_id, crate::claim::BOUND_FOR_SLURM],
+            RunningJobDetail::of_row,
+        )?;
         let mut result = Vec::new();
         for row in rows {
             result.push(row?);
@@ -1412,17 +1505,10 @@ impl StateDb {
     /// Used by the TUI dashboard to display currently executing jobs.
     pub fn running_jobs_detail(&self) -> Result<Vec<RunningJobDetail>, StateError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, rule_name, COALESCE(wildcards, '{}'), started_at
+            "SELECT id, rule_name, COALESCE(wildcards, '{}'), started_at, locked_by IS ?1
              FROM jobs WHERE status = 'running'",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RunningJobDetail {
-                id: row.get(0)?,
-                rule_name: row.get(1)?,
-                wildcards: row.get(2)?,
-                started_at: row.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map([crate::claim::BOUND_FOR_SLURM], RunningJobDetail::of_row)?;
         let mut result = Vec::new();
         for row in rows {
             result.push(row?);
@@ -2758,15 +2844,23 @@ impl StateDb {
     /// every task of it or none, so that an `ox` stopped while it wrote
     /// cannot leave tasks it does not know, which the next run would submit
     /// again beside the ones already queued (#75).
+    ///
+    /// A run interrupted while `sbatch` had a job has already called that job
+    /// cancelled. SLURM took it all the same, so its row is open again until
+    /// SLURM says that it ended (#85).
     pub fn record_submissions(
         &self,
         submissions: &[(String, String, String)],
     ) -> Result<(), StateError> {
         let tx = self.conn.unchecked_transaction()?;
         {
-            let mut statement = tx.prepare(
-                "UPDATE jobs SET executor_submission_id = ?1, log_path = ?2 WHERE id = ?3",
-            )?;
+            let reopened = "status = 'cancelled' AND locked_by IS 'slurm'";
+            let mut statement = tx.prepare(&format!(
+                "UPDATE jobs SET executor_submission_id = ?1, log_path = ?2,
+                                 status = CASE WHEN {reopened} THEN 'running' ELSE status END,
+                                 completed_at = CASE WHEN {reopened} THEN NULL ELSE completed_at END
+                 WHERE id = ?3"
+            ))?;
             for (job_id, submission_id, log_path) in submissions {
                 statement.execute(rusqlite::params![submission_id, log_path, job_id])?;
             }
@@ -2848,9 +2942,14 @@ impl StateDb {
                                    WHERE j.run_id = r.id AND s.status = 'active'
                                      AND s.heartbeat_at > {cutoff})
                    -- A run without rows has lost them to a later run, except
-                   -- the latest, which may be about to register its own.
+                   -- the latest, which may be about to register its own, and
+                   -- one whose `ox` may be alive: a session no younger than it.
                    AND (EXISTS (SELECT 1 FROM jobs j WHERE j.run_id = r.id)
-                        OR r.rowid < (SELECT MAX(rowid) FROM runs))",
+                        OR (r.rowid < (SELECT MAX(rowid) FROM runs)
+                            AND NOT EXISTS (SELECT 1 FROM sessions s
+                                            WHERE s.status = 'active'
+                                              AND s.heartbeat_at > {cutoff}
+                                              AND s.started_at <= r.started_at)))",
             ))?;
             let rows = stmt.query_map([executor], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
@@ -3492,6 +3591,22 @@ mod tests {
         let (_tmp, db) = temp_db();
         submitted_run(&db, "r1", &[]);
         assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+    }
+
+    /// A later run has registered its jobs as well, so the run has no row
+    /// left. The `ox` that drives it is alive and writes its end (#85).
+    #[test]
+    fn a_run_whose_ox_is_alive_is_not_closed_when_its_rows_move() {
+        let (_tmp, db) = temp_db();
+        let session = db.create_session(1, "h", None).unwrap();
+        submitted_run(&db, "r1", &[("a", Some("41"))]);
+        submitted_run(&db, "r2", &[("a", Some("41"))]);
+        assert_eq!(db.close_finished_submissions("slurm").unwrap(), []);
+
+        db.interrupt_session(&session).unwrap();
+        let closed = db.close_finished_submissions("slurm").unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].run_id, "r1");
     }
 
     #[test]

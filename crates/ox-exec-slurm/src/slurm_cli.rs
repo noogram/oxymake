@@ -3,8 +3,65 @@
 //! Each function spawns the corresponding SLURM command as a subprocess and
 //! parses its output. In tests, these call mock scripts prepended to `$PATH`.
 
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use crate::error::SlurmError;
 use crate::submission::SubmissionId;
+
+/// What an interruption of `ox` does to its submissions.
+///
+/// Ctrl+C in a terminal goes to every process of the foreground group. An
+/// `sbatch` it stopped may already have given SLURM the job, which only its
+/// answer names. `sbatch` therefore runs in a group of its own, and whoever
+/// hears the signal says here what becomes of it.
+#[derive(Debug, Default)]
+pub struct Interruption {
+    asked: AtomicBool,
+    /// Set while SLURM may have a job whose number is not recorded yet.
+    submitting: AtomicBool,
+    /// The process group of the `sbatch` at work, 0 when there is none.
+    sbatch: AtomicU32,
+}
+
+/// A submission under way, until its number is recorded and this is dropped.
+pub(crate) struct Submitting<'a>(&'a Interruption);
+
+impl Drop for Submitting<'_> {
+    fn drop(&mut self) {
+        self.0.submitting.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Interruption {
+    /// Submit nothing more. The job `sbatch` has is still submitted, and
+    /// recorded.
+    pub fn ask(&self) {
+        self.asked.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop `sbatch` too. True when a submission was under way: SLURM may
+    /// then have a job that nothing names.
+    pub fn force(&self) -> bool {
+        let submitting = self.submitting.load(Ordering::SeqCst);
+        let group = self.sbatch.swap(0, Ordering::SeqCst);
+        if group != 0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "TERM", "--", &format!("-{group}")])
+                .status();
+        }
+        submitting
+    }
+
+    /// Begin a submission, unless the run was interrupted.
+    pub(crate) fn submitting(&self) -> Option<Submitting<'_>> {
+        // Said before the question is read: whoever interrupts the run after
+        // the answer finds a submission under way.
+        self.submitting.store(true, Ordering::SeqCst);
+        let submitting = Submitting(self);
+        (!self.asked.load(Ordering::SeqCst)).then_some(submitting)
+    }
+}
 
 /// What a submission waits for.
 #[derive(Debug, Default, Clone, Copy)]
@@ -51,8 +108,11 @@ impl Dependencies<'_> {
 /// Submit a job script via `sbatch --parsable` and return what SLURM
 /// numbered it: a job, or the array whose tasks the script's `--array`
 /// directive asks for.
-pub async fn sbatch(script_path: &std::path::Path) -> Result<SubmissionId, SlurmError> {
-    submit(script_path, Dependencies::default()).await
+pub async fn sbatch(
+    script_path: &std::path::Path,
+    interruption: &Interruption,
+) -> Result<SubmissionId, SlurmError> {
+    submit(script_path, Dependencies::default(), interruption).await
 }
 
 /// Job IDs sent in one accounting or queue query. The list is a single
@@ -393,6 +453,7 @@ pub async fn squeue(
 pub async fn submit(
     script_path: &std::path::Path,
     deps: Dependencies<'_>,
+    interruption: &Interruption,
 ) -> Result<SubmissionId, SlurmError> {
     let mut cmd = tokio::process::Command::new("sbatch");
     cmd.arg("--parsable");
@@ -402,12 +463,22 @@ pub async fn submit(
         cmd.arg("--kill-on-invalid-dep=yes");
     }
 
-    cmd.arg(script_path);
+    cmd.arg(script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let output = cmd
-        .output()
-        .await
+    let sbatch = cmd
+        .spawn()
         .map_err(|e| SlurmError::ClusterUnreachable(format!("sbatch not found: {e}")))?;
+    interruption
+        .sbatch
+        .store(sbatch.id().unwrap_or(0), Ordering::SeqCst);
+    let output = sbatch.wait_with_output().await;
+    interruption.sbatch.store(0, Ordering::SeqCst);
+    let output = output?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -688,6 +759,22 @@ mod tests {
 
     fn id(text: &str) -> SubmissionId {
         SubmissionId::parse(text).unwrap()
+    }
+
+    /// A submission is under way until its number is recorded, and none begins
+    /// once the run is interrupted.
+    #[test]
+    fn no_submission_begins_after_an_interruption() {
+        let interruption = Interruption::default();
+        let submitting = interruption.submitting();
+        assert!(submitting.is_some());
+        assert!(interruption.force(), "its number is not recorded yet");
+        drop(submitting);
+        assert!(!interruption.force());
+
+        interruption.ask();
+        assert!(interruption.submitting().is_none());
+        assert!(!interruption.force());
     }
 
     /// `--dependency` carries both kinds at once: a comma is the `and` of

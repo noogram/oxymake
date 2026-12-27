@@ -222,8 +222,10 @@ fn rejected_gate_cancels_the_guarded_job() {
         String::from_utf8_lossy(&reject.stderr)
     );
 
-    // The run terminates without executing the guarded rule.
-    let _exit = wait_for_exit(dir, &mut run.0);
+    // The run terminates without executing the guarded rule, and does not
+    // call that a success: the target was not made.
+    let exit = wait_for_exit(dir, &mut run.0);
+    assert_eq!(exit.code(), Some(1));
     assert!(
         !dir.join("out.txt").exists(),
         "guarded rule ran despite rejection"

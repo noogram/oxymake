@@ -108,7 +108,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         .into_iter()
         .filter(|id| !stranded.contains(id.as_str()))
         .collect();
-    let cancelled_ids = db.cancel_job_ids(&selected)?;
+    let cancelled_ids = db.cancel_and_hold(&selected)?;
     // The history row of each SLURM job goes in now, while its `jobs` row is
     // still this run's: a later run that submits the job again takes that row
     // over, and the hours of the cancelled attempt belong to this one.
@@ -117,14 +117,17 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     // Send SIGTERM to processes that were running (not just pending).
     //
-    // Never for a job SLURM holds: `scancel` already took that job back, and
-    // the signal would stop the whole `ox` run instead of the one job the
-    // command named. The `ox` waiting for it sees the cancellation in its
-    // next question to SLURM and ends that job alone (#85).
+    // Never for a job SLURM runs: the signal would stop the whole `ox` run
+    // instead of the one job the command named. When SLURM has the job,
+    // `scancel` took it back, and the `ox` waiting for it sees that in its next
+    // question to SLURM. When the job was still waiting to be submitted, that
+    // `ox` finds its row cancelled at its turn. Either way it ends that job
+    // alone (#85).
     let mut signalled = 0usize;
     let mut signalled_ids: HashSet<&str> = HashSet::new();
     for detail in &running_before {
         if cancelled_ids.contains(&detail.id)
+            && !detail.for_slurm
             && !slurm.jobs.contains_key(&detail.id)
             && let Some(pid) = find_job_pid(&db, &detail.id)?
         {
@@ -139,7 +142,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         match (slurm.jobs.get(id), signalled_ids.contains(id)) {
             (Some(submission), _) => format!("SLURM job {submission} cancelled"),
             (None, true) => "running process signalled".into(),
-            (None, false) => "was not running".into(),
+            (None, false) => "had not started".into(),
         }
     };
 

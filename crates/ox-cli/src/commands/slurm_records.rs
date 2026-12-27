@@ -22,12 +22,12 @@ use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::slurm_cli::SacctRecord;
 use ox_exec_slurm::{
     JobRecords, Recorded, SlurmConfig, SlurmError, SlurmExecutor, Submission, SubmissionContext,
-    SubmissionId, never_ran, status_parser,
+    SubmissionId, never_ran, status_parser, still_with_slurm,
 };
 use ox_state::db::{
     CancelledSubmission, JobUsage, RemoteJobSubmission, StateDb, SubmissionEnd, SubmissionOutcome,
 };
-use ox_state::effective::lease_secs_from_env;
+use ox_state::effective::{EffectiveStatus, lease_secs_from_env};
 
 use super::ray_records::append_events;
 use super::run::{job_definition, upstream_closure};
@@ -57,11 +57,28 @@ impl LiveJob {
         self.trace.as_ref()?.attempt()
     }
 
+    /// What the job is while SLURM has it, which its row does not say: it is
+    /// `pending` where no session claims the job, and `running` from the claim
+    /// of one on, for as long as that session is alive. `None` once it ended.
+    pub(super) fn effective(&self) -> Option<EffectiveStatus> {
+        let state = status_parser::slurm_state_to_job_status(self.state.as_deref()?);
+        match state {
+            JobStatus::Running => Some(EffectiveStatus::Running),
+            JobStatus::Queued => Some(EffectiveStatus::Pending),
+            _ => None,
+        }
+    }
+
     /// Whether SLURM has ended this job while the `ox` waiting for it has
     /// not written that end yet. A reading command shows it and changes
-    /// nothing: the row and the run stay open (#85).
+    /// nothing: the row and the run stay open (#85). A job SLURM gave no
+    /// answer for may be one accounting has yet to hear of.
     pub(super) fn ended_at_slurm(&self) -> bool {
-        self.awaited && self.state.as_deref().is_none_or(status_parser::is_terminal)
+        self.awaited
+            && self
+                .state
+                .as_deref()
+                .is_some_and(status_parser::is_terminal)
     }
 }
 
@@ -847,24 +864,15 @@ pub(super) fn keep_live_jobs(
             continue;
         };
         let refuse = |why: String| -> Result<()> {
-            bail!(
-                "job '{id}' is still with SLURM (job {}), but {why}; cancel it with 'ox cancel {id}' or wait for its end, then run again",
-                live_job.slurm_job_id
-            )
+            bail!(still_with_slurm(id, &live_job.slurm_job_id, &why))
         };
         if forced.contains(id) {
             return refuse("--forcerun asks to run it again".into());
         }
-        if let Some(trace) = &live_job.trace {
-            if trace
-                .definition()
-                .is_some_and(|definition| definition != job_definition(job))
-            {
-                return refuse("its rule has changed since it was submitted".into());
-            }
-            if let Err(changed @ TraceMismatch::InputChanged(_)) = trace.check_inputs(job) {
-                return refuse(changed.to_string());
-            }
+        if let Some(trace) = &live_job.trace
+            && let Some(why) = trace.changed(job, &job_definition(job))
+        {
+            return refuse(why);
         }
         for upstream in upstream_closure(graph, id) {
             if live.contains_key(&upstream) || skip_jobs.contains(&upstream) {
@@ -1072,8 +1080,9 @@ impl<'a> Follower<'a> {
 pub(super) struct Records {
     db: std::sync::Mutex<StateDb>,
     oxymake_dir: std::path::PathBuf,
-    /// Whether each submission takes the lock itself.
-    per_submission_lock: bool,
+    /// The session of a run the scheduler drives. Each of its submissions
+    /// takes the lock itself, and its rows are its own to end.
+    session: Option<String>,
     /// What SLURM said each job's allocation used, by OxyMake job ID. The
     /// run writes it into job history once the history rows exist: an
     /// update before them would touch nothing.
@@ -1096,12 +1105,17 @@ impl Records {
 
 impl JobRecords for Records {
     fn lock(&self) -> Result<Box<dyn Send>, String> {
-        if !self.per_submission_lock {
+        if self.session.is_none() {
             return Ok(Box::new(()));
         }
         super::submit_lock::SubmitLock::take(&self.oxymake_dir)
             .map(|lock| Box::new(lock) as Box<dyn Send>)
             .map_err(|e| format!("{e:#}"))
+    }
+
+    fn cancelled(&self, job: &JobId) -> Result<bool, String> {
+        let status = self.with(|db| db.job_status(job.as_str()))?;
+        Ok(status.as_deref() == Some("cancelled"))
     }
 
     fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String> {
@@ -1148,9 +1162,18 @@ impl JobRecords for Records {
         self.with(|db| db.relocate_log(job.as_str(), &log))
     }
 
-    fn used(&self, job: &JobId, record: &SacctRecord) {
+    fn ended(&self, job: &JobId, record: &SacctRecord) {
         if let Ok(mut used) = self.used.lock() {
             used.insert(job.to_string(), usage_of(record));
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let number = record.job_id.to_string();
+        let cancelled = status_parser::is_cancelled(&record.state);
+        if let Err(e) = self.with(|db| db.end_submission(job.as_str(), &number, session, cancelled))
+        {
+            eprintln!("warning: could not record that SLURM ended {job}: {e}");
         }
     }
 }
@@ -1159,15 +1182,15 @@ impl JobRecords for Records {
 /// what an earlier one left: the jobs still in flight, what each job
 /// computes, and `state.db` itself.
 ///
-/// `scheduler_driven` says whether the run submits its jobs one at a time
-/// while it lives, which is what makes each submission take the lock.
+/// `session` is that of a run which submits its jobs one at a time while it
+/// lives: each submission then takes the lock.
 pub(super) fn submission_context(
     state_db: &Path,
     oxymake_dir: &Path,
     graph: &JobGraph,
     live: &HashMap<JobId, LiveJob>,
     skip_jobs: &HashSet<JobId>,
-    scheduler_driven: bool,
+    session: Option<&str>,
     used: &Usage,
 ) -> Result<SubmissionContext> {
     let db = StateDb::open(state_db).with_context(|| {
@@ -1191,9 +1214,10 @@ pub(super) fn submission_context(
         records: Some(Arc::new(Records {
             db: std::sync::Mutex::new(db),
             oxymake_dir: oxymake_dir.to_path_buf(),
-            per_submission_lock: scheduler_driven,
+            session: session.map(str::to_owned),
             used: Arc::clone(used),
         })),
+        ..Default::default()
     })
 }
 
@@ -1220,6 +1244,10 @@ impl JobRecords for Counted {
         self.inner.lock()
     }
 
+    fn cancelled(&self, job: &JobId) -> Result<bool, String> {
+        self.inner.cancelled(job)
+    }
+
     fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String> {
         self.inner.recorded(job)
     }
@@ -1235,8 +1263,8 @@ impl JobRecords for Counted {
         self.inner.relocate(job, log_path)
     }
 
-    fn used(&self, job: &JobId, record: &SacctRecord) {
-        self.inner.used(job, record);
+    fn ended(&self, job: &JobId, record: &SacctRecord) {
+        self.inner.ended(job, record);
     }
 }
 

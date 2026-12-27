@@ -31,6 +31,7 @@
 //! | `running`                     | no         | reclaim → `Unclaimed`         |
 //! | `completed` (incl. cached)    | any        | `Completed`                   |
 //! | `failed` / `cancelled`        | yes        | `Failed` / `Cancelled`        |
+//! | `cancelled` by `ox cancel`    | any        | `Cancelled`                   |
 //! | `failed` / `cancelled`        | no         | reset row → `Unclaimed`       |
 //!
 //! A completion recorded after this session started is consumed whoever
@@ -38,6 +39,27 @@
 //! mirrored while its author is live: a verdict left behind by a finished
 //! or dead session is history, not a peer's decision, so the row is reset
 //! and the job re-run here.
+//!
+//! # `ox cancel` and a run that is alive
+//!
+//! A job of a live run may still be `pending` when `ox cancel` names it: no
+//! session owns the row, which would read as history and be reset by the
+//! next claim, and the job would run although the user was told that it was
+//! cancelled. `ox cancel` therefore *holds* the row: `jobs.locked_by`, which
+//! otherwise names the session that claimed it, says `ox cancel`. A claim
+//! of a held row is [`ClaimOutcome::Cancelled`] whoever makes it. The
+//! next `ox run` that wants the job resets its row at its start, like every
+//! verdict left without a live owner, and the hold goes with it (#85).
+//!
+//! # Jobs SLURM runs
+//!
+//! The same column says `slurm` on the claim of a job that SLURM will run, and
+//! names the session again once SLURM has said that the job ended. Two things
+//! follow while it says `slurm`. The `ox` that made the claim is not the
+//! process of the job, and is running others: `ox cancel` sends it no signal.
+//! And once the row holds a submission ID, the session may not write its end,
+//! whatever stops the run: SLURM may still have the job, and the row is the
+//! only way back to it. The next command reads that end from SLURM (#85).
 //!
 //! # Fresh runs and old rows
 //!
@@ -64,6 +86,7 @@
 //! database error while observing a peer yields `Running` (keep waiting and
 //! retry on the next poll); both are logged through `tracing`.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -85,6 +108,16 @@ pub const DEFAULT_LEASE_SECS: u64 = 90;
 /// (integration tests use it to make lease expiry observable in seconds).
 pub const LEASE_ENV_VAR: &str = "OX_SESSION_LEASE_SECS";
 
+/// `jobs.locked_by` of a row `ox cancel` ended: no run may start the job
+/// until a later one asks for it again.
+pub(crate) const HELD_BY_CANCEL: &str = "ox cancel";
+
+/// `jobs.locked_by` of a claimed job that SLURM, not this host, will run.
+pub(crate) const BOUND_FOR_SLURM: &str = "slurm";
+
+/// The rows whose job SLURM may still have: claimed for it, and numbered.
+pub(crate) const WITH_SLURM: &str = "(locked_by IS 'slurm' AND executor_submission_id IS NOT NULL)";
+
 /// Heartbeat period for a session holding claims under `lease_secs`: a third
 /// of the lease, at least one second, so two consecutive heartbeats can be
 /// missed before the session reads as stale.
@@ -100,6 +133,8 @@ struct JobRow {
     exit_code: Option<i32>,
     /// When the row reached its terminal status (UNIX seconds).
     completed_at: Option<u64>,
+    /// `ox cancel` ended the job: no session may start it.
+    held: bool,
     /// `Some` when the owning session row exists: `(status, heartbeat_at)`.
     owner: Option<(String, u64)>,
 }
@@ -124,10 +159,11 @@ impl StateDb {
             .conn()
             .query_row(
                 "SELECT j.status, j.session_id, j.exit_code, j.completed_at,
-                        s.status, s.heartbeat_at
+                        s.status, s.heartbeat_at,
+                        j.status = 'cancelled' AND j.locked_by IS ?2
                  FROM jobs j LEFT JOIN sessions s ON s.id = j.session_id
                  WHERE j.id = ?1",
-                rusqlite::params![job_id],
+                rusqlite::params![job_id, HELD_BY_CANCEL],
                 |row| {
                     let owner_status: Option<String> = row.get(4)?;
                     let owner_heartbeat: Option<u64> = row.get(5)?;
@@ -136,6 +172,7 @@ impl StateDb {
                         session_id: row.get(1)?,
                         exit_code: row.get(2)?,
                         completed_at: row.get(3)?,
+                        held: row.get(6)?,
                         owner: owner_status.zip(owner_heartbeat),
                     })
                 },
@@ -147,11 +184,18 @@ impl StateDb {
     /// Reset one row to `pending`, guarded by the status and owner that
     /// were observed so a concurrent transition is never overwritten.
     /// Returns whether the reset happened.
+    ///
+    /// The submission of a completed job goes with its verdict: a run takes
+    /// over the job an open row names, and that one has ended (#85).
     fn reset_job_row(&self, job_id: &str, observed: &JobRow) -> Result<bool, StateError> {
         let rows = self.conn().execute(
             "UPDATE jobs SET status = 'pending', session_id = NULL, locked_by = NULL,
                              started_at = NULL, completed_at = NULL, exit_code = NULL,
-                             output_hashes = NULL, cached = 0
+                             output_hashes = NULL, cached = 0,
+                             executor_submission_id = CASE WHEN status IN ('completed', 'skipped')
+                                                      THEN NULL ELSE executor_submission_id END,
+                             log_path = CASE WHEN status IN ('completed', 'skipped')
+                                        THEN NULL ELSE log_path END
              WHERE id = ?1 AND status = ?2 AND session_id IS ?3",
             rusqlite::params![job_id, observed.status, observed.session_id],
         )?;
@@ -208,6 +252,7 @@ impl StateDb {
     /// - a `running` / `failed` / `cancelled` row whose owner is not live
     ///   any more is released (reclaimed or reset, see the module docs) and
     ///   the CAS retried once;
+    /// - a row `ox cancel` holds is `Cancelled`, whoever owned it;
     /// - a row owned by a live peer, or terminalized by one, is `Lost`.
     pub fn claim_job_for_session(
         &self,
@@ -215,24 +260,41 @@ impl StateDb {
         session_id: &str,
         lease_secs: u64,
     ) -> Result<ClaimOutcome, StateError> {
-        if self.claim_job(job_id, session_id)? {
+        self.claim_row(job_id, session_id, lease_secs, session_id)
+    }
+
+    /// [`claim_job_for_session`](Self::claim_job_for_session), with what the
+    /// claim leaves in `jobs.locked_by`: the session, or [`BOUND_FOR_SLURM`].
+    fn claim_row(
+        &self,
+        job_id: &str,
+        session_id: &str,
+        lease_secs: u64,
+        locked_by: &str,
+    ) -> Result<ClaimOutcome, StateError> {
+        if self.claim_job_as(job_id, session_id, locked_by)? {
             return Ok(ClaimOutcome::Won);
         }
         let Some(row) = self.job_row(job_id)? else {
             // Not registered: nothing to coordinate on, run it.
             return Ok(ClaimOutcome::Won);
         };
+        if row.held {
+            return Ok(ClaimOutcome::Cancelled);
+        }
         if row.session_id.as_deref() == Some(session_id) {
             match row.status.as_str() {
                 "running" => return Ok(ClaimOutcome::Won),
                 "failed" => {
-                    // Retry of our own failed attempt (ErrorStrategy::Retry).
+                    // Retry of our own failed attempt (ErrorStrategy::Retry),
+                    // which has a submission of its own to come.
                     let now = unix_now();
                     self.conn().execute(
                         "UPDATE jobs SET status = 'running', started_at = ?1, completed_at = NULL,
-                                         exit_code = NULL
+                                         exit_code = NULL, locked_by = ?4,
+                                         executor_submission_id = NULL
                          WHERE id = ?2 AND session_id = ?3 AND status = 'failed'",
-                        rusqlite::params![now, job_id, session_id],
+                        rusqlite::params![now, job_id, session_id, locked_by],
                     )?;
                     return Ok(ClaimOutcome::Won);
                 }
@@ -246,7 +308,7 @@ impl StateDb {
             }
             _ => self.release_if_owner_dead(job_id, &row, lease_secs)?,
         };
-        if released && self.claim_job(job_id, session_id)? {
+        if released && self.claim_job_as(job_id, session_id, locked_by)? {
             return Ok(ClaimOutcome::Won);
         }
         // Re-read: the owner may have changed under us.
@@ -306,7 +368,7 @@ impl StateDb {
             "failed" if live => PeerJobState::Failed {
                 exit_code: row.exit_code.filter(|c| *c != 0).unwrap_or(1),
             },
-            "cancelled" if live => PeerJobState::Cancelled,
+            "cancelled" if live || row.held => PeerJobState::Cancelled,
             _ => {
                 // running / failed / cancelled with a dead (or no) owner.
                 self.release_if_owner_dead(job_id, &row, lease_secs)?;
@@ -513,6 +575,8 @@ pub struct StateJobClaimer {
     db: Mutex<StateDb>,
     session_id: String,
     lease_secs: u64,
+    /// The jobs SLURM will run, in a run that also has jobs of its own host.
+    for_slurm: HashSet<JobId>,
 }
 
 impl StateJobClaimer {
@@ -522,7 +586,15 @@ impl StateJobClaimer {
             db: Mutex::new(db),
             session_id,
             lease_secs,
+            for_slurm: HashSet::new(),
         }
+    }
+
+    /// Name the jobs that SLURM will run. Their claims say so in `state.db`,
+    /// for `ox cancel`: stopping this process is not the way to stop them.
+    pub fn with_slurm_jobs(mut self, jobs: HashSet<JobId>) -> Self {
+        self.for_slurm = jobs;
+        self
     }
 
     fn with_db<T>(&self, f: impl FnOnce(&StateDb) -> T) -> T {
@@ -534,8 +606,18 @@ impl StateJobClaimer {
     }
 
     fn claim_sync(&self, job_id: &JobId) -> ClaimOutcome {
+        let locked_by = if self.for_slurm.contains(job_id) {
+            BOUND_FOR_SLURM
+        } else {
+            &self.session_id
+        };
         self.with_db(|db| {
-            match db.claim_job_for_session(job_id.as_str(), &self.session_id, self.lease_secs) {
+            match db.claim_row(
+                job_id.as_str(),
+                &self.session_id,
+                self.lease_secs,
+                locked_by,
+            ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     tracing::error!(
@@ -895,6 +977,199 @@ mod tests {
             db.claim_job_for_session("k", &s2, LEASE).unwrap(),
             ClaimOutcome::Won
         );
+    }
+
+    /// `ox cancel` on a job a live run has not started: the run that reaches
+    /// it later must not start it, and neither may a peer. The next run that
+    /// wants the job resets the row at its start and runs it.
+    #[test]
+    fn a_pending_job_the_user_cancelled_is_not_claimed_until_a_run_asks_again() {
+        let (_tmp, db) = db_with_job("j");
+        let alive = db.create_session(1, "h", None).unwrap();
+        assert_eq!(db.cancel_and_hold(&["j".into()]).unwrap(), ["j"]);
+        assert_eq!(
+            db.claim_job_for_session("j", &alive, LEASE).unwrap(),
+            ClaimOutcome::Cancelled
+        );
+        assert_eq!(
+            db.peer_job_state("j", LEASE).unwrap(),
+            PeerJobState::Cancelled
+        );
+        assert_eq!(db.job_status("j").unwrap().as_deref(), Some("cancelled"));
+
+        let next = db.create_session(2, "h", None).unwrap();
+        assert_eq!(db.reset_inactive_job_rows(&["j".into()], LEASE).unwrap(), 1);
+        assert_eq!(
+            db.claim_job_for_session("j", &next, LEASE).unwrap(),
+            ClaimOutcome::Won
+        );
+    }
+
+    /// The pending jobs a run cancels when it stops are nobody's decision
+    /// about them: a peer that needs one runs it.
+    #[test]
+    fn a_job_a_stopping_run_left_behind_is_claimed_by_its_peer() {
+        let (_tmp, db) = db_with_job("j");
+        let stopping = db.create_session(1, "h", None).unwrap();
+        let peer = db.create_session(2, "h", None).unwrap();
+        assert_eq!(
+            db.cancel_job_ids_for_session(&["j".into()], &stopping)
+                .unwrap(),
+            ["j"]
+        );
+        assert_eq!(
+            db.claim_job_for_session("j", &peer, LEASE).unwrap(),
+            ClaimOutcome::Won
+        );
+    }
+
+    /// A job cancelled while its owner held it stays cancelled when that
+    /// owner is gone: a waiting peer does not start what the user stopped.
+    #[test]
+    fn a_running_job_the_user_cancelled_outlives_its_owner_as_cancelled() {
+        let (_tmp, db) = db_with_job("j");
+        let owner = db.create_session(1, "h", None).unwrap();
+        let peer = db.create_session(2, "h", None).unwrap();
+        db.claim_job_for_session("j", &owner, LEASE).unwrap();
+        db.cancel_and_hold(&["j".into()]).unwrap();
+        db.interrupt_session(&owner).unwrap();
+        assert_eq!(
+            db.peer_job_state("j", LEASE).unwrap(),
+            PeerJobState::Cancelled
+        );
+        assert_eq!(
+            db.claim_job_for_session("j", &peer, LEASE).unwrap(),
+            ClaimOutcome::Cancelled
+        );
+    }
+
+    /// `ox cancel` reads from the row itself that a claimed job goes to
+    /// SLURM, before there is a number to say so.
+    #[test]
+    fn the_claim_of_a_job_for_slurm_says_so() {
+        let (tmp, db) = db_with_job("remote");
+        db.register_jobs(&[JobRecord {
+            id: "local".into(),
+            rule_name: "r".into(),
+            wildcards: "{}".into(),
+            cache_key: None,
+            run_id: None,
+        }])
+        .unwrap();
+        let session = db.create_session(1, "h", None).unwrap();
+        let claimer = StateJobClaimer::new(StateDb::open(tmp.path()).unwrap(), session, LEASE)
+            .with_slurm_jobs(HashSet::from([JobId::from("remote")]));
+        for job in ["remote", "local"] {
+            assert_eq!(claimer.claim_sync(&JobId::from(job)), ClaimOutcome::Won);
+        }
+        let mut bound: Vec<(String, bool)> = db
+            .running_jobs_detail()
+            .unwrap()
+            .into_iter()
+            .map(|job| (job.id, job.for_slurm))
+            .collect();
+        bound.sort();
+        assert_eq!(bound, [("local".into(), false), ("remote".into(), true)]);
+    }
+
+    /// Once SLURM has numbered a job, nothing its session believes ends the
+    /// row: not the stop of the run, not a failure of the `ox` itself. The
+    /// job may well be running, and the row is the way back to it.
+    #[test]
+    fn a_job_slurm_may_have_ends_on_slurms_word_only() {
+        let (tmp, db) = db_with_job("j");
+        let session = db.create_session(1, "h", None).unwrap();
+        let claimer =
+            StateJobClaimer::new(StateDb::open(tmp.path()).unwrap(), session.clone(), LEASE)
+                .with_slurm_jobs(HashSet::from([JobId::from("j")]));
+        let claim = || assert_eq!(claimer.claim_sync(&JobId::from("j")), ClaimOutcome::Won);
+        let status = || db.job_status("j").unwrap().unwrap();
+        let ids = ["j".to_string()];
+
+        // Not submitted yet: the session may end it like any job of its own.
+        claim();
+        assert_eq!(db.running_job_ids_for_session(&session).unwrap(), ids);
+        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 0);
+
+        db.record_submission("j", "41", "/runs/j/slurm-41.log")
+            .unwrap();
+        assert!(
+            db.cancel_job_ids_for_session(&ids, &session)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!db.fail_job("j", &session, 1).unwrap());
+        assert!(!db.complete_job("j", &session, 0, "").unwrap());
+        assert!(db.running_job_ids_for_session(&session).unwrap().is_empty());
+        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 1);
+        assert_eq!(status(), "running");
+
+        // SLURM ended it: whether that is a failure is the session's to say.
+        assert!(!db.end_submission("j", "40", &session, false).unwrap());
+        assert!(db.end_submission("j", "41", &session, false).unwrap());
+        assert_eq!(status(), "running");
+        assert!(db.fail_job("j", &session, 1).unwrap());
+
+        // The next attempt has no number until SLURM gives it one.
+        claim();
+        assert_eq!(db.open_submission("j").unwrap(), None);
+        db.record_submission("j", "42", "/runs/j/slurm-42.log")
+            .unwrap();
+        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 1);
+        assert!(db.end_submission("j", "42", &session, true).unwrap());
+        assert_eq!(status(), "cancelled");
+    }
+
+    /// An interruption calls every job of the run cancelled, including the one
+    /// `sbatch` has at that moment. When SLURM then numbers it, the row leads
+    /// to it again.
+    #[test]
+    fn a_job_numbered_after_its_run_was_interrupted_is_open_again() {
+        let (tmp, db) = db_with_job("j");
+        let session = db.create_session(1, "h", None).unwrap();
+        let claimer =
+            StateJobClaimer::new(StateDb::open(tmp.path()).unwrap(), session.clone(), LEASE)
+                .with_slurm_jobs(HashSet::from([JobId::from("j")]));
+        assert_eq!(claimer.claim_sync(&JobId::from("j")), ClaimOutcome::Won);
+        let ids = ["j".to_string()];
+        assert_eq!(db.cancel_job_ids_for_session(&ids, &session).unwrap(), ids);
+
+        db.record_submissions(&[("j".into(), "41".into(), "/runs/j/slurm-41.log".into())])
+            .unwrap();
+        assert_eq!(db.job_status("j").unwrap().as_deref(), Some("running"));
+        assert!(db.end_submission("j", "41", &session, true).unwrap());
+        assert_eq!(db.job_status("j").unwrap().as_deref(), Some("cancelled"));
+    }
+
+    /// A completed job that has to run again leaves its SLURM number behind,
+    /// or the run would take over a job that has ended. The number of a job
+    /// whose owner died is the way back to it, and stays.
+    #[test]
+    fn a_completion_that_is_history_takes_its_submission_with_it() {
+        let submission = |db: &StateDb| db.open_submission("j").unwrap();
+        let (_tmp, db) = db_with_job("j");
+        let old = db.create_session(1, "h", None).unwrap();
+        db.claim_job_for_session("j", &old, LEASE).unwrap();
+        db.record_submission("j", "41", "/runs/old/j/slurm-41.log")
+            .unwrap();
+        db.complete_job("j", &old, 0, "").unwrap();
+        db.complete_session(&old).unwrap();
+        let next = db.create_session(2, "h", None).unwrap();
+        assert_eq!(
+            db.claim_job_for_session("j", &next, LEASE).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(submission(&db), None);
+
+        db.record_submission("j", "42", "/runs/next/j/slurm-42.log")
+            .unwrap();
+        db.interrupt_session(&next).unwrap();
+        let last = db.create_session(3, "h", None).unwrap();
+        assert_eq!(
+            db.claim_job_for_session("j", &last, LEASE).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(submission(&db).map(|(id, _)| id).as_deref(), Some("42"));
     }
 
     #[test]

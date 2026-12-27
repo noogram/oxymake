@@ -131,7 +131,7 @@ impl PhaseTimer {
 #[command(after_long_help = "\
 Exit codes:
   0  all requested jobs succeeded (or were already cached)
-  1  at least one job failed, or a runtime error occurred
+  1  at least one job failed or was cancelled, or a runtime error occurred
   2  command-line usage error
 
 Machine output:
@@ -2566,7 +2566,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             None
         }
     };
-    if slurm_dag && state_db.is_none() {
+    if args.executor == "slurm" && state_db.is_none() {
         bail!(
             "nothing was submitted: without {} a later 'ox run' or 'ox status' could not find the SLURM jobs again",
             state_db_path.display()
@@ -2589,11 +2589,17 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // job_history row: the audit trail has to say which machine ran the
     // job, and both sites used to write the literal "localhost" (#12).
     let hostname = ox_state::host::hostname();
-    let session_id = if let Some(ref db) = state_db {
-        let pid = std::process::id();
-        db.create_session(pid, hostname, None).ok()
-    } else {
-        None
+    let session_id = match &state_db {
+        Some(db) => match db.create_session(std::process::id(), hostname, None) {
+            Ok(id) => Some(id),
+            // Its SLURM jobs are the rows this session holds.
+            Err(e) if mixed_slurm => {
+                return Err(e)
+                    .context("nothing was submitted: could not record this session in state.db");
+            }
+            Err(_) => None,
+        },
+        None => None,
     };
     // Lease of this session's claims: a session whose heartbeat is older
     // than this is dead to its peers and its running jobs are reclaimed.
@@ -2710,11 +2716,20 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // executor's output-path locks still fail closed).
     let job_claimer: Option<Arc<dyn ox_core::traits::claim::JobClaim>> = match &session_id {
         Some(sid) => match ox_state::db::StateDb::open(&state_db_path) {
-            Ok(db) => Some(Arc::new(ox_state::claim::StateJobClaimer::new(
-                db,
-                sid.clone(),
-                lease_secs,
-            ))),
+            Ok(db) => {
+                let for_slurm = job_graph
+                    .job_ids()
+                    .into_iter()
+                    .filter(|_| mixed_slurm)
+                    .filter_map(|id| job_graph.get_job(id))
+                    .filter(|job| job.executor.as_deref() != Some("local"))
+                    .map(|job| job.id.clone())
+                    .collect();
+                Some(Arc::new(
+                    ox_state::claim::StateJobClaimer::new(db, sid.clone(), lease_secs)
+                        .with_slurm_jobs(for_slurm),
+                ))
+            }
             Err(e) => {
                 eprintln!(
                     "warning: state database unavailable for job claims ({e}); \
@@ -2758,6 +2773,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let mut remote_stop = None;
     // Jobs SLURM accepted from this invocation, even when it then fails.
     let slurm_accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // What Ctrl+C does to the submissions of this run.
+    let slurm_interruption: Arc<ox_exec_slurm::Interruption> = Default::default();
     let remote_following = args.follow && remote_dag;
     let result = rt.block_on(async {
         let interrupted = interrupted_outer;
@@ -3006,6 +3023,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             let interrupted_session = session_id.clone();
             let db_path = state_db_path.clone();
             let interrupted = interrupted.clone();
+            let slurm_interruption = Arc::clone(&slurm_interruption);
             tokio::spawn(async move {
                 #[cfg(unix)]
                 let mut sigterm =
@@ -3016,6 +3034,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 // First signal: graceful shutdown.
                 wait_for_shutdown_signal(&mut sigterm).await;
                 interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+                slurm_interruption.ask();
                 // Record the interruption before any job is terminalized, so
                 // a peer waiting on one of our jobs reads the failure that
                 // follows as an interrupted session's leftover (re-run it)
@@ -3030,6 +3049,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 }
                 if remote_following {
                     eprintln!("\nInterrupted — stopping remote follow…");
+                } else if slurm_dag {
+                    eprintln!("\nInterrupted — no more jobs are submitted…");
                 } else {
                     eprintln!("\nInterrupted — waiting for running jobs to exit…");
                 }
@@ -3050,10 +3071,17 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 // ours to terminalize (ADR-012). The session keeps the
                 // `interrupted` status written on the first signal.
                 if !remote_following && let Some(sid) = &interrupted_session
-                    && let Ok(db) = ox_state::db::StateDb::open(&db_path)
-                        && let Ok(ids) = db.running_job_ids_for_session(sid) {
+                    && let Ok(db) = ox_state::db::StateDb::open(&db_path) {
+                        if let Ok(ids) = db.running_job_ids_for_session(sid) {
                             let _ = db.cancel_job_ids_for_session(&ids, sid);
                         }
+                        say_what_slurm_keeps(&db, sid);
+                    }
+                if slurm_interruption.force() {
+                    eprintln!(
+                        "a submission was cut short: 'squeue --me' tells whether SLURM has its job"
+                    );
+                }
                 eprintln!("\nForce exit.");
                 std::process::exit(130);
             });
@@ -3139,26 +3167,22 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                     // through the same record a detached run writes, and a
                     // job an earlier run left with SLURM is waited for
                     // instead of submitted again (#85).
-                    executor
-                        .set_submission_context(
-                            slurm_records::submission_context(
-                                &state_db_path,
-                                &oxymake_dir,
-                                &job_graph,
-                                &live,
-                                &scheduler_config.skip_jobs,
-                                true,
-                                &slurm_usage,
-                            )
-                            .map_err(|e| {
-                                ox_core::error::OxError::Exec(
-                                    ox_core::error::ExecError::Executor {
-                                        message: format!("{e:#}"),
-                                    },
-                                )
-                            })?,
-                        )
-                        .await;
+                    let mut context = slurm_records::submission_context(
+                        &state_db_path,
+                        &oxymake_dir,
+                        &job_graph,
+                        &live,
+                        &scheduler_config.skip_jobs,
+                        session_id.as_deref(),
+                        &slurm_usage,
+                    )
+                    .map_err(|e| {
+                        ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
+                            message: format!("{e:#}"),
+                        })
+                    })?;
+                    context.interruption = Arc::clone(&slurm_interruption);
+                    executor.set_submission_context(context).await;
                     let executor = ox_core::traits::local_override::LocalOverrideExecutor::new(
                         executor,
                         local_executor(&args, &event_bus),
@@ -3205,7 +3229,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         &job_graph,
                         &live,
                         &scheduler_config.skip_jobs,
-                        false,
+                        None,
                         &slurm_usage,
                     )
                     .map_err(|e| failed(format!("{e:#}")))?;
@@ -3218,6 +3242,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                             Arc::clone(&slurm_accepted),
                         )) as Arc<dyn ox_exec_slurm::JobRecords>
                     });
+                    context.interruption = Arc::clone(&slurm_interruption);
                     executor.set_submission_context(context).await;
 
                     // DAG-level submission: submit uncached jobs via sbatch
@@ -3555,19 +3580,19 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         let was_interrupted = interrupted.load(std::sync::atomic::Ordering::SeqCst);
         // Scoped to this run's session: in cooperative multi-session mode
         // another live session's running jobs are not ours to terminalize
-        // (H16 / ADR-012).
+        // (H16 / ADR-012). Nor are those SLURM may still have: the next
+        // command asks it how they ended (#85).
         if remote_stop.is_none()
             && let Some(sid) = &session_id
+            && let Ok(ids) = db.running_job_ids_for_session(sid)
         {
             if was_interrupted {
                 // An interrupted run's leftovers are cancellations, not
                 // failures: the scheduler asked these jobs to stop (#4).
-                if let Ok(ids) = db.running_job_ids_for_session(sid) {
-                    let _ = db.cancel_job_ids_for_session(&ids, sid);
-                }
-            } else if had_failures && let Ok(running) = db.jobs_by_status("running") {
-                for job_id in &running {
-                    let _ = db.fail_job(job_id.as_str(), sid, 1);
+                let _ = db.cancel_job_ids_for_session(&ids, sid);
+            } else if had_failures {
+                for job_id in &ids {
+                    let _ = db.fail_job(job_id, sid, 1);
                 }
             }
         }
@@ -3604,6 +3629,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // mixed run is one (#85).
         if mixed_slurm {
             let _ = slurm_records::close_runs(db);
+            if let Some(sid) = &session_id {
+                say_what_slurm_keeps(db, sid);
+            }
         }
 
         // A stopped follow did not complete, even without a signal. Close it
@@ -3748,12 +3776,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
                 std::process::exit(130);
             }
-            // A SLURM job `ox cancel` ended did not run, and neither did
-            // what depends on it: the run is no more a success than one with
-            // a failed job. Only for a mixed run -- a local cancellation
-            // reaches the process as a signal and exits 130 just above, and a
-            // detached run has no scheduler result to read (#85).
-            if mixed_slurm && sched_result.cancelled > 0 {
+            // A cancelled job did not run, and neither did what depends on
+            // it: not all that was asked for was made (#85).
+            if sched_result.cancelled > 0 {
                 std::process::exit(1);
             }
             Ok(())
@@ -3777,8 +3802,22 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                     .unwrap_or((0, 0, 0));
                 let _ = db.end_run(&run_id, succeeded, failed, skipped);
             }
+            if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("error: {e}");
+                std::process::exit(130);
+            }
             bail!("{e}");
         }
+    }
+}
+
+/// Say how many jobs of the session `sid` SLURM may still have when its run
+/// stops: one it could not cancel, or whose end it has not told yet (#85).
+fn say_what_slurm_keeps(db: &ox_state::db::StateDb, sid: &str) {
+    if let Ok(jobs @ 1..) = db.jobs_with_slurm(sid) {
+        eprintln!(
+            "{jobs} job(s) may still be with SLURM: 'ox status' follows them, 'ox cancel' stops them"
+        );
     }
 }
 
