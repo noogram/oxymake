@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A rule that declares `environment = { docker = … }` can read and write
+  files.** The container used to be started with nothing bound and no working
+  directory: a rule's output was written inside the container, `--rm` removed
+  it, and the job failed with `output not produced`; an input was not visible
+  either, so no rule with a file output could succeed. The project directory
+  is now bound at its own path and is the working directory, the command runs
+  as the calling user (so the outputs do not belong to root on Linux; rootless
+  Docker, where the container's root already is that user, is detected once
+  with `docker info` and named no user), `HOME` is set to `/tmp` inside the
+  container unless the rule declares its own, and the container is started with `--init`
+  and a name of its own so that a job stopped by its `timeout` or by Ctrl+C
+  leaves none behind. A project path containing a `:` — which `docker` reads
+  as the separator of `--volume` — is refused by name. Nothing else is bound:
+  a file outside the project is yours to copy in or to bake into the image
+  (#87).
+- **`--warm-workers` keeps the rule's environment.** With `fork` or
+  `persistent`, a `call` rule declaring `conda`, `docker`, `nix` or
+  `apptainer` had its worker started as `python3 <script>` on the host — the
+  function ran outside the environment while the result entered the cache
+  under a key naming it, so a later run without the flag found that result up
+  to date. The worker is now started by the same wrapper a cold job uses, with
+  what each tool needs to pass the protocol's stdin and stdout on
+  (`--no-capture-output` for `conda run`, `--interactive` for `docker run`).
+  Only `uv` was right before. Recompute what a warm run produced for such a
+  rule with `ox run --forcerun <rule>` (#93).
+
 - **A mixed run records its SLURM jobs, so `ox cancel`, `ox status` and the
   next `ox run` find them.** A run where a rule declares `executor = "local"`
   is driven by the scheduler, and the number `sbatch` answered was only kept

@@ -146,6 +146,31 @@ jobs:
           fi
           echo "STATE.md is in sync."
 
+  # A real Docker client and daemon, on Linux, where the ownership of an
+  # output is what issue #87 was about. A stand-in `docker` cannot prove that
+  # a file written in a container belongs to the calling user, nor that a
+  # stopped job leaves no container; the developer machines run the stand-in
+  # tests of the same file instead.
+  docker:
+    name: A rule in a real container
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Fail here rather than inside the test if the runner has no daemon.
+      - name: The daemon this test needs
+        run: docker version
+      # Pinned by digest: a tag that moved would change what the test proves.
+      - name: The image, by digest
+        run: docker pull debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+      - name: A rule reads an input, writes an output, and leaves no container
+        run: cargo test -p ox-exec-local --test docker_environment -- --ignored --test-threads 1
+      - name: No container left behind
+        if: always()
+        run: docker ps -a
+
   forbid-pyo3:
     name: Forbid pyo3 dependency (ADR-003 / OX-4 doctrine)
     runs-on: ubuntu-latest

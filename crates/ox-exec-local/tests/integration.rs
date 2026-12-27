@@ -759,9 +759,9 @@ async fn execute_with_system_env_works_like_none() {
 
 #[test]
 fn docker_env_wraps_command() {
-    // Verify that a Docker environment job produces the expected `docker run`
-    // wrapper.  We don't actually run Docker in CI — just verify the job is
-    // accepted and the environment spec is set correctly.
+    // Only that the spec is accepted. What the container is actually given,
+    // and that a stopped job leaves none behind, is in
+    // `docker_environment.rs`, against a stand-in and against a real Docker.
     let mut job = shell_job("docker-job", "echo hi");
     job.environment = Some(EnvSpec::Docker {
         image: "python:3.12".into(),

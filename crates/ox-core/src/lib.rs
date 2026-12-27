@@ -129,6 +129,7 @@ pub mod error;
 pub mod event;
 pub mod filesystem;
 pub mod hashing;
+pub mod job_command;
 pub mod job_graph;
 pub mod memory_map;
 pub mod model;
