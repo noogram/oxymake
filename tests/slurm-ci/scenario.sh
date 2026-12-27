@@ -643,6 +643,69 @@ else
 fi
 
 # =================================================================================
+# A rule's own shell runs the command on SLURM too, with the options and the
+# SIGTERM trap the job script would otherwise have given it. A rule that
+# declares none keeps the script it had: its command still runs in the job
+# script's own bash (#88).
+# =================================================================================
+say "the declared shell: a rule whose shell is not bash runs under it"
+shell_names="declared-shell-runs default-shell-unchanged"
+OWNSHELL=
+for candidate in /bin/dash /bin/zsh /bin/ksh; do
+    [ -x "$candidate" ] && OWNSHELL=$candidate && break
+done
+if [ -z "$OWNSHELL" ]; then
+    # Never a SKIP: a runner with bash alone cannot answer the question this
+    # step asks, and the answer is what the release depends on.
+    for name in $shell_names; do
+        ko "$name" "no shell besides bash on this runner (tried /bin/dash /bin/zsh /bin/ksh)"
+    done
+else
+    SHDIR=$WORK/ownshell
+    project "$SHDIR"
+    cat >> "$SHDIR/Oxymakefile.toml" <<TOML
+[rule.own]
+output = ["own.txt"]
+shell_executable = "$OWNSHELL"
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+echo "\$0" > {output}
+"""
+
+[rule.plain]
+output = ["plain.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+echo "\$0" > {output}
+"""
+TOML
+    before_shell=$(next_id)
+    (cd "$SHDIR" && "$OX" run own.txt plain.txt --executor slurm > run.log 2>&1)
+    shell_rc=$?
+    until_true 300 queue_empty || echo "   the declared-shell graph was still in flight after 300 s"
+    own_said=$(cat "$SHDIR/own.txt" 2> /dev/null || true)
+    plain_said=$(cat "$SHDIR/plain.txt" 2> /dev/null || true)
+    echo "   ox run exited $shell_rc; own.txt=$own_said plain.txt=$plain_said"
+    if [ "$own_said" = "$OWNSHELL" ]; then
+        ok declared-shell-runs
+    else
+        ko declared-shell-runs \
+            "the command wrote '$own_said' for \$0, expected '$OWNSHELL': $(tail -3 "$SHDIR/run.log" | tr '\n' ' ')"
+    fi
+    # The job script runs this command itself, so $0 is the batch script SLURM
+    # ran (its own copy, usually .../slurm_script) and not a shell started for
+    # the command. Whatever that path is, it is not the declared shell: the two
+    # rules differ by nothing else. The script's own shape is pinned byte for
+    # byte by the fixtures of ox-exec-slurm.
+    if [ -n "$plain_said" ] && [ "$plain_said" != "$OWNSHELL" ]; then
+        ok default-shell-unchanged
+    else
+        ko default-shell-unchanged \
+            "a rule with no declared shell wrote '$plain_said' for \$0, expected the batch script and not '$OWNSHELL'"
+    fi
+fi
+
+# =================================================================================
 # 7. The environment a rule declares, prepared here and entered there. The
 # compute nodes of many sites have no route to the network: the job script must
 # neither resolve nor download anything (#73).

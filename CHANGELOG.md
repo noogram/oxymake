@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Results a SLURM run recorded for a rule with a `shell_executable` of its own
+  were computed by `bash`.** Outside a `uv`, `nix` or `apptainer` environment the
+  declared shell was dropped from the job script, so a command written for `zsh`
+  either failed or — worse — succeeded under `bash` and entered the cache as the
+  rule's result. The cache key names the shell and has deliberately not changed:
+  those entries are still found up to date. Recompute them with
+  `ox run --forcerun <rule>` (#88).
+
 - **A Ray run now enters the environment the rule declares, runs its command
   with the rule's shell (`/bin/bash` by default), and takes `lang` as the
   program to run.** A `script`, `run` or `call` rule's `lang` used to be
@@ -36,6 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SLURM hours, can be read before it is submitted (#96).
 
 ### Fixed
+
+- **A rule's `shell_executable` runs the command on SLURM.** The job script now
+  runs it as `<shell> -c <command>`, with the shell options and the SIGTERM trap
+  it would otherwise have had from the script itself, so a stopped or a resumed
+  job behaves as it does under `bash`. A rule that declares no shell keeps its
+  job script byte for byte (#88).
+- **`ox run` no longer says that a SLURM run ignores `retries`.** A **mixed**
+  run — one with a rule that declares `executor = "local"` — is driven by the
+  scheduler, which submits a failed job again and writes its `benchmark`; only a
+  detached run applies neither. The warning is printed for a detached run alone,
+  it now names `benchmark` too, and the guide says which run applies what
+  (#88, #90).
 
 - **`--set` and `--profile` reach the default targets and the resources.** The
   rules were resolved with these options, and the targets with the `[config]`

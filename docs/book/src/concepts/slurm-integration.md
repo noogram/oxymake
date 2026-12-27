@@ -235,8 +235,11 @@ Plainly, before you plan a campaign around this:
   [Environments on HPC](#environment-support-on-hpc).
 - **A time limit is a failure, unless the rule declares `resume`.** SLURM then
   runs the same job again, up to the number of executions the rule allows: see
-  [Resuming after the time limit](#resuming-after-the-time-limit). `retries` is
-  not applied on SLURM, and `ox run` says so for a rule that asks for it.
+  [Resuming after the time limit](#resuming-after-the-time-limit). A **detached**
+  run applies neither `retries` nor `benchmark` — nothing is there to submit the
+  job again or to write the file — and `ox run` says so for a rule that asks for
+  either. A **mixed** run applies both: the scheduler drives the SLURM jobs
+  itself, so it submits a failed one again and writes its benchmark.
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
   whole run back on the scheduler, which needs the `ox` process to stay alive
   for the run to go on. Its SLURM jobs are recorded all the same, so an `ox`
@@ -878,8 +881,9 @@ which keeps a command from recording an end it cannot describe.
 
 A **time limit is a failure** unless the rule declares
 [`resume`](#resuming-after-the-time-limit), which has SLURM run the same job
-again from its last checkpoint. `retries` is not applied on SLURM: nothing
-submits a job again after an ordinary failure.
+again from its last checkpoint. A detached run does not apply `retries`:
+nothing is there to submit the job again after an ordinary failure. A mixed run
+does, because the scheduler submits each job itself.
 
 ### Failed node exclusion
 

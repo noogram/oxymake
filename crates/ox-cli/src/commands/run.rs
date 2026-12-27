@@ -461,7 +461,28 @@ struct SlurmOptionReport {
     warnings: Vec<String>,
 }
 
-fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<SlurmOptionReport> {
+/// The first rule of the selection that declares `executor = "local"`.
+///
+/// Its presence is what makes a SLURM run **mixed**: the scheduler drives the
+/// SLURM jobs one by one instead of handing the whole graph to SLURM, so it
+/// also applies the keys only a scheduler can apply — `retries` and
+/// `benchmark` (#90).
+fn local_override<'a>(job_graph: &'a JobGraph, skip: &HashSet<JobId>) -> Option<&'a ConcreteJob> {
+    job_graph
+        .job_ids()
+        .into_iter()
+        .filter(|id| !skip.contains(*id))
+        .filter_map(|id| job_graph.get_job(id))
+        .find(|job| job.executor.as_deref() == Some("local"))
+}
+
+/// `mixed` says the scheduler drives the jobs, which decides whether `retries`
+/// and `benchmark` are applied.
+fn slurm_job_options(
+    job_graph: &JobGraph,
+    config: &SlurmConfig,
+    mixed: bool,
+) -> Result<SlurmOptionReport> {
     let mut per_job = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut said: HashSet<(String, String)> = HashSet::new();
@@ -485,15 +506,28 @@ fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<Slurm
                 ));
             }
         }
-        // `retries` belongs to the local scheduler, which runs the command
-        // again itself. A SLURM job is one submission, and nothing re-runs it
-        // after an ordinary failure (#72).
-        if let ox_core::model::ErrorStrategy::Retry { count, .. } = job.error_strategy
+        // `retries` and `benchmark` belong to the scheduler: one runs the
+        // command again itself, the other writes the file once the job has
+        // ended. A detached run hands the whole graph to SLURM and ends, so
+        // neither happens; a mixed run keeps the scheduler, which submits a
+        // failed job again and writes its benchmark (#72, #88, #90).
+        if !mixed
+            && let ox_core::model::ErrorStrategy::Retry { count, .. } = job.error_strategy
             && said.insert((job.rule.as_str().to_string(), "retries".into()))
         {
             warnings.push(format!(
-                "warning: rule '{}' asks for {count} retries, which the SLURM backend does not \
+                "warning: rule '{}' asks for {count} retries, which a detached SLURM run does not \
                  apply; for work that runs out of its time limit, declare `resume` instead",
+                job.rule.as_str()
+            ));
+        }
+        if !mixed
+            && job.benchmark.is_some()
+            && said.insert((job.rule.as_str().to_string(), "benchmark".into()))
+        {
+            warnings.push(format!(
+                "warning: rule '{}' declares 'benchmark', which a detached SLURM run does not \
+                 write; the rule still runs, and `ox history` reports what sacct measured",
                 job.rule.as_str()
             ));
         }
@@ -1872,7 +1906,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // The options SLURM would be given, and what is not sent (#70).
         let slurm_options = if args.executor == "slurm" {
             let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
-            let report = slurm_job_options(&job_graph, &config)?;
+            let mixed = local_override(&job_graph, &selective_skip).is_some();
+            let report = slurm_job_options(&job_graph, &config, mixed)?;
             for warning in &report.warnings {
                 eprintln!("{warning}");
             }
@@ -2479,12 +2514,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         return Ok(());
     }
 
-    let local_override = job_graph
-        .job_ids()
-        .into_iter()
-        .filter(|id| !skip_jobs.contains(*id))
-        .filter_map(|id| job_graph.get_job(id))
-        .find(|job| job.executor.as_deref() == Some("local"));
+    let local_override = local_override(&job_graph, &skip_jobs);
     if args.executor == "ray"
         && let Some(job) = local_override
     {
@@ -3228,7 +3258,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 };
                 // Every job's options, before the first submission: a value
                 // SLURM cannot be given must not leave half a graph queued.
-                let report = slurm_job_options(&job_graph, &slurm_config).map_err(|e| {
+                let report = slurm_job_options(&job_graph, &slurm_config, mixed_slurm).map_err(|e| {
                     ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
                         message: format!("{e:#}"),
                     })
