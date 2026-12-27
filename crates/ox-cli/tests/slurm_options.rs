@@ -509,6 +509,43 @@ shell = "echo whole > whole.txt"
     assert!(said.contains("weekly") && said.contains("whole"), "{said}");
 }
 
+/// A run whose local rules are all cached is not mixed: SLURM is given the
+/// whole graph and nothing retries. The dry run says so, as the run does (#90).
+#[test]
+fn a_dry_run_whose_local_rule_is_cached_says_nothing_retries() {
+    let fake = Fake::new(|staging| {
+        format!(
+            r#"ox_version = "0.1"
+[executor.slurm]
+staging_dir = {:?}
+[rule.prep]
+output = ["prep.txt"]
+executor = "local"
+shell = "echo prep > prep.txt"
+[rule.train]
+input = ["prep.txt"]
+output = ["train.txt"]
+retries = 2
+shell = "cp prep.txt train.txt"
+"#,
+            staging.to_str().unwrap()
+        )
+    });
+    let warned = |more: &[&str]| {
+        let command = ["run", "train.txt", "--executor", "slurm", "--dry-run"];
+        let out = fake.ox(&[&command[..], more].concat());
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).contains("rule 'train' asks for 2 retries")
+    };
+    assert!(
+        !warned(&[]),
+        "the scheduler retries the jobs of a mixed run"
+    );
+    assert!(fake.ox(&["run", "prep.txt"]).status.success());
+    assert!(warned(&[]), "nothing retries the jobs of a detached run");
+    assert!(!warned(&["--forcerun", "prep"]), "'prep' runs again here");
+}
+
 #[test]
 fn dry_run_shows_the_options_of_each_job() {
     let fake = Fake::new(|staging| two_rules(staging, None, ""));

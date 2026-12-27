@@ -1988,18 +1988,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 eprintln!("{warning}");
             }
         }
-        // The options SLURM would be given, and what is not sent (#70).
-        let slurm_options = if args.executor == "slurm" {
-            let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
-            let mixed = local_override(&job_graph, &selective_skip).is_some();
-            let report = slurm_job_options(&job_graph, &config, mixed)?;
-            for warning in &report.warnings {
-                eprintln!("{warning}");
-            }
-            report.per_job
-        } else {
-            BTreeMap::new()
-        };
+        let mut skipped = selective_skip.clone();
         if !args.no_cache {
             let validation = common::resolve_cache_validation(
                 args.cache_validation.as_deref(),
@@ -2027,8 +2016,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 store.as_mut(),
                 None,
             );
-            let mut skipped = execution.skip_jobs;
-            skipped.extend(selective_skip.iter().cloned());
+            skipped.extend(execution.skip_jobs.difference(&force_rerun).cloned());
             warn_uncached_outputs(
                 &job_graph,
                 &skipped,
@@ -2037,6 +2025,19 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 args.cache_remote.is_some(),
             );
         }
+        // The options SLURM would be given, and what is not sent (#70). A run
+        // whose local rules are all cached is not a mixed one.
+        let slurm_options = if args.executor == "slurm" {
+            let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
+            let mixed = local_override(&job_graph, &skipped).is_some();
+            let report = slurm_job_options(&job_graph, &config, mixed)?;
+            for warning in &report.warnings {
+                eprintln!("{warning}");
+            }
+            report.per_job
+        } else {
+            BTreeMap::new()
+        };
         let effective_count = job_count - selective_skip.len();
         let remote_restore_possible = args.cache_remote.is_some()
             && !args.no_cache
