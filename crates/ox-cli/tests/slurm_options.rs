@@ -478,6 +478,37 @@ fn a_resource_slurm_does_not_use_is_named_once_with_its_rule() {
     );
 }
 
+/// `exclusive` may come from `[config]`, as the other resources may, and a
+/// value it does not take stops the command by name (#89).
+#[test]
+fn exclusive_may_come_from_the_configuration() {
+    let fake = Fake::new(|staging| {
+        format!(
+            r#"ox_version = "0.1"
+[config]
+sharing = "user"
+[executor.slurm]
+staging_dir = {:?}
+[rule.whole]
+output = ["whole.txt"]
+resources = {{ exclusive = "{{config.sharing}}" }}
+shell = "echo whole > whole.txt"
+"#,
+            staging.to_str().unwrap()
+        )
+    });
+    let dry_run = |set: &[&str]| {
+        let command = ["run", "whole.txt", "--executor", "slurm", "--dry-run"];
+        fake.ox(&[&command[..], set].concat())
+    };
+    let printed = String::from_utf8_lossy(&dry_run(&[]).stdout).to_string();
+    assert!(printed.contains("--exclusive=user"), "{printed}");
+    let refused = dry_run(&["--set", "sharing=weekly"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("weekly") && said.contains("whole"), "{said}");
+}
+
 #[test]
 fn dry_run_shows_the_options_of_each_job() {
     let fake = Fake::new(|staging| two_rules(staging, None, ""));

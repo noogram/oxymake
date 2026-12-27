@@ -52,12 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[executor.slurm] extra_flags`, where it charged a whole node to every small
   step as well. `"user"`, `"mcs"` and `"topo"` are the other values `sbatch`
   takes, and `false` drops the option the configuration set. The option reaches
-  `slurmrestd` as well, as the `shared` field of the request. A local run
-  accepts the key and does nothing with it. An exclusive job gets every core and
-  GPU of its nodes but only the memory it asked for, which is why Jean Zay asks
-  for it next to the `mps` feature; the guide's resource table and its IDRIS
-  section say so (#89).
-
+  `slurmrestd` as well, as the `shared` field of the request. An exclusive job
+  has every core and every GPU of its nodes, but only the memory it asked for. A
+  local run accepts the key and does nothing with it. Jean Zay requires the
+  option for CUDA MPS, next to the `mps` feature: the guide's IDRIS section has
+  an example (#89).
 - **`ox plan --set` and `ox plan --profile`**, with the meaning they have for
   `ox run`: the jobs of a run with other settings, and the worst case of its
   SLURM hours, can be read before it is submitted (#96).

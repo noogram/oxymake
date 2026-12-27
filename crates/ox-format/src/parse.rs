@@ -1711,7 +1711,8 @@ const EXCLUSIVE_WORDS: [&str; 3] = ["user", "mcs", "topo"];
 /// `exclusive` is the one key that takes a boolean, and the only other values
 /// it takes are [`EXCLUSIVE_WORDS`]. Any other, a number included, stops the
 /// command by name: the format used to accept `exclusive = 1`, which the SLURM
-/// backend then reported as a resource it does not use and dropped (#89).
+/// backend then reported as a resource it does not use and dropped (#89). What
+/// a `{config.X}` stands for is not known yet: the backend reads it.
 ///
 /// # Errors
 ///
@@ -1725,7 +1726,9 @@ fn parse_resources(
         if k == EXCLUSIVE {
             let accepted = match v {
                 toml::Value::Boolean(_) => true,
-                toml::Value::String(word) => EXCLUSIVE_WORDS.contains(&word.as_str()),
+                toml::Value::String(word) => {
+                    EXCLUSIVE_WORDS.contains(&word.as_str()) || word.contains("{config.")
+                }
                 _ => false,
             };
             if !accepted {
@@ -2948,6 +2951,7 @@ shell = "process {{input}} > {{output}}"
             ("\"user\"", "user"),
             ("\"mcs\"", "mcs"),
             ("\"topo\"", "topo"),
+            ("\"{config.sharing}\"", "{config.sharing}"),
         ] {
             let wf = parse_workflow(&body(value), Path::new("test.toml"))
                 .unwrap_or_else(|e| panic!("{value}: {e}"));
