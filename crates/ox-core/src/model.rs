@@ -964,6 +964,50 @@ pub enum ErrorStrategy {
     Finish,
 }
 
+impl ErrorStrategy {
+    /// How many times a job may be executed under this strategy, the first
+    /// attempt counted.
+    ///
+    /// One function for both schedulers: the local one re-runs the command
+    /// itself, and a Ray task is given `max_retries` computed from the same
+    /// number, so that a rule runs the same number of times wherever it is
+    /// computed (#86). `retries = N` therefore means N executions, which is
+    /// what the local scheduler has always done; whether it should mean N
+    /// retries after the first is #90.
+    pub fn max_executions(&self) -> u32 {
+        match self {
+            // `retries = 0` still runs the job once.
+            Self::Retry { count, .. } => (*count).max(1),
+            Self::Terminate | Self::Ignore | Self::Finish => 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_strategy_tests {
+    use super::*;
+
+    /// Both schedulers read the number of executions here, so every strategy
+    /// is pinned (#86).
+    #[test]
+    fn how_many_times_a_job_runs() {
+        assert_eq!(ErrorStrategy::Terminate.max_executions(), 1);
+        assert_eq!(ErrorStrategy::Ignore.max_executions(), 1);
+        assert_eq!(ErrorStrategy::Finish.max_executions(), 1);
+        for (count, executions) in [(0, 1), (1, 1), (3, 3)] {
+            assert_eq!(
+                ErrorStrategy::Retry {
+                    count,
+                    backoff: Backoff::default(),
+                }
+                .max_executions(),
+                executions,
+                "retries = {count}"
+            );
+        }
+    }
+}
+
 impl fmt::Display for ErrorStrategy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

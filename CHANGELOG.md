@@ -7,7 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A Ray run now enters the environment the rule declares, runs its command
+  with the rule's shell (`/bin/bash` by default), and takes `lang` as the
+  program to run.** A `script`, `run` or `call` rule's `lang` used to be
+  mapped — `python` ran as `python3`, `r` as `Rscript`, `jl` as `julia`,
+  anything else as the shell — and is now the program itself, as it already
+  was locally: a worker whose `PATH` has `python3` but no `python` fails for
+  `lang = "python"`. Until now the driver handed every command to `/bin/sh`
+  and applied no `environment` at all: the command ran with whatever the Ray
+  worker happened to have. A worker
+  that does not have the tool a rule names (`uv`, `conda`, `docker`, `nix`,
+  `apptainer`) now **fails** where it used to run the command outside the
+  environment and succeed. Install the tool on the workers, or drop the
+  `environment` from the rule.
+- **Results a Ray run recorded before this change, for a rule with an
+  `environment` or a `shell_executable` of its own, were computed outside
+  it.** Nothing in a cache entry says which executor made it, and the cache
+  key has deliberately not changed — changing it would recompute everything
+  for everybody. Those entries are therefore still found up to date.
+  Recompute them with `ox run --forcerun <rule>` (#86).
+
 ### Fixed
+
+- **`--executor ray` applies `environment`, `shell`, `timeout` and
+  `retries`.** They used to do nothing, without a word, while the result
+  entered the cache under a key naming them. Now: the command is the one the
+  local executor would run — the same shell, and the same interpreter for a
+  `script`, a `run` or a `call` rule, decided in one place; an environment
+  that has to be built (a conda YAML file, the virtual environment of a uv
+  project) is built on the node once per run, per node and per content, under
+  a lock,
+  because several tasks building one environment at the same time destroy it;
+  a `timeout` sends SIGTERM to the command's process group and SIGKILL after
+  the grace period, and fails the task naming the limit; `retries = N` becomes
+  Ray's own `max_retries` with `retry_exceptions=True`, for the same number of
+  executions the local scheduler gives. `apptainer` or `singularity` is chosen
+  by what the *worker* has. What is still not applied — `benchmark`, and
+  `error_strategy = "ignore"` or `"finish"` (on Ray a failed task fails the
+  tasks that depend on it, the independent rest of the graph still runs, and
+  the run ends non-zero) — is named on stderr before the submission, with
+  `--dry-run` too, as a SLURM run already did (#86).
 
 - **A rule that declares `environment = { docker = … }` can read and write
   files.** The container used to be started with nothing bound and no working
