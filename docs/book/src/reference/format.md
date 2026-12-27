@@ -43,8 +43,8 @@ models = ["linear", "ridge", "lasso"]
 ```
 
 Array config values drive wildcard expansion. Scalar values can be used as
-`{config.NAME}` in paths and commands. Profiles and `--set NAME=value` override
-configuration before paths are resolved.
+`{config.NAME}` in paths, commands and resources. Profiles and
+`--set NAME=value` override configuration before any of them is resolved.
 
 ### Declared output roots
 

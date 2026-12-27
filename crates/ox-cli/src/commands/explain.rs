@@ -35,7 +35,7 @@ pub fn cmd_explain(args: ExplainArgs) -> Result<()> {
     })?;
 
     let config = common::workflow_config(&workflow);
-    let targets = common::resolve_targets(&workflow, std::slice::from_ref(&args.target));
+    let targets = common::resolve_targets(&workflow, &config, std::slice::from_ref(&args.target));
 
     if targets.is_empty() {
         anyhow::bail!("no targets resolved for '{}'", args.target);

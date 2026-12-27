@@ -16,9 +16,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ox_core::job_graph::JobGraph;
-use ox_core::model::ResourceValue;
 use ox_core::resolver::{Config, ResolveRequest};
-use ox_format::parse::{ConfigValue, Workflow};
+use ox_format::parse::Workflow;
 
 use crate::error::ApiError;
 
@@ -87,15 +86,12 @@ impl SessionBuilder {
     /// Returns a [`Session`] ready for inspection or execution.
     pub fn build(self) -> Result<Session, ApiError> {
         // 1. Load & parse.
-        let workflow = load_workflow(&self.file_path)?;
+        let mut workflow = load_workflow(&self.file_path)?;
 
-        // 2. Validate.
-        ox_format::validate::validate(&workflow).map_err(ApiError::Validation)?;
-
-        // 3. Build resolver config from the workflow's [config] section.
+        // 2. Build resolver config from the workflow's [config] section.
         let mut config = ox_format::targets::workflow_config(&workflow);
 
-        // 4. Apply user overrides.
+        // 3. Apply user overrides.
         for (key, value) in &self.overrides {
             config.scalars.insert(key.clone(), value.clone());
             if config.lists.contains_key(key) {
@@ -105,19 +101,14 @@ impl SessionBuilder {
         for (key, values) in &self.list_overrides {
             config.lists.insert(key.clone(), values.clone());
         }
+        ox_format::targets::resolve_resources(&mut workflow, &config);
+
+        // 4. Validate.
+        ox_format::validate::validate(&workflow).map_err(ApiError::Validation)?;
 
         // 5. Determine targets — shared implementation with the CLI and
-        // MCP surfaces, including {config.X} substitution (H34). Overrides
-        // applied above must be visible to expansion, so substitute against
-        // the final `config`, not the workflow's raw [config] section.
-        let targets = if self.targets.is_empty() {
-            resolve_default_targets(&workflow, &config)
-        } else {
-            self.targets
-                .iter()
-                .map(|t| ox_format::targets::substitute_config_refs(t, &config.scalars))
-                .collect()
-        };
+        // MCP surfaces, including {config.X} substitution (H34).
+        let targets = ox_format::targets::resolve_targets(&workflow, &config, &self.targets);
 
         // 6. Discover source files with the shared output/provenance policy.
         let existing_files =
@@ -148,75 +139,11 @@ impl SessionBuilder {
 // ox-cli, which carries clap and other CLI-only deps).
 // ---------------------------------------------------------------------------
 
-/// Read and parse an Oxymakefile, resolving config interpolation in resources.
+/// Read and parse an Oxymakefile.
 fn load_workflow(path: &Path) -> Result<Workflow, ApiError> {
     let content = std::fs::read_to_string(path).map_err(|e| ApiError::ReadFile {
         path: path.to_path_buf(),
         source: e,
     })?;
-    let mut workflow = ox_format::parse::parse_workflow(&content, path)?;
-
-    // Resolve {config.X} references in resource values.
-    let scalars: BTreeMap<String, String> = workflow
-        .config
-        .iter()
-        .filter_map(|(k, v)| match v {
-            ConfigValue::Scalar(s) => Some((k.clone(), s.clone())),
-            ConfigValue::List(l) if l.len() == 1 => Some((k.clone(), l[0].clone())),
-            _ => None,
-        })
-        .collect();
-
-    for rule in &mut workflow.rules {
-        for rv in rule.resources.values_mut() {
-            if let ResourceValue::Str(s) = rv {
-                let mut resolved = s.clone();
-                for (ck, cv) in &scalars {
-                    resolved = resolved.replace(&format!("{{config.{}}}", ck), cv);
-                }
-                if resolved != *s {
-                    if let Ok(n) = resolved.parse::<i64>() {
-                        *rv = ResourceValue::Int(n);
-                    } else if let Ok(f) = resolved.parse::<f64>() {
-                        *rv = ResourceValue::Float(f.into());
-                    } else {
-                        *s = resolved;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(workflow)
-}
-
-/// Infer default targets from the workflow when none are specified.
-///
-/// Takes the override-adjusted `config` (unlike the parameterless shared
-/// `resolve_targets`) so that `config_override`/`config_list_override`
-/// affect expansion. Pattern expansion itself is the shared implementation
-/// from `ox_format::targets` (H34).
-fn resolve_default_targets(workflow: &Workflow, config: &Config) -> Vec<String> {
-    let default_rule = workflow
-        .rules
-        .iter()
-        .find(|r| r.name.as_str() == "all")
-        .or_else(|| workflow.rules.first());
-
-    let Some(rule) = default_rule else {
-        return Vec::new();
-    };
-
-    let mut targets = Vec::new();
-    if rule.outputs.is_empty() {
-        // Aggregation rule — expand inputs as targets.
-        for input in &rule.inputs {
-            ox_format::targets::expand_pattern(&input.pattern, config, &mut targets);
-        }
-    } else {
-        for output in &rule.outputs {
-            ox_format::targets::expand_pattern(&output.pattern, config, &mut targets);
-        }
-    }
-    targets
+    Ok(ox_format::parse::parse_workflow(&content, path)?)
 }

@@ -43,6 +43,35 @@ shell = "cp data/{sample}.csv {config.results_dir}/{sample}.txt"
     );
 }
 
+/// An override reaches the resources of the rules, as `--set` does (#96).
+#[test]
+fn overrides_reach_the_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let oxymakefile = dir.path().join("Oxymakefile.toml");
+    std::fs::write(
+        &oxymakefile,
+        r#"ox_version = "0.1"
+
+[config]
+cores = 2
+
+[rule.make]
+output = ["out.txt"]
+resources = { cpu = "{config.cores}" }
+shell = "echo {threads} > {output}"
+"#,
+    )
+    .unwrap();
+
+    let session = SessionBuilder::new(&oxymakefile)
+        .config_override("cores", "8")
+        .build()
+        .unwrap();
+    let id = session.job_graph.job_ids()[0].clone();
+    let job = session.job_graph.get_job(&id).unwrap();
+    assert_eq!(job.resources["cpu"].to_string(), "8");
+}
+
 #[test]
 fn explicit_targets_substitute_config_refs() {
     let dir = tempfile::tempdir().unwrap();

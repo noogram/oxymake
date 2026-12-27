@@ -3203,6 +3203,11 @@ input = ["a.txt"]
         .success()
         .stdout(predicates::str::contains("up-to-date"));
 
+    // The plan of that profile says what its run does.
+    for (options, jobs) in [(&[][..], 0), (&["--profile", "fresh"][..], 1)] {
+        assert_eq!(planned_outputs(base, options).len(), jobs, "{options:?}");
+    }
+
     // Third run with --profile fresh: should re-execute (no cache).
     ox().args([
         "run",
@@ -3220,6 +3225,151 @@ input = ["a.txt"]
 // ---------------------------------------------------------------------------
 // Config: --set overrides
 // ---------------------------------------------------------------------------
+
+/// The outputs of the jobs `ox plan` lists with these options, sorted.
+fn planned_outputs(dir: &std::path::Path, options: &[&str]) -> Vec<String> {
+    let output = ox()
+        .args(["plan", "--json"])
+        .args(options)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{options:?}: {stderr}");
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut outputs: Vec<String> = plan["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|job| job["outputs"].as_array().unwrap())
+        .map(|path| path.as_str().unwrap().to_owned())
+        .collect();
+    outputs.sort();
+    outputs
+}
+
+/// `--set` and `--profile` reach the default targets, a target written with
+/// `{config.X}`, and the plan (#96). The targets used to keep the values of
+/// the file: the run stopped, or built what the options had replaced.
+#[test]
+fn options_change_what_is_built_by_default() {
+    let workflow = r#"ox_version = "0.1"
+
+[config]
+work = "out"
+sample = ["a", "b"]
+
+[profile.big.set]
+work = "big"
+
+[rule.all]
+input = ["{config.work}/{sample}.txt"]
+
+[rule.make]
+output = ["{config.work}/{sample}.txt"]
+shell = "echo {sample} > {output}"
+"#;
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["--set", "work=other"], &["other/a.txt", "other/b.txt"]),
+        (&["--set", "sample=c"], &["out/c.txt"]),
+        (&["--profile", "big"], &["big/a.txt", "big/b.txt"]),
+        // The command line wins over the profile.
+        (
+            &["--profile", "big", "--set", "work=last"],
+            &["last/a.txt", "last/b.txt"],
+        ),
+        (
+            &["{config.work}/a.txt", "--set", "work=other"],
+            &["other/a.txt"],
+        ),
+    ];
+    for (options, expected) in cases {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("Oxymakefile.toml"), workflow).unwrap();
+        assert_eq!(planned_outputs(dir.path(), options), expected);
+
+        ox().arg("run")
+            .args(options)
+            .current_dir(dir.path())
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(format!(
+                "{} succeeded",
+                expected.len()
+            )));
+        let mut built: Vec<String> = ["out", "other", "big", "last"]
+            .iter()
+            .filter_map(|name| Some((name, fs::read_dir(dir.path().join(name)).ok()?)))
+            .flat_map(|(name, files)| {
+                files.map(move |file| {
+                    format!("{name}/{}", file.unwrap().file_name().to_string_lossy())
+                })
+            })
+            .collect();
+        built.sort();
+        assert_eq!(built, expected, "{options:?}");
+    }
+
+    // What would change nothing is a mistake, for the plan too.
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Oxymakefile.toml"), workflow).unwrap();
+    for command in ["run", "plan"] {
+        for (options, message) in [
+            (["--profile", "bgi"], "available: big"),
+            (["--set", "work"], "expected KEY=VALUE"),
+            (["--set", "cache_validation=never"], "cache_validation"),
+        ] {
+            ox().arg(command)
+                .args(options)
+                .current_dir(dir.path())
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains(message));
+        }
+    }
+    assert!(!dir.path().join("out").exists());
+}
+
+/// A job asks for what the options say, as its command does (#96). It used
+/// to ask for the value of the file.
+#[test]
+fn options_change_the_resources_a_job_asks_for() {
+    for (options, asked) in [
+        (&[][..], "4G"),
+        (&["--set", "mem=8G"], "8G"),
+        (&["--profile", "big"], "16G"),
+        (&["--profile", "big", "--set", "mem=8G"], "8G"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("Oxymakefile.toml"),
+            r#"ox_version = "0.1"
+
+[config]
+mem = "4G"
+
+[profile.big.set]
+mem = "16G"
+
+[rule.make]
+output = ["asked.txt"]
+resources = { mem = "{config.mem}" }
+shell = "echo {resources.mem} {config.mem} > {output}"
+"#,
+        )
+        .unwrap();
+        ox().arg("run")
+            .args(options)
+            .current_dir(dir.path())
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("asked.txt")).unwrap(),
+            format!("{asked} {asked}\n"),
+            "{options:?}"
+        );
+    }
+}
 
 /// `--set` overrides a config list — explicit target bypasses aggregation rule.
 #[test]

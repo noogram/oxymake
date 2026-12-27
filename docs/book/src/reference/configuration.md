@@ -20,7 +20,7 @@ These values drive wildcard resolution in rules.
 ## Named Profiles
 
 Per-run defaults live in the Oxymakefile, as `[profile.NAME]` sections selected
-with `ox run --profile NAME`:
+with `--profile NAME`, for `ox run` and for `ox plan`:
 
 ```toml
 [profile.cluster]

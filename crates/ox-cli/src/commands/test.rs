@@ -150,7 +150,7 @@ pub fn cmd_test(args: TestArgs) -> Result<()> {
     // ── Check 5: Target resolution & missing inputs ─────────────────
     if validation_ok && dag_ok {
         let config = common::workflow_config(&workflow);
-        let targets = common::resolve_targets(&workflow, &args.targets);
+        let targets = common::resolve_targets(&workflow, &config, &args.targets);
 
         if targets.is_empty() {
             checks.push(Check {

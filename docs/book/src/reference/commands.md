@@ -286,7 +286,11 @@ ox plan                     # Show what would run (optimized)
 ox plan --json              # Structured plan output
 ox plan --no-optimize       # Show the raw plan (skip optimization passes)
 ox plan --level rules       # Show the RuleGraph instead of the JobGraph
+ox plan --set work=scratch  # Show what `ox run --set work=scratch` would run
 ```
+
+`--set` and `--profile` mean what they mean for `ox run`: give the plan the
+options the run will get.
 
 ### `ox lint`
 

@@ -193,8 +193,8 @@ pub struct RunArgs {
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_metadata)]
     pub metadata: Vec<(String, String)>,
 
-    /// Override config or resource values
-    #[arg(long = "set", value_name = "KEY=VALUE")]
+    /// Override a value of `[config]`
+    #[arg(long = "set", value_name = "KEY=VALUE", value_parser = common::parse_override)]
     pub overrides: Vec<String>,
 
     /// Executor backend
@@ -1705,7 +1705,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     if args.verbose >= 1 {
         eprintln!("Loading {}...", file_path.display());
     }
-    let workflow = common::load_workflow(&file_path)?;
+    let (workflow, config) =
+        common::load_workflow_with(&file_path, args.profile.as_deref(), &args.overrides)?;
 
     timer.mark("parse");
 
@@ -1737,17 +1738,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         RuleGraph::build(workflow.rules.clone()).context("failed to build RuleGraph")?;
 
     // Resolve: backward-chain from targets to concrete jobs.
-    let mut config = common::workflow_config(&workflow);
-
-    // Apply profile config overrides (before CLI --set, so --set wins).
-    if let Some(ref profile_name) = args.profile
-        && let Some(profile) = workflow.profiles.get(profile_name)
-    {
-        common::apply_profile_config(&mut config, profile);
-    }
-
-    common::apply_overrides(&mut config, &args.overrides);
-    let targets = common::resolve_targets(&workflow, &args.targets);
+    let targets = common::resolve_targets(&workflow, &config, &args.targets);
 
     if targets.is_empty() {
         println!("Nothing to do (no targets specified and no default rule found).");
@@ -1876,8 +1867,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             BTreeMap::new()
         };
         if !args.no_cache {
-            let validation =
-                common::resolve_cache_validation(args.cache_validation.as_deref(), &workflow)?;
+            let validation = common::resolve_cache_validation(
+                args.cache_validation.as_deref(),
+                &request.config,
+            )?;
             let validation = if args.cache_remote.is_some() {
                 CacheValidation::ContentHash
             } else {
@@ -2139,7 +2132,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     //   4. User global: ~/.config/oxymake/config.toml
     //   5. Built-in default: mtime+hash (content-verifying; ADR-006 amendment)
     let cache_validation =
-        common::resolve_cache_validation(args.cache_validation.as_deref(), &workflow)?;
+        common::resolve_cache_validation(args.cache_validation.as_deref(), &request.config)?;
 
     // Two submissions of one graph must not overlap: each would read state.db
     // before the other recorded a submission, and submit every job again.

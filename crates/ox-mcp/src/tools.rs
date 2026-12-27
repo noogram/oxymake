@@ -697,7 +697,7 @@ fn resolve_targets_from_workflow(
     workflow: &ox_format::parse::Workflow,
     user_targets: &[String],
 ) -> Vec<String> {
-    ox_format::targets::resolve_targets(workflow, user_targets)
+    ox_format::targets::resolve_targets(workflow, &build_config(workflow), user_targets)
 }
 
 #[cfg(test)]

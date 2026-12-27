@@ -255,7 +255,7 @@ pub fn cmd_check_consistency(args: CheckConsistencyArgs) -> Result<()> {
     // ── Target resolution & JobGraph ───────────────────────────────────
     {
         let config = common::workflow_config(&workflow);
-        let targets = common::resolve_targets(&workflow, &args.targets);
+        let targets = common::resolve_targets(&workflow, &config, &args.targets);
 
         if !targets.is_empty() {
             let existing_files =
