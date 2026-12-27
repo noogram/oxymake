@@ -1281,6 +1281,100 @@ shell = "cat in.txt > plain.txt"
     );
 }
 
+/// A Python `run` block is given `input`, `output` and `params` on SLURM as it
+/// is on this host, in a mixed run and in a detached one (#101).
+#[test]
+fn a_python_run_block_is_given_its_files() {
+    let fake = Fake::new(&workflow(
+        None,
+        r#"[rule.prep]
+input = ["in.txt"]
+output = ["prep.txt"]
+executor = "local"
+shell = "cat in.txt > prep.txt"
+[rule.upper]
+input = ["prep.txt"]
+output = ["upper.txt"]
+lang = "python3"
+params = { end = "!" }
+run = """
+with open(output[0], "w") as f:
+    f.write(open(input[0]).read().upper() + params.end)
+"""
+"#,
+    ));
+    fake.write("in.txt", "seed");
+    fake.flag("auto_run", true);
+    // `prep` runs here the first time, and is up to date the second.
+    for detached in [&[][..], &["--follow", "--forcerun", "upper"]] {
+        let _ = fs::remove_file(fake.at("upper.txt"));
+        let command = ["run", "upper.txt", "--executor", "slurm"];
+        let output = fake.output(&[&command[..], detached].concat());
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(fs::read_to_string(fake.at("upper.txt")).unwrap(), "SEED!");
+    }
+    assert_eq!(fake.calls("sbatch").len(), 2, "{:?}", fake.calls("sbatch"));
+}
+
+/// A SLURM job cannot run a `call` rule: the run stops before the first
+/// `sbatch` and names it. The rule stops nothing when it runs on this host or
+/// is up to date (#101).
+#[test]
+fn a_call_rule_never_reaches_slurm() {
+    let rules = |executor: &str| {
+        workflow(
+            None,
+            &format!(
+                r#"[rule.first]
+output = ["first.txt"]
+shell = "echo 1 > first.txt"
+[rule.double]
+input = ["in.json"]
+output = ["out.json"]
+lang = "python3"
+call = "study:double"
+{executor}
+[rule.last]
+input = ["first.txt", "out.json"]
+output = ["last.txt"]
+shell = "cat first.txt out.json > last.txt"
+"#
+            ),
+        )
+    };
+    let fake = Fake::new(&rules(""));
+    fake.write("in.json", "21");
+    fake.write("study.py", "def double(n): return 2 * n\n");
+    fake.flag("auto_run", true);
+    let run = |more: &[&str]| {
+        let command = ["run", "last.txt", "--executor", "slurm"];
+        fake.output(&[&command[..], more].concat())
+    };
+    for more in [&["--dry-run"][..], &[]] {
+        let refused = run(more);
+        let said = stderr(&refused);
+        assert!(!refused.status.success(), "{said}");
+        assert!(said.contains("rule 'double'"), "{said}");
+    }
+    assert!(
+        fake.calls("sbatch").is_empty(),
+        "{:?}",
+        fake.calls("sbatch")
+    );
+
+    fake.write("Oxymakefile.toml", &rules("executor = \"local\""));
+    let mixed = run(&[]);
+    assert!(mixed.status.success(), "{}", stderr(&mixed));
+    let written = fs::read_to_string(fake.at("last.txt")).unwrap();
+    assert_eq!(written.split_whitespace().collect::<Vec<_>>(), ["1", "42"]);
+
+    fake.write("Oxymakefile.toml", &rules(""));
+    for more in [&["--dry-run"][..], &[], &["--forcerun", "last"]] {
+        let up_to_date = run(more);
+        assert!(up_to_date.status.success(), "{}", stderr(&up_to_date));
+    }
+}
+
 /// An image that is not there is an error at submission, not a job that waits
 /// in the queue to fail on the compute node (#73).
 #[test]

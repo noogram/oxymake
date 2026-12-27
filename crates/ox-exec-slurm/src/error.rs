@@ -38,6 +38,13 @@ pub enum SlurmError {
     #[error("invalid SLURM option: {0}")]
     InvalidOption(String),
 
+    /// A `call` rule: only the local executor and Ray can call its function.
+    #[error(
+        "a SLURM job cannot run a `call` rule; write it with `script` or `run`, or give it \
+         `executor = \"local\"`"
+    )]
+    CallRule,
+
     /// A compute node failed during job execution.
     #[error("node failure on {node}: SLURM job {slurm_job_id}")]
     NodeFail {

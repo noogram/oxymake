@@ -33,7 +33,7 @@ use ox_core::traits::executor::{ExecContext, Executor, JobResult};
 use ox_exec_local::executor::LocalExecutor;
 use ox_exec_ray::{RayConfig, RayExecutor};
 use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
-use ox_exec_slurm::{SlurmConfig, SlurmExecutor};
+use ox_exec_slurm::{SlurmConfig, SlurmError, SlurmExecutor};
 use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
 
@@ -479,10 +479,16 @@ fn local_override<'a>(job_graph: &'a JobGraph, skip: &HashSet<JobId>) -> Option<
 
 /// `mixed` says the scheduler drives the jobs, which decides whether `retries`
 /// and `benchmark` are applied.
+///
+/// # Errors
+///
+/// An option SLURM cannot be given, or a `call` rule with a job outside
+/// `skipped` (#101).
 fn slurm_job_options(
     job_graph: &JobGraph,
     config: &SlurmConfig,
     mixed: bool,
+    skipped: &HashSet<JobId>,
 ) -> Result<SlurmOptionReport> {
     let mut per_job = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -494,6 +500,9 @@ fn slurm_job_options(
         };
         if job.executor.as_deref() == Some("local") {
             continue;
+        }
+        if matches!(job.execution, ExecutionBlock::Call { .. }) && !skipped.contains(id) {
+            bail!("rule '{}': {}", job.rule, SlurmError::CallRule);
         }
         let computed =
             ox_exec_slurm::job_options::compute(&job.resources, job.timeout, job.resume, config)
@@ -2033,7 +2042,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         let slurm_options = if args.executor == "slurm" {
             let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
             let mixed = local_override(&job_graph, &skipped).is_some();
-            let report = slurm_job_options(&job_graph, &config, mixed)?;
+            let report = slurm_job_options(&job_graph, &config, mixed, &skipped)?;
             for warning in &report.warnings {
                 eprintln!("{warning}");
             }
@@ -3350,7 +3359,13 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 };
                 // Every job's options, before the first submission: a value
                 // SLURM cannot be given must not leave half a graph queued.
-                let report = slurm_job_options(&job_graph, &slurm_config, mixed_slurm).map_err(|e| {
+                let report = slurm_job_options(
+                    &job_graph,
+                    &slurm_config,
+                    mixed_slurm,
+                    &scheduler_config.skip_jobs,
+                )
+                .map_err(|e| {
                     ox_core::error::OxError::Exec(ox_core::error::ExecError::Executor {
                         message: format!("{e:#}"),
                     })
