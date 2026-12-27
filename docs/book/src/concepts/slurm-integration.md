@@ -227,7 +227,10 @@ Plainly, before you plan a campaign around this:
   [Resuming after the time limit](#resuming-after-the-time-limit). `retries` is
   not applied on SLURM, and `ox run` says so for a rule that asks for it.
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
-  whole run back on the scheduler, which needs the `ox` process to stay alive.
+  whole run back on the scheduler, which needs the `ox` process to stay alive
+  for the run to go on. Its SLURM jobs are recorded all the same, so an `ox`
+  that dies leaves them with SLURM and the same command takes them over; what
+  ran on the submitting host, and had not finished, is run again.
 - **The project must be where both sides can reach it.** On a shared
   filesystem the databases take a rollback journal; a mount that serves no
   file lock is refused, and one whose locks stop at the node is usable from
@@ -253,9 +256,43 @@ slurm` uses scheduler dispatch instead of DAG submission and waits for
 completion, including without `--follow`. Other rules still use SLURM.
 `--jobs N` bounds concurrent jobs, including cluster submissions, and defaults
 to **1**: with default flags, independent cluster jobs run one at a time.
-**The `ox` process must stay alive until the run completes** — such a run
-cannot be detached and resumed. A notice at run start explains the switch and
-prints the current job limit.
+**The `ox` process must stay alive for the run to go on** — such a run cannot
+be detached and resumed. A notice at run start explains the switch, prints the
+current job limit, and says what happens if `ox` dies.
+
+**If `ox` dies, its SLURM jobs stay.** Each of them is recorded in
+`.oxymake/state.db` as soon as `sbatch` has answered — its number, its log,
+and the definition a later run compares against — so `ox status` names them,
+`ox cancel`
+reaches them, and **the same command takes them over**: a job SLURM still has
+is waited for instead of submitted again, and one that ended meanwhile is
+settled and cached as after a detached run. The refusals of a second run are
+the ones [listed above](#cases-worth-knowing) — a changed rule, an input
+changed after the job started, `--forcerun`, an upstream that has to run
+again — and the way out of each is the one the message gives. A rule that ran
+on the submitting host and had not finished is simply run again.
+
+**While an `ox` waits for a job, it alone writes that job's end.** It decides
+on retries, checks the outputs and fills the cache. `ox status` and another
+`ox run` report what SLURM says about such a job and leave its row and its run
+open; `ox status` prints `ended at SLURM, not yet recorded` for a job whose
+end the waiting `ox` has not seen yet. `ox cancel` reads it the same way — it
+settles nothing it did not do — but the cancellation is its own act, so it
+does record that, once `scancel` has answered. "Alive" here is what the
+claim protocol means by it (ADR-012): a session marked `active` whose
+heartbeat is younger than the lease, which holds between two login nodes where
+a process id would not. A killed `ox` therefore still counts as alive until
+its lease ends, so a command started again at once waits for it, and then
+takes the job over.
+
+**`ox cancel <job>` cancels a SLURM job by its number**, together with the
+jobs that depend on it, whether or not the `ox` that submitted it is still
+there. That `ox` gets no signal: its other jobs go on and it ends as a run
+with a cancelled job does, with exit code 1. A job of the same run that runs
+on the submitting host keeps the documented behaviour — `SIGTERM` to its `ox`.
+A cancellation is a decision, not a fault, so a cancelled job is **not** tried
+again whatever its `retries`; a time limit, a lost node and memory stay
+failures that `retries` applies to.
 
 `--resource-budget` is allowed in a mixed SLURM run and applies only to jobs
 routed locally. For example, `--jobs 8 --resource-budget cpu=2` permits up to
@@ -1626,9 +1663,9 @@ cluster with no `slurmdbd`, or a job too recent for accounting) and for one
 submitted through `slurmrestd`, whose job endpoint reports neither the elapsed
 time nor the allocation. `ox history --json` counts those jobs in
 `hours_unknown` for the run. A mixed run — one where a rule sets
-`executor = "local"` — ends its SLURM jobs in the executor rather than through
-`ox status`, and records their CPU time but not their allocation, so its SLURM
-jobs count in `hours_unknown` as well. Its local jobs are not counted: they
+`executor = "local"` — records the allocation of a SLURM job from the same
+accounting its end was read from, so such a job counts in `hours_unknown` only
+when accounting did not report it. Its local jobs are not counted at all: they
 were never with the scheduler.
 
 **Which jobs count.** Every job that ended, whatever its outcome: a job its

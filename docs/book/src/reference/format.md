@@ -208,10 +208,12 @@ other rules use SLURM, and `ox run` waits for completion even without
 `--follow`. Dependencies, cache checks, retries, logs, cancellation and
 the `--jobs` limit still go through the scheduler. This limit also bounds
 cluster submissions and defaults to 1; `ox` must stay alive, so such a run
-cannot be submitted and resumed later the way a pure SLURM run can. A run with
-this override also refuses to start while a job of its graph is still with
-SLURM from an earlier run. Both hosts must already see the input and output
-files through a shared filesystem.
+cannot be submitted and resumed later the way a pure SLURM run can. Its SLURM
+jobs are recorded all the same, so a run with this override **takes over** a
+job of its graph that an earlier run left with SLURM, instead of submitting it
+again; a run with another executor still refuses to start while such a job is
+in flight. Both hosts must already see the input and output files through a
+shared filesystem.
 
 Ray's whole-DAG driver cannot execute a task on the submitting host.
 An active job declaring `executor = "local"` is therefore rejected
