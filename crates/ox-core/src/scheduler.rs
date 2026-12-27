@@ -942,10 +942,14 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                 };
 
                 // Determine the run reason: if this job was force-rerun
-                // due to an upstream rebuild, that takes priority.
+                // due to an upstream rebuild, that takes priority, except
+                // over a job the user named.
                 let observed_reason = dispatch_reasons.remove(job_id);
                 let reason = if force {
-                    Some(RunReason::UpstreamRebuilt)
+                    match config.run_reasons.get(job_id) {
+                        Some(RunReason::Forced) => Some(RunReason::Forced),
+                        _ => Some(RunReason::UpstreamRebuilt),
+                    }
                 } else {
                     match config.run_reasons.get(job_id) {
                         Some(RunReason::UpstreamRebuilt) => observed_reason,
@@ -9217,6 +9221,55 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::ExecutorMessage { .. })),
             "no session is said to run the cancelled job"
+        );
+    }
+
+    /// A job `--forcerun` names says so; the consumer it takes along runs
+    /// because of its upstream.
+    #[tokio::test]
+    async fn a_forced_job_and_its_consumer_give_their_own_reason() {
+        let graph = JobGraph::build(vec![
+            make_job("named", "rA", vec![], vec!["a.txt"]),
+            make_job("consumer", "rB", vec!["a.txt"], vec!["b.txt"]),
+        ])
+        .unwrap();
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let config = SchedulerConfig {
+            force_rerun: HashSet::from([JobId::from("named"), JobId::from("consumer")]),
+            run_reasons: HashMap::from([(JobId::from("named"), RunReason::Forced)]),
+            ..Default::default()
+        };
+
+        run_scheduler_with_claims(
+            &graph,
+            Arc::new(MockExecutor::new()),
+            &config,
+            &bus,
+            &default_ctx(),
+            Some(Arc::new(AllCachedMock)),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let reasons: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::JobStarted { job_id, reason, .. } => Some((job_id.to_string(), reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("named".to_owned(), Some(RunReason::Forced)),
+                ("consumer".to_owned(), Some(RunReason::UpstreamRebuilt)),
+            ]
         );
     }
 

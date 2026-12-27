@@ -363,9 +363,19 @@ fn execution_source(job: &ConcreteJob) -> String {
     serde_json::to_string(&job.execution).unwrap_or_else(|_| job.execution.to_string())
 }
 
-/// Explicit reruns also force their consumers, as in the scheduler selection.
+/// Tell the user something. With `--json`, stdout holds the events and nothing
+/// else, so the line goes to stderr.
+fn tell(args: &RunArgs, line: std::fmt::Arguments<'_>) {
+    if args.json {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+/// The jobs `--forcerun` names.
 fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
-    let mut force_rerun: HashSet<JobId> = HashSet::new();
+    let mut forced: HashSet<JobId> = HashSet::new();
     if !patterns.is_empty() {
         for pattern in patterns {
             let is_regex = pattern.starts_with('/') && pattern.ends_with('/');
@@ -379,18 +389,14 @@ fn forced_jobs(job_graph: &JobGraph, patterns: &[String]) -> HashSet<JobId> {
                     } else {
                         job.rule.as_str() == pattern
                     };
-                    if matches && !force_rerun.contains(job_id) {
-                        // Force the matched job and all downstream.
-                        let closure = downstream_closure(job_graph, job_id);
-                        for id in closure {
-                            force_rerun.insert(id);
-                        }
+                    if matches {
+                        forced.insert(job_id.clone());
                     }
                 }
             }
         }
     }
-    force_rerun
+    forced
 }
 
 /// The `[executor.slurm]` options a run submits with, before the staging
@@ -1741,7 +1747,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let targets = common::resolve_targets(&workflow, &config, &args.targets);
 
     if targets.is_empty() {
-        println!("Nothing to do (no targets specified and no default rule found).");
+        tell(
+            &args,
+            format_args!("Nothing to do (no targets specified and no default rule found)."),
+        );
         return Ok(());
     }
 
@@ -1846,7 +1855,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
     let job_count = job_graph.job_count();
 
-    let force_rerun = forced_jobs(&job_graph, &args.forcerun);
+    let forced = forced_jobs(&job_graph, &args.forcerun);
+    // Explicit reruns also force their consumers, as in the scheduler selection.
+    let force_rerun: HashSet<JobId> = forced
+        .iter()
+        .flat_map(|id| downstream_closure(&job_graph, id))
+        .collect();
 
     if args.dry_run {
         // What a Ray run would not apply, before it would be submitted (#86).
@@ -2110,7 +2124,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             eprintln!("warning: failed to save cache manifest: {e}");
         }
 
-        println!("Touched {} job output(s).", touched);
+        tell(&args, format_args!("Touched {touched} job output(s)."));
         return Ok(());
     }
 
@@ -2296,7 +2310,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         remote_scan,
     );
     let mut skip_jobs = execution.skip_jobs;
-    let run_reasons = execution.run_reasons;
+    let mut run_reasons = execution.run_reasons;
+    run_reasons.extend(forced.into_iter().map(|id| (id, RunReason::Forced)));
     // What the shared prescan keyed each cache hit on, for the audit trail
     // (#12). A fully cached run computes nothing else, so this is the only
     // provenance it has.
@@ -2338,12 +2353,18 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let cache_hits: HashSet<JobId> = skip_jobs.difference(&selective_skip).cloned().collect();
     let cached_count = skip_jobs.len().saturating_sub(selective_skip.len());
     if cached_count > 0 {
-        println!("Cache: {cached_count} of {job_count} job(s) up-to-date, skipping.");
+        tell(
+            &args,
+            format_args!("Cache: {cached_count} of {job_count} job(s) up-to-date, skipping."),
+        );
     }
     if !selective_skip.is_empty() {
-        println!(
-            "Selective: {} job(s) excluded by --until/--omit-from.",
-            selective_skip.len()
+        tell(
+            &args,
+            format_args!(
+                "Selective: {} job(s) excluded by --until/--omit-from.",
+                selective_skip.len()
+            ),
         );
     }
 

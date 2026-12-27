@@ -1164,6 +1164,24 @@ shell = "cat {input} > {output}"
         assert!(format!("{error:#}").contains("src/main.rs"));
     }
 
+    /// The tools an agent reads with leave a project that never ran as it is.
+    #[test]
+    fn reading_tools_create_nothing() {
+        let dir = workdir_with_oxymakefile();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for there in [false, true] {
+            if there {
+                std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+            }
+            for tool in tool_catalog() {
+                if tool.name != "ox_clean" {
+                    handle_tool_call(&tool.name, &json!({"target": "target/main"}), dir.path());
+                    assert!(!dir.path().join(".oxymake").exists(), "{}", tool.name);
+                }
+            }
+        }
+    }
+
     // -- handle_plan tests --
 
     #[test]

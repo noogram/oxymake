@@ -2299,6 +2299,36 @@ shell = "cp {data_path}/{{sample}}.csv {results_path}/{{sample}}.txt"
     }
 }
 
+/// The same when there is something to tell about the cache, the selection,
+/// the files touched, or a project without a target.
+#[test]
+fn run_json_stdout_stays_ndjson_after_the_first_run() {
+    let (dir, oxymakefile) = create_three_step_workflow();
+    let empty = dir.path().join("empty.toml");
+    fs::write(&empty, "ox_version = \"0.1\"\n").unwrap();
+    for (file, options, told) in [
+        (&oxymakefile, &[][..], ""),
+        (&oxymakefile, &[], "3 of 3 job(s) up-to-date"),
+        (&oxymakefile, &["--until", "b.txt"], "1 job(s) excluded"),
+        (&oxymakefile, &["--touch"], "Touched 3 job output(s)"),
+        (&empty.to_str().unwrap().to_owned(), &[], "Nothing to do"),
+    ] {
+        let output = ox()
+            .args(["run", "--json", "-f", file])
+            .args(options)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{options:?}: {output:?}");
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("{options:?}: {e}: {line}"));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(told), "{options:?}: {stderr}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stub commands
 // ---------------------------------------------------------------------------
@@ -2938,6 +2968,81 @@ fn run_forcerun_bypasses_cache() {
         stdout.contains("2 succeeded"),
         "Expected 2 re-executed (step_b + step_c), got: {stdout}"
     );
+}
+
+/// The job `--forcerun` names runs because it was named, the one it takes
+/// along because of its upstream (#92).
+#[test]
+fn run_forcerun_gives_each_job_its_reason() {
+    let (dir, oxymakefile) = create_three_step_workflow();
+    let run = |options: &[&str]| {
+        let output = ox()
+            .args(["run", "-f", &oxymakefile, "--json"])
+            .args(options)
+            .current_dir(dir.path())
+            .assert()
+            .success();
+        String::from_utf8_lossy(&output.get_output().stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "job_started")
+            .map(|event| format!("{} {}", event["job_id"], event["reason"]))
+            .collect::<Vec<_>>()
+    };
+    run(&[]);
+    assert_eq!(
+        run(&["--forcerun", "step_b"]),
+        [r#""step_b" "forced""#, r#""step_c" "upstream_rebuilt""#]
+    );
+}
+
+/// A command that only reads creates nothing in a project that never ran, with
+/// its source missing or there (#92).
+#[test]
+fn reading_a_project_that_never_ran_creates_nothing() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Oxymakefile.toml"),
+        r#"ox_version = "0.1"
+
+[rule.copy]
+input = ["source.txt"]
+output = ["copy.txt"]
+shell = "cp {input} {output}"
+"#,
+    )
+    .unwrap();
+    let files = || {
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    for there in [false, true] {
+        if there {
+            fs::write(dir.path().join("source.txt"), "data").unwrap();
+        }
+        let before = files();
+        for (command, resolves) in [
+            (&["plan"][..], true),
+            (&["run", "--dry-run"], true),
+            (&["explain", "copy.txt"], true),
+            (&["query", "deps(copy)"], false),
+            (&["check-consistency"], false),
+            (&["lint"], false),
+            (&["dag"], false),
+            (&["status"], false),
+            (&["history"], false),
+        ] {
+            let output = ox().args(command).current_dir(dir.path()).output().unwrap();
+            if resolves {
+                assert_eq!(output.status.success(), there, "{command:?}: {output:?}");
+            }
+            assert_eq!(files(), before, "{command:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
