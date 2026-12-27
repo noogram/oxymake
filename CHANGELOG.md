@@ -78,7 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output. A memoized input hash now counts only while the file still has the
   size and the modification time it was hashed with, and a job whose inputs
   changed between its last check and its end is **not** recorded: a warning
-  names the job and the input, and the next run computes it again. An input
+  names the job and the input, and the next run computes it again. The same
+  holds from the submission on for a job of `--executor ray --follow`, and from
+  the job's own start for one that a mixed run takes over from SLURM. An input
   that was only touched has the same content, so it costs nothing (#95).
 - **`ox run` no longer says that a SLURM run ignores `retries`.** A **mixed**
   run — one with a rule that declares `executor = "local"` — is driven by the

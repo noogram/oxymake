@@ -32,6 +32,7 @@ use ox_core::traits::cache::{CacheCheck, OutputHashes};
 use ox_core::traits::executor::{ExecContext, Executor, JobResult};
 use ox_exec_local::executor::LocalExecutor;
 use ox_exec_ray::{RayConfig, RayExecutor};
+use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::{SlurmConfig, SlurmExecutor};
 use ox_format::parse::SlurmExecutorToml;
 use ox_plan::critical_path::CriticalPathPass;
@@ -664,6 +665,27 @@ pub(super) fn input_file_paths(job: &ConcreteJob) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files whose content is a cache dimension of `job`: its inputs, its param
+/// files and its script.
+///
+/// The script's *content* counts (audit B2) — the execution block only carries
+/// its path. Call mode retains a residual exclusion: the referenced function's
+/// module source is not content-tracked unless declared as an input.
+fn keyed_files(job: &ConcreteJob) -> impl Iterator<Item = &Path> {
+    let script = match &job.execution {
+        ExecutionBlock::Script { path, .. } => Some(path.as_path()),
+        _ => None,
+    };
+    job.inputs
+        .iter()
+        .filter_map(|input| match &input.reference {
+            OutputRef::File(path) => Some(path.as_path()),
+            _ => None,
+        })
+        .chain(job.param_files.iter().map(PathBuf::as_path))
+        .chain(script)
+}
+
 /// Components of a cache key computation, preserving intermediate hashes
 /// for provenance tracking (Stage 2).
 pub(super) struct CacheKeyComponents {
@@ -839,41 +861,18 @@ pub(super) fn job_cache_key_with_components(
     let execution_root = std::env::current_dir().ok()?;
     // Hash every content-tracked file as a (path, hash) pair, binding each
     // content hash to the path it was computed for.
-    let hash_into = |pairs: &mut Vec<(String, ContentHash)>,
-                     store: &mut Option<&mut CacheStore>,
-                     p: &Path|
-     -> Option<()> {
+    let mut input_pairs: Vec<(String, ContentHash)> = Vec::new();
+    for p in keyed_files(job) {
         if !p.exists() {
             // File doesn't exist yet (e.g. produced by an upstream job).
             // We can't compute a cache key until it is available.
             return None;
         }
-        let h = match store {
+        let h = match &mut store {
             Some(s) => s.hash_input_cached(p).ok()?,
             None => hash_file(p).ok()?,
         };
-        pairs.push((workflow_relative_path(p, &execution_root), h));
-        Some(())
-    };
-
-    let mut input_pairs: Vec<(String, ContentHash)> = Vec::new();
-    for inp in &job.inputs {
-        if let OutputRef::File(p) = &inp.reference {
-            hash_into(&mut input_pairs, &mut store, p)?;
-        }
-    }
-
-    // Param files — their content is a cache dimension.
-    for pf in &job.param_files {
-        hash_into(&mut input_pairs, &mut store, pf)?;
-    }
-
-    // Script-mode jobs: the script file's *content* is a cache dimension
-    // (audit B2) — the execution block only carries its path. Call mode
-    // retains a residual exclusion: the referenced function's module
-    // source is not content-tracked unless declared as an input.
-    if let ExecutionBlock::Script { path, .. } = &job.execution {
-        hash_into(&mut input_pairs, &mut store, path)?;
+        input_pairs.push((workflow_relative_path(p, &execution_root), h));
     }
 
     let (rule_source, params_hash, env_hash, job_spec_hash) = job_spec_parts(job);
@@ -918,25 +917,44 @@ fn job_cache_key(job: &ConcreteJob, store: Option<&mut CacheStore>) -> Option<Co
 // CacheCheck implementation
 // ---------------------------------------------------------------------------
 
+/// What tells one content of a file from another: its hash or, in the mode that
+/// decides on modification times, its size and that time.
+#[derive(PartialEq)]
+enum FileState {
+    Hash(ContentHash),
+    Times(u64, std::time::SystemTime),
+}
+
+impl FileState {
+    /// What `file` holds now, and `None` when it cannot be read.
+    fn of(file: &Path, store: &mut CacheStore) -> Option<Self> {
+        if store.validation() != CacheValidation::Mtime {
+            return store.hash_input_cached(file).ok().map(Self::Hash);
+        }
+        // Nothing that reads a directory is recorded: it has no hash.
+        let metadata = std::fs::metadata(file).ok().filter(|m| m.is_file())?;
+        Some(Self::Times(metadata.len(), metadata.modified().ok()?))
+    }
+}
+
 /// Wraps a [`CacheStore`] to implement the [`CacheCheck`] trait for the
 /// scheduler.  The `Mutex` ensures thread-safe access to the mutable
 /// `CacheStore` (which is needed for `record` and `save`).
 struct SchedulerCache {
     store: Mutex<CacheStore>,
     remote: Option<Arc<RemoteSession>>,
-    /// Jobs SLURM had when the run started. It is about to write their outputs
-    /// again, whatever the cache holds of them, so the run waits for them.
-    with_slurm: HashSet<JobId>,
+    /// Jobs SLURM had when the run started, with what each recorded in its own
+    /// directory. SLURM is about to write their outputs again, whatever the
+    /// cache holds of them, so the run waits for them.
+    with_slurm: HashMap<JobId, Option<JobTrace>>,
     /// What each job was keyed on, collected as the cache layer computes
     /// it, so the run can write it into the audit trail afterwards (#12).
     /// Keyed by `JobId`; a job the cache layer never keyed is absent.
     provenance: Mutex<HashMap<String, ox_state::db::JobProvenance>>,
-    /// What the inputs of each job hashed to when it was last checked, just
-    /// before it was claimed. A job can start much later — waiting for a slot,
-    /// or in SLURM's queue — so its result is recorded only under the inputs it
-    /// was computed from (#95). A job the cache layer never keyed, and one
-    /// SLURM already had, is absent.
-    checked_inputs: Mutex<HashMap<JobId, Vec<(String, String)>>>,
+    /// What each job reads, as it was before the job could start: a result is
+    /// recorded only if its inputs still hold that at the end (#95). `None` is
+    /// a file known not to hold what the job read.
+    noted_inputs: Mutex<HashMap<JobId, Vec<(PathBuf, Option<FileState>)>>>,
 }
 
 /// Build the audit-trail provenance for one job from the components its
@@ -974,14 +992,52 @@ impl SchedulerCache {
     fn new(
         store: CacheStore,
         remote: Option<Arc<RemoteSession>>,
-        with_slurm: HashSet<JobId>,
+        with_slurm: HashMap<JobId, Option<JobTrace>>,
     ) -> Self {
         Self {
             store: Mutex::new(store),
             remote,
             with_slurm,
             provenance: Mutex::new(HashMap::new()),
-            checked_inputs: Mutex::new(HashMap::new()),
+            noted_inputs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Note what `job`, which may start from here on, is about to read (#95).
+    /// What the jobs submitted with it have yet to write, `written`, is left
+    /// out: no content of it is known.
+    async fn note_inputs(
+        &self,
+        job: &ConcreteJob,
+        written: &HashSet<PathBuf>,
+        store: &mut CacheStore,
+    ) {
+        // A job SLURM already had may have started hours ago. It recorded what
+        // it found, in a directory that is removed once its end is read.
+        let trace = self.with_slurm.get(&job.id).and_then(Option::as_ref);
+        let noted = match trace.map(|trace| trace.check_inputs(job)) {
+            Some(Err(TraceMismatch::InputChanged(file))) => vec![(file, None)],
+            _ => keyed_files(job)
+                .filter(|file| !written.contains(*file))
+                .map(|file| (file.to_path_buf(), FileState::of(file, store)))
+                .collect(),
+        };
+        self.noted_inputs.lock().await.insert(job.id.clone(), noted);
+    }
+
+    /// [`Self::note_inputs`] for the jobs of `graph` outside `skipped`, which
+    /// Ray is about to be given all at once: no check comes before each.
+    async fn note_submission(&self, graph: &JobGraph, skipped: &HashSet<JobId>) {
+        let sent: Vec<&ConcreteJob> = graph
+            .job_ids()
+            .into_iter()
+            .filter(|id| !skipped.contains(*id))
+            .filter_map(|id| graph.get_job(id))
+            .collect();
+        let written = sent.iter().flat_map(|job| output_file_paths(job)).collect();
+        let mut store = self.store.lock().await;
+        for job in sent {
+            self.note_inputs(job, &written, &mut store).await;
         }
     }
 
@@ -1185,12 +1241,13 @@ impl CacheCheck for SchedulerCache {
             if output_paths.is_empty() {
                 return Err(RunReason::NotCacheable);
             }
-            if self.with_slurm.contains(&job.id) {
-                return Err(RunReason::CacheMiss);
-            }
             let output_refs: Vec<&Path> = output_paths.iter().map(|p| p.as_path()).collect();
 
             let mut store = self.store.lock().await;
+            self.note_inputs(job, &HashSet::new(), &mut store).await;
+            if self.with_slurm.contains_key(&job.id) {
+                return Err(RunReason::CacheMiss);
+            }
 
             // Stateless mtime mode: pure filesystem comparison, no DB lookup.
             if store.validation() == CacheValidation::Mtime {
@@ -1210,12 +1267,6 @@ impl CacheCheck for SchedulerCache {
                 None => return Err(RunReason::NotCacheable),
             };
             let cache_key = components.cache_key.clone();
-            // What this decision was keyed on, for the recording at the end of
-            // the job this decision may start (#95).
-            self.checked_inputs
-                .lock()
-                .await
-                .insert(job.id.clone(), components.input_hashes.clone());
             if let Some(remote) = &self.remote
                 && remote
                     .restore(
@@ -1309,20 +1360,24 @@ impl CacheCheck for SchedulerCache {
                 return;
             }
             let mut store = self.store.lock().await;
-            // The inputs are hashed again here: the job may have started long
-            // after it was checked, and a result computed from content the
-            // cache key does not name must not be recorded under that key
-            // (#95). An input that was only touched hashes the same.
-            let checked = self.checked_inputs.lock().await.remove(&job.id);
-            if let Some(checked) = checked
-                && let Some(now) = job_cache_key_with_components(job, Some(&mut *store))
-                && let Some(changed) = first_difference(&checked, &now.input_hashes)
-            {
+            // The key is computed from what the inputs hold now. A result that
+            // may come from anything else must not go under it (#95).
+            let noted = self.noted_inputs.lock().await.remove(&job.id);
+            let changed = noted
+                .into_iter()
+                .flatten()
+                .find(|(file, then)| FileState::of(file, &mut store) != *then);
+            if let Some((file, _)) = changed {
+                let next = if store.validation() == CacheValidation::Mtime {
+                    // Its outputs may be newer than the input that changed.
+                    format!("`--forcerun {}` computes it again", job.rule)
+                } else {
+                    "the next run computes it again".to_string()
+                };
                 eprintln!(
-                    "warning: not caching job {}: input {} changed while it ran; the next run \
-                     computes it again",
-                    job.id.as_str(),
-                    changed
+                    "warning: not caching job {}: input {} changed while it ran; {next}",
+                    job.id,
+                    file.display(),
                 );
                 return;
             }
@@ -1332,20 +1387,6 @@ impl CacheCheck for SchedulerCache {
             }
         })
     }
-}
-
-/// The first input whose hash is not the one it had when the job was checked,
-/// or that one of the two lists does not hold at all (#95).
-fn first_difference(checked: &[(String, String)], now: &[(String, String)]) -> Option<String> {
-    for (path, hash) in checked {
-        match now.iter().find(|(p, _)| p == path) {
-            Some((_, current)) if current == hash => {}
-            _ => return Some(path.clone()),
-        }
-    }
-    now.iter()
-        .find(|(path, _)| !checked.iter().any(|(p, _)| p == path))
-        .map(|(path, _)| path.clone())
 }
 
 /// Record the outputs of a completed job in `store`, and in the remote cache
@@ -2904,7 +2945,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     // Build the cache checker for the scheduler (dynamic cache checking).
     // Keep a typed reference for saving the manifest after the run.
     let scheduler_cache_impl: Option<Arc<SchedulerCache>> = cache_store.take().map(|store| {
-        let with_slurm = live.keys().cloned().collect();
+        let with_slurm = live
+            .iter()
+            .map(|(id, job)| (id.clone(), job.trace().cloned()))
+            .collect();
         Arc::new(SchedulerCache::new(store, remote_cache, with_slurm))
     });
     let scheduler_cache: Option<Arc<dyn CacheCheck>> = scheduler_cache_impl
@@ -3530,6 +3574,15 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 // Mark cached jobs as skipped in state.db before submission.
                 if let Some(ref db) = state_db {
                     record_skipped_jobs(db, &scheduler_config, &left_alone);
+                }
+
+                // A run that is not followed records no result.
+                if args.follow
+                    && let Some(cache) = &scheduler_cache_impl
+                {
+                    cache
+                        .note_submission(&job_graph, &scheduler_config.skip_jobs)
+                        .await;
                 }
 
                 // DAG-level submission: submit only uncached jobs to Ray.
@@ -4240,16 +4293,82 @@ mod cache_key_tests {
         let open = |name| {
             CacheStore::open_with(&dir.path().join(name), CacheValidation::ContentHash).unwrap()
         };
-        let writer = SchedulerCache::new(open("writer"), Some(remote.clone()), HashSet::new());
+        let writer = SchedulerCache::new(open("writer"), Some(remote.clone()), HashMap::new());
         std::fs::write(&output, "published").unwrap();
         writer.record(&job).await;
         std::fs::remove_file(&output).unwrap();
-        let reader = SchedulerCache::new(open("reader"), Some(remote), HashSet::new());
+        let reader = SchedulerCache::new(open("reader"), Some(remote), HashMap::new());
         // Cover a legacy local-row lookup as well as a fresh remote-entry lookup.
         for cache in [&writer, &reader] {
             assert!(cache.check_with_reason(&job).await.is_err());
             assert!(!output.exists(), "scheduler restored an ineligible job");
         }
+    }
+
+    /// Whoever runs a job, and whatever tells that a file changed, its result
+    /// is recorded only if its inputs still hold what it read (#95).
+    #[tokio::test]
+    async fn a_result_is_recorded_only_under_the_inputs_it_came_from() {
+        let modes = [
+            CacheValidation::Mtime,
+            CacheValidation::MtimeHash,
+            CacheValidation::ContentHash,
+        ];
+        let mut wrong = Vec::new();
+        // What SLURM had of the job when the run started: nothing, a job that
+        // has recorded no start, and one that started from another content.
+        for (with_slurm, changes, recorded) in [
+            (None, false, true),
+            (None, true, false),
+            (Some(None), false, true),
+            (Some(None), true, false),
+            (Some(Some("3 1700000000.5")), false, false),
+        ] {
+            for mode in modes {
+                let case = format!("{mode:?}, with SLURM: {with_slurm:?}, changes: {changes}");
+                let dir = tempfile::tempdir().unwrap();
+                let input = dir.path().join("in");
+                std::fs::write(&input, "one").unwrap();
+                let mut job = make_job(ExecutionBlock::Shell {
+                    command: "produce".into(),
+                });
+                job.inputs = vec![ox_core::model::ResolvedInput {
+                    reference: OutputRef::File(input.clone()),
+                    name: None,
+                    format: None,
+                }];
+                job.outputs = vec![ox_core::model::ResolvedOutput {
+                    reference: OutputRef::File(dir.path().join("out")),
+                    name: None,
+                    format: None,
+                    lifecycle: Default::default(),
+                    materialize: Default::default(),
+                }];
+                let with_slurm = with_slurm.map(|started: Option<&str>| {
+                    let own = dir.path().join("job");
+                    std::fs::create_dir(&own).unwrap();
+                    if let Some(found) = started {
+                        let record = format!("1700000000\n{found} {}\n", input.display());
+                        std::fs::write(own.join("started"), record).unwrap();
+                    }
+                    (job.id.clone(), Some(JobTrace::new(own)))
+                });
+                let store = CacheStore::open_with(&dir.path().join("cache"), mode).unwrap();
+                let cache = SchedulerCache::new(store, None, with_slurm.into_iter().collect());
+
+                assert!(cache.check_with_reason(&job).await.is_err(), "{case}");
+                std::fs::write(dir.path().join("out"), "computed").unwrap();
+                if changes {
+                    std::fs::write(&input, "other").unwrap();
+                }
+                cache.record(&job).await;
+                let key = job_cache_key(&job, None).unwrap();
+                if cache.store.lock().await.get(&key).is_some() != recorded {
+                    wrong.push(case);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Audit B2 — editing a script file must change the cache key, even

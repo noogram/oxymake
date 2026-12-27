@@ -52,6 +52,11 @@ pub(super) struct LiveJob {
 }
 
 impl LiveJob {
+    /// The job's own directory, when it has one: what it found when it started.
+    pub(super) fn trace(&self) -> Option<&JobTrace> {
+        self.trace.as_ref()
+    }
+
     /// The last execution of this job that started, as the job itself
     /// recorded it (#72): the one in progress, or the one after which SLURM
     /// queued the job again. `None` before the first, and for a job whose
