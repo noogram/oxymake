@@ -1,0 +1,79 @@
+# A real Ray, one node. The stand-ins of `driver_environments.rs` prove the
+# arguments the driver builds; only a real cluster proves that a worker enters
+# the environment, that a `timeout` stops the command and that `retries`
+# reaches Ray's own retry (#86).
+name: ray
+
+on:
+  pull_request:
+    paths:
+      - "crates/ox-exec-ray/**"
+      - "crates/ox-core/src/environment.rs"
+      - "crates/ox-core/src/job_command.rs"
+      - "crates/ox-cli/tests/live_ray_environments.rs"
+      - ".github/workflows/ray.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RAY_VERSION: "2.61.0"
+
+jobs:
+  live:
+    name: a rule's environment on a real Ray
+    runs-on: ubuntu-latest
+    # A first build with a cold cache takes most of this.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: A single-node Ray, pinned
+        run: |
+          set -eux
+          # The driver's entrypoint is `python3 <driver>`, found on the PATH
+          # of whatever ran `ray start`: that Python is the one that must have
+          # Ray, so Ray goes in a virtual environment whose bin comes first.
+          uv venv --python 3.12 "$HOME/ray-venv"
+          echo "$HOME/ray-venv/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/ray-venv/bin:$PATH"
+          uv pip install --python "$HOME/ray-venv/bin/python" "ray[default]==${RAY_VERSION}"
+          command -v python3
+          python3 -c 'import ray; print(ray.__version__)'
+          ray start --head --num-cpus=2 --dashboard-host=127.0.0.1 --dashboard-port=8265
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8265/api/version && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8265/api/version
+
+      - name: The worker's Python does not have the package the rule asks for
+        run: |
+          # The very interpreter that starts the driver, not the runner's.
+          command -v python3
+          if python3 -c 'import cowsay' 2>/dev/null; then
+            echo "the worker already has cowsay: the uv witness proves nothing" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: The scenario
+        env:
+          OXYMAKE_RAY_LIVE_ADDRESS: http://127.0.0.1:8265
+          OXYMAKE_RAY_LIVE_DIR: ${{ github.workspace }}/ray-live
+        run: |
+          set -eux
+          mkdir -p "$OXYMAKE_RAY_LIVE_DIR"
+          cargo test -p ox-cli --test live_ray_environments -- --ignored --test-threads 1
+
+      - name: What Ray saw
+        if: always()
+        run: ray status || true

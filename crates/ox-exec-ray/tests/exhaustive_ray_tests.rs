@@ -478,15 +478,12 @@ async fn test_run_execution_block_python() {
     let ctx = test_ctx(&tmp);
     let workspace = executor.prepare_workspace(&job, &ctx).await.unwrap();
 
-    // Verify entrypoint script was written
-    let entrypoint = workspace.work_dir.join("entrypoint.sh");
-    assert!(
-        entrypoint.exists(),
-        "Run block should create entrypoint script"
-    );
-    let content = std::fs::read_to_string(&entrypoint).unwrap();
-    assert!(content.contains("python3"));
-    assert!(content.contains("import pandas"));
+    // Since #86 a `run` block carries its own code, as it does locally: no
+    // file is staged for it, and `lang` is the program that is run.
+    assert!(!workspace.work_dir.join("entrypoint.sh").exists());
+    let command = ox_core::job_command::command(&job).unwrap();
+    assert!(command.starts_with("python -c "), "{command}");
+    assert!(command.contains("import pandas"), "{command}");
 
     let result = executor.execute(&job, &workspace, &ctx).await.unwrap();
     assert_eq!(result.exit_code, 0);
@@ -513,10 +510,13 @@ async fn test_run_execution_block_r() {
     let ctx = test_ctx(&tmp);
     let workspace = executor.prepare_workspace(&job, &ctx).await.unwrap();
 
-    let entrypoint = workspace.work_dir.join("entrypoint.sh");
-    assert!(entrypoint.exists());
-    let content = std::fs::read_to_string(&entrypoint).unwrap();
-    assert!(content.contains("Rscript"));
+    assert!(!workspace.work_dir.join("entrypoint.sh").exists());
+    // `lang` is the program, as locally: `R`, not `Rscript`.
+    assert!(
+        ox_core::job_command::command(&job)
+            .unwrap()
+            .starts_with("R -c ")
+    );
 
     let result = executor.execute(&job, &workspace, &ctx).await.unwrap();
     assert_eq!(result.exit_code, 0);
@@ -543,10 +543,12 @@ async fn test_run_execution_block_julia() {
     let ctx = test_ctx(&tmp);
     let workspace = executor.prepare_workspace(&job, &ctx).await.unwrap();
 
-    let entrypoint = workspace.work_dir.join("entrypoint.sh");
-    assert!(entrypoint.exists());
-    let content = std::fs::read_to_string(&entrypoint).unwrap();
-    assert!(content.contains("julia"));
+    assert!(!workspace.work_dir.join("entrypoint.sh").exists());
+    assert!(
+        ox_core::job_command::command(&job)
+            .unwrap()
+            .starts_with("julia -c ")
+    );
 
     let result = executor.execute(&job, &workspace, &ctx).await.unwrap();
     assert_eq!(result.exit_code, 0);
@@ -1939,16 +1941,6 @@ fn test_placement_strategy_deserialization() {
 }
 
 // ─────────────── 36. Runtime env edge cases ──────────────────
-
-#[test]
-fn test_runtime_env_apptainer_returns_none() {
-    use ox_exec_ray::runtime_env::env_spec_to_runtime_env;
-
-    let env = EnvSpec::Apptainer {
-        image: "pytorch.sif".into(),
-    };
-    assert!(env_spec_to_runtime_env(&env).is_none());
-}
 
 #[test]
 fn test_runtime_env_merge_overlay_wins() {

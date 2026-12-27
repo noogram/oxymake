@@ -508,6 +508,45 @@ fn slurm_job_options(job_graph: &JobGraph, config: &SlurmConfig) -> Result<Slurm
     Ok(SlurmOptionReport { per_job, warnings })
 }
 
+/// What a Ray run owes the operator about the keys it does not apply, in the
+/// order they are printed and once per rule and key, as `slurm_job_options`
+/// does for SLURM (#86).
+///
+/// Since #86 the environment, the shell, `timeout` and `retries` *are*
+/// applied; what is left is named here rather than silently dropped.
+fn ray_job_warnings(job_graph: &JobGraph) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut said: HashSet<(String, String)> = HashSet::new();
+    for id in job_graph.job_ids() {
+        let Some(job) = job_graph.get_job(id) else {
+            continue;
+        };
+        if job.executor.as_deref() == Some("local") {
+            continue;
+        }
+        let rule = job.rule.as_str().to_string();
+        if job.benchmark.is_some() && said.insert((rule.clone(), "benchmark".into())) {
+            warnings.push(format!(
+                "warning: rule '{rule}' declares 'benchmark', which the Ray backend does not \
+                 write; the rule still runs, and a local run records it"
+            ));
+        }
+        if matches!(
+            job.error_strategy,
+            ox_core::model::ErrorStrategy::Ignore | ox_core::model::ErrorStrategy::Finish
+        ) && said.insert((rule.clone(), "error_strategy".into()))
+        {
+            warnings.push(format!(
+                "warning: rule '{rule}' asks for error_strategy '{}', which the Ray backend does \
+                 not apply; a failed task fails the tasks that depend on it, the independent \
+                 rest of the graph still runs, and the run ends non-zero",
+                job.error_strategy
+            ));
+        }
+    }
+    warnings
+}
+
 /// Report only planned jobs with files present and no entry for this computation.
 fn warn_uncached_outputs(
     job_graph: &JobGraph,
@@ -1808,6 +1847,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let force_rerun = forced_jobs(&job_graph, &args.forcerun);
 
     if args.dry_run {
+        // What a Ray run would not apply, before it would be submitted (#86).
+        if args.executor == "ray" {
+            for warning in ray_job_warnings(&job_graph) {
+                eprintln!("{warning}");
+            }
+        }
         // The options SLURM would be given, and what is not sent (#70).
         let slurm_options = if args.executor == "slurm" {
             let config = slurm_config_from(&args, workflow.executor_config.slurm.as_ref());
@@ -3327,6 +3372,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 }
             }
             "ray" => {
+                // What is not applied is named before the submission, as on
+                // SLURM: a key that silently does nothing is a wrong result
+                // waiting to be cached (#86).
+                for warning in ray_job_warnings(&job_graph) {
+                    eprintln!("{warning}");
+                }
                 let ray_config = RayConfig {
                     metadata: metadata.clone().into_iter().collect(),
                     allow_pending: args.ray_allow_pending,

@@ -103,8 +103,46 @@ For maximum isolation and reproducibility:
 environment = { docker = "python:3.11-slim" }
 ```
 
-The job runs inside a container. OxyMake mounts the workspace and handles
-input/output file staging. The image digest is included in the cache key.
+The job runs inside a container started with `docker run`, which the local
+executor builds like this:
+
+- **The project directory is bound at its own path and is the working
+  directory.** A rule reads its inputs and writes its outputs exactly where
+  the rest of the run looks for them. The files OxyMake writes for the job —
+  the wrapper of a `call` rule, an in-memory input materialised to disk — are
+  written in that directory too, so they are visible as well.
+- **Nothing else is bound.** A file outside the project is yours to copy into
+  it, or to bake into the image; `docker run` has no equivalent of
+  `APPTAINER_BIND`, so a rule that must see another directory belongs on the
+  `apptainer` backend or must write its own `docker run`. A project path that
+  contains a `:` is refused by name before the job runs: `docker` reads it as
+  the separator of `--volume`.
+- **The command runs as the calling user** (`--user <uid>:<gid>`), or the
+  outputs would belong to root on Linux. Under rootless Docker — detected once
+  per run with `docker info` — the container's root already *is* the calling
+  user, and no user is named. For an image that does not know that user,
+  `HOME` would be `/`, which nothing can write to; OxyMake sets it to `/tmp`
+  inside the container unless the rule declares its own `HOME`. Not the
+  project: a home there would fill the operator's directory with every tool's
+  `.cache` and `.config`, two jobs at once would share them, and a later job
+  would read what an earlier one wrote.
+- **A stopped job leaves no container.** The container is started with
+  `--init`, so its PID 1 passes SIGTERM on to the command, and it carries a
+  name of its own; once the `docker` client is gone the executor removes the
+  container by that name. Without this a job killed by its `timeout` — SIGKILL
+  to the client — would leave the container writing into the project.
+- **The declared variables are passed through** with `--env NAME`, which hands
+  the container the value this run has.
+
+The exit code and the streamed output are the container's, through the client.
+The peak memory and CPU time OxyMake measures are those of the `docker`
+**client**, not of the container: for a rule in a container, treat
+`peak_memory_bytes` as meaningless and measure inside the command instead.
+
+The cache key holds the image reference **as written**. A moving tag such as
+`python:3.12` therefore keeps one key as the image behind it changes; pin a
+digest (`python@sha256:…`) for a key that follows the image. Nothing pulls an
+image that `docker` does not already have.
 
 ### Nix
 
@@ -133,15 +171,19 @@ key, and an `environment` table naming no backend is a parse error.
 Each environment backend follows the same lifecycle:
 
 1. **Resolve**: Determine the exact environment specification (lockfile
-   hash, image digest, flake hash)
+   hash, flake hash)
 2. **Prepare**: Create or update the environment if needed (`uv run
-   --with-requirements`, `docker pull`, `conda env update`)
+   --with-requirements`, `conda env update`). Nothing pulls a Docker or
+   Apptainer image: the host must already have it.
 3. **Execute**: Run the job inside the environment
-4. **Hash**: Include the environment specification hash in the cache key
+4. **Hash**: Include the environment specification, as the rule writes it, in
+   the cache key
 
-The key insight is step 4: the environment specification is part of the
-cache key. If you update a dependency in `pyproject.toml` and the lockfile
-changes, all rules using that environment will be recomputed.
+Step 4 is what makes a changed environment recompute: the specification is
+part of the cache key. If you update a dependency in `pyproject.toml` and the
+lockfile changes, all rules using that environment will be recomputed. The
+key holds what the rule writes, not what the tool resolved it to, so a moving
+image tag or a `conda` environment edited in place does *not* change it.
 
 ## Mixing Environments
 
@@ -171,7 +213,7 @@ that all rules share the same environment.
 | Local | Resolved on this machine, by the wrapper around the command |
 | SLURM | Prepared on the submitting host before the first `sbatch`; the job script enters the environment and resolves nothing |
 | K8s | Docker image used as the pod container |
-| Ray | Environment resolved on Ray worker nodes |
+| Ray | Entered on the worker by the same wrapper, which must find the tool there; an environment that has to be built is built once per run, per node and per content, under a lock |
 
 On SLURM the environment and the project must be on a filesystem the compute
 nodes can read, and the tool itself (`uv`, `conda`, `apptainer`, `nix`) must be
@@ -201,7 +243,8 @@ specification changes:
 
 - **uv**: Rebuilds when `uv.lock` changes
 - **conda**: Rebuilds when the environment file changes
-- **Docker**: Re-pulls when the image tag resolves to a new digest
+- **Docker**: never pulled by OxyMake — `docker run` uses the image the host
+  has, and pulls it itself only when it has none
 - **Nix**: Rebuilds when the flake lock changes
 
 This means the first run may be slow (environment setup), but subsequent

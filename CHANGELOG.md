@@ -7,7 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **A Ray run now enters the environment the rule declares, runs its command
+  with the rule's shell (`/bin/bash` by default), and takes `lang` as the
+  program to run.** A `script`, `run` or `call` rule's `lang` used to be
+  mapped — `python` ran as `python3`, `r` as `Rscript`, `jl` as `julia`,
+  anything else as the shell — and is now the program itself, as it already
+  was locally: a worker whose `PATH` has `python3` but no `python` fails for
+  `lang = "python"`. Until now the driver handed every command to `/bin/sh`
+  and applied no `environment` at all: the command ran with whatever the Ray
+  worker happened to have. A worker
+  that does not have the tool a rule names (`uv`, `conda`, `docker`, `nix`,
+  `apptainer`) now **fails** where it used to run the command outside the
+  environment and succeed. Install the tool on the workers, or drop the
+  `environment` from the rule.
+- **Results a Ray run recorded before this change, for a rule with an
+  `environment` or a `shell_executable` of its own, were computed outside
+  it.** Nothing in a cache entry says which executor made it, and the cache
+  key has deliberately not changed — changing it would recompute everything
+  for everybody. Those entries are therefore still found up to date.
+  Recompute them with `ox run --forcerun <rule>` (#86).
+
 ### Fixed
+
+- **`--executor ray` applies `environment`, `shell`, `timeout` and
+  `retries`.** They used to do nothing, without a word, while the result
+  entered the cache under a key naming them. Now: the command is the one the
+  local executor would run — the same shell, and the same interpreter for a
+  `script`, a `run` or a `call` rule, decided in one place; an environment
+  that has to be built (a conda YAML file, the virtual environment of a uv
+  project) is built on the node once per run, per node and per content, under
+  a lock,
+  because several tasks building one environment at the same time destroy it;
+  a `timeout` sends SIGTERM to the command's process group and SIGKILL after
+  the grace period, and fails the task naming the limit; `retries = N` becomes
+  Ray's own `max_retries` with `retry_exceptions=True`, for the same number of
+  executions the local scheduler gives. `apptainer` or `singularity` is chosen
+  by what the *worker* has. What is still not applied — `benchmark`, and
+  `error_strategy = "ignore"` or `"finish"` (on Ray a failed task fails the
+  tasks that depend on it, the independent rest of the graph still runs, and
+  the run ends non-zero) — is named on stderr before the submission, with
+  `--dry-run` too, as a SLURM run already did (#86).
+
+- **A rule that declares `environment = { docker = … }` can read and write
+  files.** The container used to be started with nothing bound and no working
+  directory: a rule's output was written inside the container, `--rm` removed
+  it, and the job failed with `output not produced`; an input was not visible
+  either, so no rule with a file output could succeed. The project directory
+  is now bound at its own path and is the working directory, the command runs
+  as the calling user (so the outputs do not belong to root on Linux; rootless
+  Docker, where the container's root already is that user, is detected once
+  with `docker info` and named no user), `HOME` is set to `/tmp` inside the
+  container unless the rule declares its own, and the container is started with `--init`
+  and a name of its own so that a job stopped by its `timeout` or by Ctrl+C
+  leaves none behind. A project path containing a `:` — which `docker` reads
+  as the separator of `--volume` — is refused by name. Nothing else is bound:
+  a file outside the project is yours to copy in or to bake into the image
+  (#87).
+- **`--warm-workers` keeps the rule's environment.** With `fork` or
+  `persistent`, a `call` rule declaring `conda`, `docker`, `nix` or
+  `apptainer` had its worker started as `python3 <script>` on the host — the
+  function ran outside the environment while the result entered the cache
+  under a key naming it, so a later run without the flag found that result up
+  to date. The worker is now started by the same wrapper a cold job uses, with
+  what each tool needs to pass the protocol's stdin and stdout on
+  (`--no-capture-output` for `conda run`, `--interactive` for `docker run`).
+  Only `uv` was right before. Recompute what a warm run produced for such a
+  rule with `ox run --forcerun <rule>` (#93).
 
 - **A mixed run records its SLURM jobs, so `ox cancel`, `ox status` and the
   next `ox run` find them.** A run where a rule declares `executor = "local"`

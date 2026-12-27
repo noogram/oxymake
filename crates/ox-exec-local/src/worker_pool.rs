@@ -43,6 +43,10 @@ struct WarmWorker {
     stdout: BufReader<ChildStdout>,
     #[allow(dead_code)]
     script_path: PathBuf,
+    /// The container this worker runs in, when its environment is a Docker
+    /// image. `docker run --rm` is the client's own doing, so a worker killed
+    /// with SIGKILL would leave the container running (#87, #93).
+    container: Option<String>,
 }
 
 /// Error from worker operations.
@@ -132,21 +136,25 @@ impl WorkerPool {
     /// Ensure a warm worker exists for the given environment key.
     /// If one already exists, this is a no-op.
     ///
-    /// `argv` is the full command to spawn (e.g., `["uv", "run", ..., "python3", "worker.py"]`).
-    /// `warmup_script` is the Python source for the warm worker.
+    /// `argv` is the full command to spawn: since #93 the environment's own
+    /// wrapper, which names the script somewhere inside the command rather
+    /// than as its last word, so `script_path` is passed on its own.
+    /// `warmup_script` is the Python source for the warm worker, and
+    /// `container` names the container to remove when the worker is killed.
     pub async fn ensure_warm(
         &self,
         env_key: &str,
         argv: &[String],
+        script_path: &std::path::Path,
         warmup_script: &str,
+        container: Option<String>,
     ) -> Result<(), WorkerError> {
         let mut workers = self.workers.lock().await;
         if workers.contains_key(env_key) {
             return Ok(());
         }
 
-        // Write the warmup script. The last element of argv is the script path.
-        let script_path = PathBuf::from(argv.last().expect("argv must have at least one element"));
+        let script_path = script_path.to_path_buf();
         tokio::fs::write(&script_path, warmup_script)
             .await
             .map_err(WorkerError::Spawn)?;
@@ -177,6 +185,7 @@ impl WorkerPool {
             stdin,
             stdout,
             script_path: script_path.clone(),
+            container,
         };
 
         // Wait for "ready" with timeout (imports can take seconds for JAX).
@@ -259,6 +268,9 @@ impl WorkerPool {
         match workers.remove(env_key) {
             Some(worker) => {
                 kill_worker_group(&worker.child);
+                if let Some(ref name) = worker.container {
+                    crate::executor::remove_container(name).await;
+                }
                 true
             }
             None => false,
@@ -271,6 +283,9 @@ impl WorkerPool {
         for (_, mut worker) in workers.drain() {
             let _ = worker.stdin.write_all(b"{\"cmd\":\"shutdown\"}\n").await;
             let _ = worker.child.wait().await;
+            if let Some(ref name) = worker.container {
+                crate::executor::remove_container(name).await;
+            }
             // Clean up script file.
             let _ = tokio::fs::remove_file(&worker.script_path).await;
         }

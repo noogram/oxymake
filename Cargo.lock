@@ -2052,6 +2052,7 @@ dependencies = [
 name = "ox-exec-ray"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "ox-codec-core",
  "ox-core",
  "reqwest",
