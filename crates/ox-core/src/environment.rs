@@ -144,9 +144,8 @@ pub struct DockerRun<'a> {
     /// The container's own name, so that the executor can remove a container
     /// whose client was killed. Two runs of one job must not share one.
     pub name: &'a str,
-    /// `--user`, as `uid:gid`. Empty under rootless Docker, where the
-    /// container's root already *is* the calling user: naming another user
-    /// there writes files nobody can remove.
+    /// `--user`, as `uid:gid`: the calling user, who is the container's root
+    /// under rootless Docker. Empty on a platform without user ids.
     ///
     /// Given to `docker` as it stands, unquoted: the executor supplies it and
     /// a rule never does, so it is either digits or a variable the executor's

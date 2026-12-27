@@ -119,13 +119,13 @@ executor builds like this:
   the separator of `--volume`.
 - **The command runs as the calling user** (`--user <uid>:<gid>`), or the
   outputs would belong to root on Linux. Under rootless Docker — detected once
-  per run with `docker info` — the container's root already *is* the calling
-  user, and no user is named. For an image that does not know that user,
-  `HOME` would be `/`, which nothing can write to; OxyMake sets it to `/tmp`
-  inside the container unless the rule declares its own `HOME`. Not the
-  project: a home there would fill the operator's directory with every tool's
-  `.cache` and `.config`, two jobs at once would share them, and a later job
-  would read what an earlier one wrote.
+  per run with `docker info` — that user is the container's root, and the
+  command runs as `0:0`, whatever user the image names. For an image that does
+  not know the calling user, `HOME` would be `/`, which nothing can write to;
+  OxyMake sets it to `/tmp` inside the container unless the rule declares its
+  own `HOME`. Not the project: a home there would fill the operator's
+  directory with every tool's `.cache` and `.config`, two jobs at once would
+  share them, and a later job would read what an earlier one wrote.
 - **A stopped job leaves no container.** The container is started with
   `--init`, so its PID 1 passes SIGTERM on to the command, and it carries a
   name of its own; once the `docker` client is gone the executor removes the
@@ -176,14 +176,14 @@ Each environment backend follows the same lifecycle:
    --with-requirements`, `conda env update`). Nothing pulls a Docker or
    Apptainer image: the host must already have it.
 3. **Execute**: Run the job inside the environment
-4. **Hash**: Include the environment specification, as the rule writes it, in
-   the cache key
+4. **Hash**: Include what the rule writes, and the bytes of the file it
+   names, in the cache key
 
-Step 4 is what makes a changed environment recompute: the specification is
-part of the cache key. If you update a dependency in `pyproject.toml` and the
-lockfile changes, all rules using that environment will be recomputed. The
-key holds what the rule writes, not what the tool resolved it to, so a moving
-image tag or a `conda` environment edited in place does *not* change it.
+Step 4 is what makes a changed environment recompute. If you update a
+dependency in `pyproject.toml` and the lockfile changes, all rules using that
+environment will be recomputed. The key does not hold what a tool resolved
+these to: a moving image tag, or a `conda` environment edited in place, does
+*not* change it.
 
 ## Mixing Environments
 

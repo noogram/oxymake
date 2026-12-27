@@ -379,7 +379,7 @@ impl Executor for RayExecutor {
             );
         }
         let mut entrypoint = format!(
-            "cd {} && {prelude}{} -c {}",
+            "{prelude}cd {} && {} -c {}",
             ox_core::job_command::shell_escape(&project),
             ox_core::job_command::shell_escape(shell),
             ox_core::job_command::shell_escape(&wrapped.command)
@@ -1200,7 +1200,13 @@ mod tests {
         }))
         .await;
         assert!(
-            entrypoint.starts_with("cd ") && entrypoint.contains("OX_CONTAINER_RUNNER=apptainer"),
+            entrypoint.starts_with("OX_CONTAINER_RUNNER=apptainer; "),
+            "{entrypoint}"
+        );
+        // Nothing stands between `cd` and the command: a project the node does
+        // not have stops the job instead of running it somewhere else.
+        assert!(
+            entrypoint.contains("export OX_CONTAINER_RUNNER; cd "),
             "{entrypoint}"
         );
         assert!(

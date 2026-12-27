@@ -217,10 +217,9 @@ impl Default for LocalExecutor {
 /// Whether this host's Docker runs rootless, asked once per process and only
 /// for a rule that declares an image.
 ///
-/// Rootless Docker maps the container's root onto the calling user, so the
-/// outputs already belong to that user; naming another user there makes the
-/// command write files the user cannot remove. `docker info` is the only way
-/// to tell, and it is one call per run.
+/// Rootless Docker maps the container's root onto the calling user, and any
+/// other user of the container writes files the caller cannot remove.
+/// `docker info` is the only way to tell, and it is one call per run.
 async fn docker_rootless() -> bool {
     static ROOTLESS: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     *ROOTLESS
@@ -237,12 +236,13 @@ async fn docker_rootless() -> bool {
         .await
 }
 
-/// `--user` for a container: the calling user, or nothing under rootless
-/// Docker. Nothing on a platform without user ids either.
+/// `--user` for a container: the calling user, whom rootless Docker calls
+/// root. It is named there too, for the images that name a user of their own.
+/// Nothing on a platform without user ids.
 #[cfg(unix)]
 fn docker_user(rootless: bool) -> String {
     if rootless {
-        String::new()
+        "0:0".into()
     } else {
         // SAFETY: getuid and getgid read this process's own credentials and
         // cannot fail.
@@ -1647,6 +1647,17 @@ mod tests {
         .to_string();
         assert!(refused.contains("/work/a:b"), "{refused}");
         assert!(refused.contains("--volume"), "{refused}");
+    }
+
+    /// Rootless Docker calls the calling user root; everywhere else that user
+    /// is named, or the outputs belong to root on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_container_runs_as_the_calling_user() {
+        assert_eq!(docker_user(true), "0:0");
+        // SAFETY: both read this process's own credentials and cannot fail.
+        let caller = unsafe { format!("{}:{}", libc::getuid(), libc::getgid()) };
+        assert_eq!(docker_user(false), caller);
     }
 
     /// Two attempts of one job must not ask `docker` for the same name: the

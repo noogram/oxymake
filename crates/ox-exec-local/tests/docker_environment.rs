@@ -13,6 +13,7 @@ use std::time::Duration;
 use ox_core::model::*;
 use ox_core::traits::executor::*;
 use ox_exec_local::executor::LocalExecutor;
+use ox_exec_local::worker_pool::{WorkerError, WorkerPool};
 use serial_test::serial;
 
 /// A `docker` that executes what it is told and leaves a trace of it.
@@ -269,6 +270,49 @@ async fn a_job_stopped_by_its_timeout_leaves_no_container() {
         "{:?}",
         stub.calls()
     );
+}
+
+/// A warm worker the pool has to kill takes its container with it, whether a
+/// job outlasts its limit or the worker never says it is ready: the job is
+/// then run again cold, and the two would write the same outputs (#93).
+#[tokio::test]
+#[serial]
+async fn a_killed_warm_worker_leaves_no_container() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = std::fs::canonicalize(project.path()).unwrap();
+    let stub = Stub::new(&project_dir);
+    let pool = WorkerPool::new(project_dir.clone());
+    let script = project_dir.join("worker.py");
+    // A container that says one line and then nothing more.
+    let container = |name: &str, line: &str| -> Vec<String> {
+        let dir = project_dir.display();
+        format!("docker run --name {name} --workdir {dir} image /bin/sh -c")
+            .split(' ')
+            .map(String::from)
+            .chain([format!("echo '{line}'; sleep 30")])
+            .collect()
+    };
+
+    let slow = container("slow", r#"{"status":"ready"}"#);
+    pool.ensure_warm("slow", &slow, &script, "", Some("slow".into()))
+        .await
+        .unwrap();
+    assert_eq!(stub.containers(), ["slow"]);
+    let job = serde_json::json!({"cmd": "exec"});
+    let error = pool
+        .dispatch("slow", &job, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WorkerError::DispatchTimeout), "{error:?}");
+    assert_eq!(stub.containers(), Vec::<String>::new());
+
+    let broken = container("broken", r#"{"status":"broken"}"#);
+    let error = pool
+        .ensure_warm("broken", &broken, &script, "", Some("broken".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WorkerError::BadReady(_)), "{error:?}");
+    assert_eq!(stub.containers(), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------

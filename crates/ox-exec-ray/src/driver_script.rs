@@ -225,10 +225,27 @@ def _prepare(key, steps, work_dir, env):
 
 
 def _kill_group(pid, sig):
+    # The command leads its group, which outlives it: its own pid names it.
     try:
-        os.killpg(os.getpgid(pid), sig)
+        os.killpg(pid, sig)
     except OSError:
         pass
+
+
+def _end_group(pid, until):
+    """Leave nothing of a command that passed its limit.
+
+    The shell dies at SIGTERM while a program it started may still be ending,
+    or be deaf to the signal: the rest of the group has until the end of the
+    grace period.
+    """
+    while time.monotonic() < until:
+        try:
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    _kill_group(pid, signal.SIGKILL)
 
 
 def _remove_output(path):
@@ -327,7 +344,7 @@ def _run_measured(job_id, args, work_dir, env_vars, outputs, clean_outputs,
             timer = None
             if timeout_s:
                 def _expire():
-                    expired.append(timeout_s)
+                    expired.append(time.monotonic() + _GRACE)
                     _kill_group(child.pid, signal.SIGTERM)
                     if not finished.wait(_GRACE):
                         _kill_group(child.pid, signal.SIGKILL)
@@ -341,6 +358,8 @@ def _run_measured(job_id, args, work_dir, env_vars, outputs, clean_outputs,
                 else:  # No per-child usage on this platform (Windows).
                     child.wait()
                     usage = None
+                if expired:
+                    _end_group(child.pid, expired[0])
             except BaseException:
                 # SIGTERM reaches a Ray worker as SystemExit, which is not an
                 # Exception. The command has a group of its own, so killing
@@ -1239,14 +1258,23 @@ def get(ref):
     /// naming the limit, its record says so, and nothing of it survives (#86).
     #[test]
     fn a_task_past_its_timeout_is_stopped_and_its_record_says_so() {
+        stop_past_its_timeout("sh -c 'echo $$ > alive && sleep 60'");
+    }
+
+    /// The shell dies at SIGTERM. A program it started may be deaf to it, and
+    /// goes at the end of the grace period.
+    #[test]
+    fn a_program_deaf_to_the_signal_does_not_outlive_its_shell() {
+        stop_past_its_timeout(
+            "sh -c 'trap \"\" TERM; echo $$ > alive; sleep 60; sleep 60'; echo ended",
+        );
+    }
+
+    /// Run a command that writes its pid in `alive` and outlasts its limit.
+    fn stop_past_its_timeout(command: &str) {
         let dir = tempfile::tempdir().unwrap();
         let witness = dir.path().join("alive");
-        let mut job = shell_job(
-            "slow",
-            &format!("sh -c 'echo $$ > {} && sleep 60'", witness.display()),
-            vec![],
-            vec![],
-        );
+        let mut job = shell_job("slow", command, vec![], vec![]);
         job.timeout = Some(std::time::Duration::from_millis(400));
         let graph = JobGraph::build(vec![job]).unwrap();
         let ctx = ExecContext {
@@ -1280,10 +1308,12 @@ def get(ref):
             .args(["-p", &pid])
             .output()
             .unwrap();
-        assert!(
-            !String::from_utf8_lossy(&alive.stdout).contains(&pid),
-            "the command outlived its task: {pid}"
-        );
+        if String::from_utf8_lossy(&alive.stdout).contains(&pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid])
+                .status();
+            panic!("the command outlived its task: {pid}");
+        }
     }
 
     /// `retries = N` gives N executions, the number the local scheduler

@@ -38,10 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `script`, a `run` or a `call` rule, decided in one place; an environment
   that has to be built (a conda YAML file, the virtual environment of a uv
   project) is built on the node once per run, per node and per content, under
-  a lock,
-  because several tasks building one environment at the same time destroy it;
-  a `timeout` sends SIGTERM to the command's process group and SIGKILL after
-  the grace period, and fails the task naming the limit; `retries = N` becomes
+  a lock, because several tasks building one environment at the same time
+  destroy it; a `timeout` sends SIGTERM to the command's process group and
+  SIGKILL to what is left of it after the grace period, and fails the task
+  naming the limit; `retries = N` becomes
   Ray's own `max_retries` with `retry_exceptions=True`, for the same number of
   executions the local scheduler gives. `apptainer` or `singularity` is chosen
   by what the *worker* has. What is still not applied — `benchmark`, and
@@ -56,15 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and the job failed with `output not produced`; an input was not visible
   either, so no rule with a file output could succeed. The project directory
   is now bound at its own path and is the working directory, the command runs
-  as the calling user (so the outputs do not belong to root on Linux; rootless
-  Docker, where the container's root already is that user, is detected once
-  with `docker info` and named no user), `HOME` is set to `/tmp` inside the
-  container unless the rule declares its own, and the container is started with `--init`
-  and a name of its own so that a job stopped by its `timeout` or by Ctrl+C
-  leaves none behind. A project path containing a `:` — which `docker` reads
-  as the separator of `--volume` — is refused by name. Nothing else is bound:
-  a file outside the project is yours to copy in or to bake into the image
-  (#87).
+  as the calling user (so the outputs do not belong to root on Linux; that
+  user is the container's root under rootless Docker, which `docker info`
+  tells), `HOME` is set to `/tmp` inside the container unless the rule
+  declares its own, and the container is started with `--init` and a name of
+  its own so that a job stopped by its `timeout` or by Ctrl+C leaves none
+  behind. A project path containing a `:` — which `docker` reads as the
+  separator of `--volume` — is refused by name. Nothing else is bound: a file
+  outside the project is yours to copy in or to bake into the image (#87).
+
 - **`--warm-workers` keeps the rule's environment.** With `fork` or
   `persistent`, a `call` rule declaring `conda`, `docker`, `nix` or
   `apptainer` had its worker started as `python3 <script>` on the host — the

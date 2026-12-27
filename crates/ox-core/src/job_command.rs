@@ -39,11 +39,11 @@ pub fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Returns `true` if the `run:` block's language is Python (the only language
-/// for which we inject a Snakemake-compatible preamble).
+/// Returns `true` if the `run:` block's language is Python, `python3.12`
+/// included (the only language for which we inject a Snakemake-compatible
+/// preamble).
 fn is_python_lang(lang: &str) -> bool {
-    let l = lang.trim();
-    l == "python" || l == "python3" || l.starts_with("python")
+    lang.trim().starts_with("python")
 }
 
 /// Render a Python string literal that safely embeds `s` (handles quotes,

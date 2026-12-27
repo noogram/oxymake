@@ -189,18 +189,19 @@ impl WorkerPool {
         };
 
         // Wait for "ready" with timeout (imports can take seconds for JAX).
-        let ready =
-            tokio::time::timeout(Duration::from_secs(60), read_json_line(&mut worker.stdout))
-                .await
-                .map_err(|_| WorkerError::ReadyTimeout)?
-                .map_err(WorkerError::Io)?;
-
-        if ready.get("status").and_then(|v| v.as_str()) != Some("ready") {
-            return Err(WorkerError::BadReady(ready.to_string()));
-        }
-
-        workers.insert(env_key.to_string(), worker);
-        Ok(())
+        let greeting =
+            tokio::time::timeout(Duration::from_secs(60), read_json_line(&mut worker.stdout)).await;
+        let failure = match greeting {
+            Ok(Ok(said)) if said.get("status").and_then(|v| v.as_str()) == Some("ready") => {
+                workers.insert(env_key.to_string(), worker);
+                return Ok(());
+            }
+            Ok(Ok(said)) => WorkerError::BadReady(said.to_string()),
+            Ok(Err(e)) => WorkerError::Io(e),
+            Err(_) => WorkerError::ReadyTimeout,
+        };
+        discard(&worker).await;
+        Err(failure)
     }
 
     /// Dispatch a job to a warm worker. Returns per-dispatch usage with a
@@ -238,7 +239,7 @@ impl WorkerPool {
             Ok(Err(e)) => return Err(WorkerError::Io(e)),
             Err(_) => {
                 // Timeout — kill the worker, it's in an undefined state.
-                kill_worker_group(&worker.child);
+                discard(worker).await;
                 workers.remove(env_key);
                 return Err(WorkerError::DispatchTimeout);
             }
@@ -267,10 +268,7 @@ impl WorkerPool {
         let mut workers = self.workers.lock().await;
         match workers.remove(env_key) {
             Some(worker) => {
-                kill_worker_group(&worker.child);
-                if let Some(ref name) = worker.container {
-                    crate::executor::remove_container(name).await;
-                }
+                discard(&worker).await;
                 true
             }
             None => false,
@@ -310,6 +308,15 @@ fn dispatch_usage(response: &serde_json::Value) -> DispatchUsage {
     DispatchUsage {
         peak_memory_bytes,
         cpu_time,
+    }
+}
+
+/// Kill a worker with all it started. The caller runs the job again cold: a
+/// container left behind would write the same outputs at the same time.
+async fn discard(worker: &WarmWorker) {
+    kill_worker_group(&worker.child);
+    if let Some(ref name) = worker.container {
+        crate::executor::remove_container(name).await;
     }
 }
 
