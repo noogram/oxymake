@@ -24,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule's result. The cache key names the shell and has deliberately not changed:
   those entries are still found up to date. Recompute them with
   `ox run --forcerun <rule>` (#88).
-
 - **A Ray run now enters the environment the rule declares, runs its command
   with the rule's shell (`/bin/bash` by default), and takes `lang` as the
   program to run.** A `script`, `run` or `call` rule's `lang` used to be
@@ -94,7 +93,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `error_strategy` are documented with the delay between two attempts, and a
   test compares the table with the keys the format accepts in both directions
   (#91).
-
 - **`--set` and `--profile` reach the default targets and the resources.** The
   rules were resolved with these options, and the targets with the `[config]`
   of the file. `ox run --set work=other` stopped, because no rule made the old

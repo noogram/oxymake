@@ -479,7 +479,7 @@ impl<'a> SnakefileParser<'a> {
                                 ),
                                 vec![
                                     &format!(
-                                        "Set '{}' on the OxyMake rule by hand; `ox help format` says what it does there",
+                                        "Set '{}' on the OxyMake rule by hand; the format reference of the book says what it does there",
                                         dir.name
                                     ),
                                     "Once the translator maps it, run it again for a mechanical conversion",

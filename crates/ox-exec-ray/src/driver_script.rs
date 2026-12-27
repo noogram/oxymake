@@ -539,11 +539,9 @@ fn write_task_submission(
         options_parts.push(format!("memory={memory_bytes}"));
     }
 
-    // `retries = N` means N executions, here as locally: Ray counts retries
-    // after the first, and only retries an exception when told to (#86). A
-    // rule without `retries` keeps Ray's default.
     // `retries = N` allows N executions after the first, which is what Ray's
-    // own `max_retries` counts (#90).
+    // own `max_retries` counts (#90). Ray retries an exception only when told
+    // to (#86). A rule without `retries` keeps Ray's default.
     let executions = job.error_strategy.max_executions();
     if executions > 1 {
         options_parts.push(format!("max_retries={}", executions - 1));
