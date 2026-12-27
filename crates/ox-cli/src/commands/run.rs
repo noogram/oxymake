@@ -937,6 +937,9 @@ impl FileState {
     }
 }
 
+/// A file a job reads, with what it held before the job could start.
+type NotedInput = (PathBuf, Option<FileState>);
+
 /// Wraps a [`CacheStore`] to implement the [`CacheCheck`] trait for the
 /// scheduler.  The `Mutex` ensures thread-safe access to the mutable
 /// `CacheStore` (which is needed for `record` and `save`).
@@ -954,7 +957,7 @@ struct SchedulerCache {
     /// What each job reads, as it was before the job could start: a result is
     /// recorded only if its inputs still hold that at the end (#95). `None` is
     /// a file known not to hold what the job read.
-    noted_inputs: Mutex<HashMap<JobId, Vec<(PathBuf, Option<FileState>)>>>,
+    noted_inputs: Mutex<HashMap<JobId, Vec<NotedInput>>>,
 }
 
 /// Build the audit-trail provenance for one job from the components its
