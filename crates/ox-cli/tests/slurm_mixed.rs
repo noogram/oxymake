@@ -1341,16 +1341,14 @@ fn a_second_ctrl_c_stops_sbatch_too() {
         "{}",
         fake.log("un")
     );
+    assert!(fake.sbatch_runs(), "the first Ctrl+C stopped sbatch");
     ctrl_c(&run);
 
     let status = ended(&mut run, "the interrupted run");
     let said = fake.log("un");
     assert_eq!(status.code(), Some(130), "{said}");
     assert!(said.contains("a submission was cut short"), "{said}");
-    assert!(
-        fake.wait_for(|| fake.at("slurm/sbatch_stopped").exists()),
-        "sbatch outlived ox"
-    );
+    assert!(fake.wait_for(|| !fake.sbatch_runs()), "sbatch outlived ox");
     assert_eq!(fake.statuses()["a"], "cancelled", "{:?}", fake.statuses());
 }
 

@@ -890,8 +890,11 @@ impl SlurmExecutor {
             standing.insert(job.id.to_string(), Standing::Submitting);
         }
         let interruption = self.interruption().await;
-        let slurm_job_id = self.submit(job, script_path, ctx, &interruption).await?;
-        Ok(Placed::At(slurm_job_id, directory_of(script_path)))
+        match self.submit(job, script_path, ctx, &interruption).await {
+            Ok(id) => Ok(Placed::At(id, directory_of(script_path))),
+            Err(SlurmError::Interrupted) => Ok(Placed::Cancelled),
+            Err(refusal) => Err(refusal),
+        }
     }
 
     /// The same, for a run that keeps a record of its jobs: it takes over the

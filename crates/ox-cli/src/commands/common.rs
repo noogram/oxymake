@@ -1,71 +1,59 @@
 //! Shared utilities used across multiple commands.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use ox_cache::CacheValidation;
-use ox_core::model::ResourceValue;
 use ox_core::resolver::Config;
-use ox_format::parse::{ConfigValue, Profile, Workflow};
+use ox_format::parse::{Profile, Workflow};
 
 /// Read and parse an Oxymakefile from disk.
 /// Also resolves `{config.X}` references in resource values (config interpolation).
 pub fn load_workflow(path: &Path) -> Result<Workflow> {
-    let workflow = load_workflow_quiet(path)?;
+    Ok(load_workflow_with(path, None, &[])?.0)
+}
+
+/// Load a workflow for a command that takes `--profile` and `--set`, with the
+/// configuration to resolve it with: the values of the file, then those of
+/// the profile, then those of the command line.
+pub fn load_workflow_with(
+    path: &Path,
+    profile: Option<&str>,
+    overrides: &[String],
+) -> Result<(Workflow, Config)> {
+    let mut workflow = parse(path)?;
     for warning in &workflow.warnings {
         eprintln!("warning: {warning}");
     }
-    Ok(workflow)
+    let mut config = workflow_config(&workflow);
+    if let Some(name) = profile {
+        apply_profile_config(&mut config, resolve_profile(&workflow, name)?);
+    }
+    apply_overrides(&mut config, overrides);
+    resolve_resources(&mut workflow, &config);
+    Ok((workflow, config))
 }
 
 /// Load with diagnostics returned for structured output instead of stderr.
 pub fn load_workflow_quiet(path: &Path) -> Result<Workflow> {
+    let mut workflow = parse(path)?;
+    let config = workflow_config(&workflow);
+    resolve_resources(&mut workflow, &config);
+    Ok(workflow)
+}
+
+fn parse(path: &Path) -> Result<Workflow> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read Oxymakefile: {}", path.display()))?;
-    let mut workflow = ox_format::parse::parse_workflow(&content, path)
-        .with_context(|| format!("parse error in {}", path.display()))?;
-
-    // Resolve {config.X} references in resource values.
-    let scalars: BTreeMap<String, String> = workflow
-        .config
-        .iter()
-        .filter_map(|(k, v)| match v {
-            ConfigValue::Scalar(s) => Some((k.clone(), s.clone())),
-            ConfigValue::List(l) if l.len() == 1 => Some((k.clone(), l[0].clone())),
-            _ => None,
-        })
-        .collect();
-
-    for rule in &mut workflow.rules {
-        for rv in rule.resources.values_mut() {
-            if let ResourceValue::Str(s) = rv {
-                let mut resolved = s.clone();
-                for (ck, cv) in &scalars {
-                    resolved = resolved.replace(&format!("{{config.{}}}", ck), cv);
-                }
-                if resolved != *s {
-                    // Try to parse as number after interpolation.
-                    if let Ok(n) = resolved.parse::<i64>() {
-                        *rv = ResourceValue::Int(n);
-                    } else if let Ok(f) = resolved.parse::<f64>() {
-                        *rv = ResourceValue::Float(f.into());
-                    } else {
-                        *s = resolved;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(workflow)
+    ox_format::parse::parse_workflow(&content, path)
+        .with_context(|| format!("parse error in {}", path.display()))
 }
 
 // Target resolution lives in ox-format::targets — the single shared
 // implementation used by the CLI, the public API, and the MCP server (H34).
 // These re-exports keep the historical `common::` call sites working.
-pub use ox_format::targets::{expand_pattern, resolve_targets, workflow_config};
+pub use ox_format::targets::{expand_pattern, resolve_resources, resolve_targets, workflow_config};
 
 /// Parse a human-readable byte size into `u64`.
 ///
@@ -108,11 +96,20 @@ pub fn parse_human_size(s: &str) -> Result<u64> {
         .with_context(|| format!("size overflow: {s:?}"))
 }
 
+/// Check a `--set` argument: one that is not `KEY=VALUE` would change nothing.
+pub fn parse_override(argument: &str) -> std::result::Result<String, String> {
+    match argument.split_once('=') {
+        Some((key, _)) if !key.trim().is_empty() => Ok(argument.to_owned()),
+        _ => Err("expected KEY=VALUE".to_owned()),
+    }
+}
+
 /// Apply `--set KEY=VALUE` overrides to a resolver [`Config`].
 ///
 /// Each override is expected in `KEY=VALUE` form.  A comma-separated value
-/// (e.g. `samples=A,B,C`) is inserted as a list; a plain value is inserted as
-/// a scalar *and* replaces the corresponding list entry if one exists.
+/// (e.g. `samples=A,B,C`) is inserted as a list, and replaces the scalar as it
+/// is written if one exists; a plain value is inserted as a scalar *and*
+/// replaces the corresponding list entry if one exists.
 pub fn apply_overrides(config: &mut Config, overrides: &[String]) {
     for entry in overrides {
         if let Some((key, value)) = entry.split_once('=') {
@@ -122,6 +119,9 @@ pub fn apply_overrides(config: &mut Config, overrides: &[String]) {
             if value.contains(',') {
                 // Comma-separated → list override.
                 let items: Vec<String> = value.split(',').map(|s| s.trim().to_string()).collect();
+                if let Some(scalar) = config.scalars.get_mut(&key) {
+                    *scalar = value.to_string();
+                }
                 config.lists.insert(key, items);
             } else {
                 // Scalar override.
@@ -166,7 +166,7 @@ pub fn apply_profile_config(config: &mut Config, profile: &Profile) {
 /// Resolve the cache validation strategy using the same precedence as `run`.
 pub fn resolve_cache_validation(
     cli_value: Option<&str>,
-    workflow: &Workflow,
+    config: &Config,
 ) -> Result<CacheValidation> {
     if let Some(value) = cli_value {
         return value
@@ -178,7 +178,7 @@ pub fn resolve_cache_validation(
             .parse::<CacheValidation>()
             .map_err(|error| anyhow::anyhow!("OX_CACHE_VALIDATION: {error}"));
     }
-    if let Some(ConfigValue::Scalar(value)) = workflow.config.get("cache_validation") {
+    if let Some(value) = config.scalars.get("cache_validation") {
         return value
             .parse::<CacheValidation>()
             .map_err(|error| anyhow::anyhow!("config cache_validation: {error}"));
@@ -213,6 +213,8 @@ pub use ox_api::resolution::{discover_source_files, resolve};
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -330,6 +332,16 @@ shell = "echo generated > {output}"
         assert_eq!(config.lists["sample"], vec!["X", "Y", "Z"]);
     }
 
+    /// The rules read `{config.gpus}` in the scalars: left there, the file's
+    /// value would win over the command line's without a word.
+    #[test]
+    fn apply_overrides_keeps_the_commas_of_a_scalar() {
+        let mut config = Config::default();
+        config.scalars.insert("gpus".into(), "0".into());
+        apply_overrides(&mut config, &["gpus=0,1".into()]);
+        assert_eq!(config.scalars["gpus"], "0,1");
+    }
+
     #[test]
     fn apply_overrides_scalar_replaces_list() {
         let mut config = Config::default();
@@ -350,6 +362,11 @@ shell = "echo generated > {output}"
         let mut out = Vec::new();
         expand_pattern("results/{sample}.txt", &config, &mut out);
         assert_eq!(out, vec!["results/A.txt", "results/B.txt"]);
+    }
+
+    /// The targets of a workflow with the values of its own file.
+    fn resolve_targets(wf: &Workflow, user_targets: &[String]) -> Vec<String> {
+        super::resolve_targets(wf, &workflow_config(wf), user_targets)
     }
 
     /// Verify that the "all" rule is used as the default target even when

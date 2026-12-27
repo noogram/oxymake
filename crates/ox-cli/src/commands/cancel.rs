@@ -265,7 +265,7 @@ fn graph_for(args: &CancelArgs, paths: &[&String]) -> Result<JobGraph> {
     let workflow = common::load_workflow(&file_path)?;
     let config = common::workflow_config(&workflow);
     let wanted: Vec<String> = paths.iter().map(|name| (*name).clone()).collect();
-    let targets = common::resolve_targets(&workflow, &wanted);
+    let targets = common::resolve_targets(&workflow, &config, &wanted);
 
     let existing_files = common::discover_source_files(&file_path, &workflow, &config, true);
     let request = ResolveRequest {

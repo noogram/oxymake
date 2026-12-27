@@ -53,7 +53,7 @@ pub fn cmd_query(args: QueryArgs) -> Result<()> {
 
     // Resolve all targets in the workflow to build the full graph.
     let config = common::workflow_config(&workflow);
-    let targets = common::resolve_targets(&workflow, &[]);
+    let targets = common::resolve_targets(&workflow, &config, &[]);
 
     if targets.is_empty() {
         anyhow::bail!("no targets found in workflow");

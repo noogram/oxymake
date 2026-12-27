@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use ox_core::model::ResourceValue;
 use ox_core::resolver::Config;
 
 use crate::parse::{ConfigValue, Workflow};
@@ -36,17 +37,61 @@ pub fn workflow_config(workflow: &Workflow) -> Config {
     Config { lists, scalars }
 }
 
+/// Replace the `{config.X}` references in the resources of every rule. What
+/// then reads as a number becomes one: `cpu = "{config.cores}"` asks for
+/// cores.
+///
+/// `config` is the one the rules are resolved with, overrides applied: with
+/// the file's own values a job would ask for one thing and its command name
+/// another (#96).
+pub fn resolve_resources(workflow: &mut Workflow, config: &Config) {
+    // A list of one value stands for that value.
+    let mut values = config.scalars.clone();
+    for (key, items) in &config.lists {
+        if let [only] = items.as_slice() {
+            values.entry(key.clone()).or_insert_with(|| only.clone());
+        }
+    }
+    let resources = workflow
+        .rules
+        .iter_mut()
+        .flat_map(|rule| rule.resources.values_mut());
+    for value in resources {
+        let ResourceValue::Str(text) = value else {
+            continue;
+        };
+        let resolved = substitute_config_refs(text, &values);
+        // A quoted number that holds no reference stays a string.
+        if resolved == *text {
+            continue;
+        }
+        *value = if let Ok(number) = resolved.parse::<i64>() {
+            ResourceValue::Int(number)
+        } else if let Ok(number) = resolved.parse::<f64>() {
+            ResourceValue::Float(number.into())
+        } else {
+            ResourceValue::Str(resolved)
+        };
+    }
+}
+
 /// Determine target outputs from user-provided targets and the workflow.
 ///
 /// If the user specified explicit targets, `{config.X}` references in them
 /// are substituted and the results returned. Otherwise, the rule named
 /// `all` (or the first rule) provides the defaults: an aggregation rule's
 /// inputs, or a normal rule's outputs, expanded against the config.
-pub fn resolve_targets(workflow: &Workflow, user_targets: &[String]) -> Vec<String> {
+///
+/// `config` is the one the rules are resolved with, overrides applied: with
+/// the file's own values the targets and the rules would disagree (#96).
+pub fn resolve_targets(
+    workflow: &Workflow,
+    config: &Config,
+    user_targets: &[String],
+) -> Vec<String> {
     if !user_targets.is_empty() {
         // Substitute {config.X} references in user-provided targets so that
         // e.g. `ox run '{config.results_dir}/summary.json'` resolves correctly.
-        let config = workflow_config(workflow);
         return user_targets
             .iter()
             .map(|t| substitute_config_refs(t, &config.scalars))
@@ -65,14 +110,13 @@ pub fn resolve_targets(workflow: &Workflow, user_targets: &[String]) -> Vec<Stri
         if first_rule.outputs.is_empty() {
             // Aggregation rule — its inputs are what we want to build.
             // Expand wildcards from config.
-            let config = workflow_config(workflow);
             let mut targets = Vec::new();
             for input in &first_rule.inputs {
                 let pattern_str = input.pattern.as_str();
                 // Check if pattern has wildcards
                 if pattern_str.contains('{') {
                     // Expand from config
-                    expand_pattern(pattern_str, &config, &mut targets);
+                    expand_pattern(pattern_str, config, &mut targets);
                 } else {
                     targets.push(pattern_str.to_string());
                 }
@@ -82,12 +126,11 @@ pub fn resolve_targets(workflow: &Workflow, user_targets: &[String]) -> Vec<Stri
 
         // Normal rule with outputs — return the output patterns as targets.
         // But they may have wildcards too; expand from config.
-        let config = workflow_config(workflow);
         let mut targets = Vec::new();
         for output in &first_rule.outputs {
             let pattern_str = output.pattern.as_str();
             if pattern_str.contains('{') {
-                expand_pattern(pattern_str, &config, &mut targets);
+                expand_pattern(pattern_str, config, &mut targets);
             } else {
                 targets.push(pattern_str.to_string());
             }
@@ -228,6 +271,74 @@ mod tests {
         crate::parse::parse_workflow(source, std::path::Path::new("targets.toml")).unwrap()
     }
 
+    /// The targets of a workflow with the values of its own file.
+    fn targets_of(wf: &Workflow, user_targets: &[String]) -> Vec<String> {
+        resolve_targets(wf, &workflow_config(wf), user_targets)
+    }
+
+    /// The targets take the values the caller resolves the rules with, not
+    /// those of the file (#96).
+    #[test]
+    fn targets_follow_the_config_they_are_given() {
+        let source = "[config]\nroot='out'\nsamples=['A','B']\n";
+        let mut config = workflow_config(&workflow(source));
+        config.scalars.insert("root".into(), "other".into());
+        config.lists.insert("samples".into(), vec!["C".into()]);
+        for rule in [
+            "[rule.all]\ninput=['{config.root}/{sample}.txt']",
+            "[rule.make]\noutput=['{config.root}/{sample}.txt']\nshell='true'",
+        ] {
+            let wf = workflow(&format!("{source}{rule}"));
+            assert_eq!(resolve_targets(&wf, &config, &[]), ["other/C.txt"]);
+            assert_eq!(
+                resolve_targets(&wf, &config, &["{config.root}/one".into()]),
+                ["other/one"]
+            );
+        }
+    }
+
+    /// So do the resources, as numbers where they read as such.
+    #[test]
+    fn resources_follow_the_config_they_are_given() {
+        let mut wf = workflow(
+            r#"
+            [config]
+            cores = 2
+            mem = "4G"
+            load = "0.5"
+            only = ["node"]
+            some = ["a", "b"]
+
+            [rule.make]
+            output = ["out"]
+            shell = "true"
+
+            [rule.make.resources]
+            cpu = "{config.cores}"
+            mem = "{config.mem}"
+            load = "{config.load}"
+            one = "{config.only}"
+            many = "{config.some}"
+            quoted = "7"
+            "#,
+        );
+        let mut config = workflow_config(&wf);
+        config.scalars.insert("cores".into(), "8".into());
+        resolve_resources(&mut wf, &config);
+        let text = |value: &str| ResourceValue::Str(value.into());
+        assert_eq!(
+            wf.rules[0].resources,
+            BTreeMap::from([
+                ("cpu".into(), ResourceValue::Int(8)),
+                ("mem".into(), text("4G")),
+                ("load".into(), ResourceValue::Float(0.5.into())),
+                ("one".into(), text("node")),
+                ("many".into(), text("{config.some}")),
+                ("quoted".into(), text("7")),
+            ])
+        );
+    }
+
     #[test]
     fn config_keeps_scalars_lists_and_unresolved_file_sources() {
         let mut wf = workflow("[config]\nroot='out'\nsamples=['A','B']");
@@ -257,7 +368,7 @@ mod tests {
     fn explicit_targets_override_defaults_and_substitute_config() {
         let wf = workflow("[config]\nroot='out'\n[rule.a]\noutput=['default']\nshell='true'");
         assert_eq!(
-            resolve_targets(&wf, &["{config.root}/chosen".into(), "literal".into()]),
+            targets_of(&wf, &["{config.root}/chosen".into(), "literal".into()]),
             vec!["out/chosen", "literal"]
         );
     }
@@ -268,14 +379,14 @@ mod tests {
             "[config]\nsamples=['A','B']\nroot='out'\n[rule.align]\noutput=['wrong']\nshell='true'\n[rule.all]\ninput=['fixed', '{config.root}/{sample}.txt']",
         );
         assert_eq!(
-            resolve_targets(&wf, &[]),
+            targets_of(&wf, &[]),
             vec!["fixed", "out/A.txt", "out/B.txt"]
         );
         let wf = workflow(
             "[config]\nsamples=['A','B']\n[rule.a]\noutput=['fixed', '{sample}.txt']\nshell='true'",
         );
-        assert_eq!(resolve_targets(&wf, &[]), vec!["fixed", "A.txt", "B.txt"]);
-        assert!(resolve_targets(&workflow(""), &[]).is_empty());
+        assert_eq!(targets_of(&wf, &[]), vec!["fixed", "A.txt", "B.txt"]);
+        assert!(targets_of(&workflow(""), &[]).is_empty());
     }
 
     #[test]

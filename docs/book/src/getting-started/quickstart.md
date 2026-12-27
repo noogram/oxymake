@@ -266,12 +266,6 @@ Use `-f` to point to a different file:
 ox run -f path/to/other.toml
 ```
 
-## Known Limitations (v0.1.0)
-
-- **`-j N` (parallel execution):** All jobs run sequentially regardless of
-  the `-j` value.
-- **`--set` (config override):** Does not override config values.
-
 ## Next Steps
 
 - Read [Your First Workflow](./first-workflow.md) for a more detailed

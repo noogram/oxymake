@@ -26,6 +26,14 @@ pub struct PlanArgs {
     #[arg(long)]
     pub no_optimize: bool,
 
+    /// Override a value of `[config]`, as `ox run --set` does
+    #[arg(long = "set", value_name = "KEY=VALUE", value_parser = common::parse_override)]
+    pub overrides: Vec<String>,
+
+    /// Plan with a named profile, as `ox run --profile` does
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
+
     /// Output NDJSON
     #[arg(long)]
     pub json: bool,
@@ -37,7 +45,8 @@ pub struct PlanArgs {
 
 pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
     let file_path = PathBuf::from(&args.file);
-    let workflow = common::load_workflow(&file_path)?;
+    let (workflow, config) =
+        common::load_workflow_with(&file_path, args.profile.as_deref(), &args.overrides)?;
 
     // Validate.
     ox_format::validate::validate(&workflow)
@@ -98,8 +107,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
     }
 
     // Resolve targets to concrete jobs.
-    let config = common::workflow_config(&workflow);
-    let targets = common::resolve_targets(&workflow, &args.targets);
+    let targets = common::resolve_targets(&workflow, &config, &args.targets);
 
     if targets.is_empty() {
         if args.json {
@@ -149,7 +157,15 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
         )
     })?;
 
-    let cache_validation = common::resolve_cache_validation(None, &workflow)?;
+    let profile = args
+        .profile
+        .as_ref()
+        .and_then(|name| workflow.profiles.get(name));
+    let cache_enabled = profile.and_then(|p| p.no_cache) != Some(true);
+    let cache_validation = common::resolve_cache_validation(
+        profile.and_then(|p| p.cache_validation.as_deref()),
+        &request.config,
+    )?;
     let cache_db = PathBuf::from(".oxymake/cache/cache.db");
     let mut cache_store = if cache_validation != CacheValidation::Mtime && cache_db.exists() {
         CacheStore::open_with(Path::new(".oxymake"), cache_validation).ok()
@@ -158,7 +174,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
     };
     let execution = super::execution_plan::determine_execution(
         &job_graph,
-        true,
+        cache_enabled,
         cache_validation,
         cache_store.as_mut(),
         None,

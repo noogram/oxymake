@@ -4,7 +4,8 @@
 //! parses its output. In tests, these call mock scripts prepended to `$PATH`.
 
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::error::SlurmError;
 use crate::submission::SubmissionId;
@@ -20,8 +21,20 @@ pub struct Interruption {
     asked: AtomicBool,
     /// Set while SLURM may have a job whose number is not recorded yet.
     submitting: AtomicBool,
-    /// The process group of the `sbatch` at work, 0 when there is none.
-    sbatch: AtomicU32,
+    /// Locked while `sbatch` starts: [`Self::force`] neither misses one that
+    /// has just started nor lets one start behind it.
+    sbatch: Mutex<Sbatch>,
+}
+
+/// The `sbatch` an [`Interruption`] can stop.
+#[derive(Debug, Default)]
+enum Sbatch {
+    #[default]
+    None,
+    /// The process group it runs in.
+    Group(u32),
+    /// `ox` is leaving, and starts no other.
+    Refused,
 }
 
 /// A submission under way, until its number is recorded and this is dropped.
@@ -48,14 +61,44 @@ impl Interruption {
     /// Stop `sbatch` too. True when a submission was under way: SLURM may
     /// then have a job that nothing names.
     pub fn force(&self) -> bool {
+        let sbatch = std::mem::replace(&mut *self.sbatch(), Sbatch::Refused);
         let submitting = self.submitting.load(Ordering::SeqCst);
-        let group = self.sbatch.swap(0, Ordering::SeqCst);
-        if group != 0 {
+        if let Sbatch::Group(group) = sbatch {
             let _ = std::process::Command::new("kill")
                 .args(["-s", "TERM", "--", &format!("-{group}")])
                 .status();
         }
         submitting
+    }
+
+    fn sbatch(&self) -> MutexGuard<'_, Sbatch> {
+        self.sbatch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Start `sbatch`, in a process group of its own.
+    fn start(
+        &self,
+        command: &mut tokio::process::Command,
+    ) -> Result<tokio::process::Child, SlurmError> {
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut sbatch = self.sbatch();
+        if matches!(*sbatch, Sbatch::Refused) {
+            return Err(SlurmError::Interrupted);
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| SlurmError::ClusterUnreachable(format!("sbatch not found: {e}")))?;
+        *sbatch = child.id().map_or(Sbatch::None, Sbatch::Group);
+        Ok(child)
+    }
+
+    /// `sbatch` has ended.
+    fn ended(&self) {
+        let mut sbatch = self.sbatch();
+        if matches!(*sbatch, Sbatch::Group(_)) {
+            *sbatch = Sbatch::None;
+        }
     }
 
     /// Begin a submission, unless the run was interrupted.
@@ -472,17 +515,9 @@ pub async fn submit(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
 
-    let sbatch = cmd
-        .spawn()
-        .map_err(|e| SlurmError::ClusterUnreachable(format!("sbatch not found: {e}")))?;
-    interruption
-        .sbatch
-        .store(sbatch.id().unwrap_or(0), Ordering::SeqCst);
-    let output = sbatch.wait_with_output().await;
-    interruption.sbatch.store(0, Ordering::SeqCst);
+    let output = interruption.start(&mut cmd)?.wait_with_output().await;
+    interruption.ended();
     let output = output?;
 
     if !output.status.success() {
@@ -780,6 +815,30 @@ mod tests {
         interruption.ask();
         assert!(interruption.submitting().is_none());
         assert!(!interruption.force());
+    }
+
+    /// An `ox` that leaves stops the `sbatch` it started, and starts no other:
+    /// a submission may be anywhere between its beginning and its `sbatch`.
+    #[tokio::test]
+    async fn no_sbatch_outlives_ox() {
+        let sbatch = || {
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("60").kill_on_drop(true);
+            command
+        };
+        let interruption = Interruption::default();
+        let mut started = interruption.start(&mut sbatch()).unwrap();
+        interruption.force();
+        let status = tokio::time::timeout(Duration::from_secs(20), started.wait()).await;
+        assert!(!status.expect("still running").unwrap().success());
+        for _ in 0..2 {
+            assert!(matches!(
+                interruption.start(&mut sbatch()),
+                Err(SlurmError::Interrupted)
+            ));
+            // What ends late does not open the door again.
+            interruption.ended();
+        }
     }
 
     /// `--dependency` carries both kinds at once: a comma is the `and` of
