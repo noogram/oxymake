@@ -53,6 +53,14 @@ interpreter set do not enter uv environment hashes (use a checked-in
 written (pin images by digest -- `python@sha256:...` -- if you need re-pushed
 tags to invalidate the cache).
 
+A result is recorded only if the job's inputs still hold what they held before
+the job could start. When one of them changes in the meantime, `ox run` prints
+`not caching job …: input … changed while it ran` and keeps the output out of
+the cache, so that the next run computes it again. A file that was only touched
+has not changed. With `--cache-validation=mtime` it has, since dates decide
+there; the next run may then keep the output, and the warning names the
+`--forcerun` that computes it again.
+
 ## Why Not Timestamps?
 
 Timestamps lie. Here are common situations where they cause phantom re-runs

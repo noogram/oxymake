@@ -235,8 +235,11 @@ Plainly, before you plan a campaign around this:
   [Environments on HPC](#environment-support-on-hpc).
 - **A time limit is a failure, unless the rule declares `resume`.** SLURM then
   runs the same job again, up to the number of executions the rule allows: see
-  [Resuming after the time limit](#resuming-after-the-time-limit). `retries` is
-  not applied on SLURM, and `ox run` says so for a rule that asks for it.
+  [Resuming after the time limit](#resuming-after-the-time-limit). A **detached**
+  run applies neither `retries` nor `benchmark` — nothing is there to submit the
+  job again or to write the file — and `ox run` says so for a rule that asks for
+  either. A **mixed** run applies both: the scheduler drives the SLURM jobs
+  itself, so it submits a failed one again and writes its benchmark.
 - **A mixed run cannot be detached.** A rule with `executor = "local"` puts the
   whole run back on the scheduler, which needs the `ox` process to stay alive
   for the run to go on. Its SLURM jobs are recorded all the same, so an `ox`
@@ -767,10 +770,19 @@ own fields from the same values, so both paths submit the same options.
 | `qos` | `--qos` | `qos` | Quality of Service |
 | `hint` | `--hint` | `threads_per_core` | Any value `sbatch` takes; through `slurmrestd`, only `"nomultithread"` |
 | `time` | `--time` | `time_limit` | Wall time limit |
+| `exclusive` | `--exclusive` | `shared` | `true` for a node of this job's own; `"user"`, `"mcs"` and `"topo"` share it the way `sbatch` spells them; `false` drops the option the configuration set. The REST field carries `"none"` for `true` and the value itself otherwise |
 
 `partition`, `account` and `qos` are also `[executor.slurm]` keys, and every
 option of the table can be set there through `extra_flags`. A rule overrides
 the configuration either way.
+
+An **exclusive** job has its nodes to itself: every core and every GPU on them
+is its own, whatever it asked for. Its memory is not — `sbatch` reserves the
+amount the job declares, and `--mem=0` is how a job asks for all the memory of
+the nodes it holds. The site charges the whole node, so `exclusive = true`
+belongs on the rule that needs it and not in `extra_flags`, where it would
+apply to every step of the workflow. A local run accepts the key and does
+nothing with it.
 
 A rule can therefore describe a workflow whose steps run on different hardware
 and are charged to different accounts:
@@ -878,8 +890,9 @@ which keeps a command from recording an end it cannot describe.
 
 A **time limit is a failure** unless the rule declares
 [`resume`](#resuming-after-the-time-limit), which has SLURM run the same job
-again from its last checkpoint. `retries` is not applied on SLURM: nothing
-submits a job again after an ordinary failure.
+again from its last checkpoint. A detached run does not apply `retries`:
+nothing is there to submit the job again after an ordinary failure. A mixed run
+does, because the scheduler submits each job itself.
 
 ### Failed node exclusion
 
@@ -1524,6 +1537,16 @@ input = ["data/features.parquet"]
 output = ["model/weights.pt"]
 resources = { cpu = 24, gres = "gpu:1", time = "4:00:00", constraint = "h100", account = "abc@h100", qos = "qos_gpu_h100-t3", hint = "nomultithread" }
 shell = "python train.py"
+
+# Several processes on one GPU, through CUDA MPS. IDRIS requires the node to be
+# reserved exclusively for it, next to the `mps` feature:
+# <http://www.idris.fr/docs/jean-zay/slurm/exec_batch_cuda_mps>. The whole node
+# is then charged, so only the rule that needs MPS asks for it.
+[rule.sweep]
+input = ["data/features.parquet"]
+output = ["sweep/scores.csv"]
+resources = { cpu = 24, gres = "gpu:1", time = "2:00:00", constraint = "h100&mps", account = "abc@h100", exclusive = true }
+shell = "python sweep.py"
 ```
 
 ```bash

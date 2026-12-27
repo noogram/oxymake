@@ -567,6 +567,53 @@ async fn output_visible_shortly_after_its_record_is_still_cached() {
     assert_eq!(jobs, serde_json::json!([]), "{stderr}");
 }
 
+/// The first rule changes its own input once it has read it, as anybody could
+/// while the task runs.
+const MOVING_INPUT: &str = r#"ox_version = "0.1"
+[rule.mid]
+input = ["in.txt"]
+output = ["mid.txt"]
+shell = "echo mid $(cat in.txt) > mid.txt && echo two > in.txt"
+[rule.final]
+input = ["mid.txt"]
+output = ["final.txt"]
+shell = "echo final $(cat mid.txt) > final.txt"
+"#;
+
+/// Ray is given every task at once, so no check comes before each. A task whose
+/// input changed since the submission is not cached under the new content; one
+/// that reads what another task of the run wrote is cached as before (#95).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_whose_input_changed_while_it_ran_is_not_cached() {
+    let project = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("Oxymakefile.toml"), MOVING_INPUT).unwrap();
+    std::fs::write(project.path().join("in.txt"), "one\n").unwrap();
+
+    let run = follow_run(
+        project.path(),
+        remote.path(),
+        &["final.txt"],
+        None,
+        "SUCCEEDED",
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("not caching job mid: input in.txt changed while it ran"),
+        "{stderr}"
+    );
+    assert_eq!(
+        remote_blobs(remote.path()),
+        BTreeSet::from([b"final mid one\n".to_vec()]),
+        "{stderr}"
+    );
+    let jobs = planned_jobs(project.path(), "final.txt");
+    assert_eq!(jobs[0]["job_id"], "mid", "{jobs}\n{stderr}");
+    assert_eq!(jobs[0]["reason"], "no cache entry", "{jobs}\n{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_that_never_appears_is_named_in_a_warning_and_not_cached() {
     let project = tempfile::tempdir().unwrap();

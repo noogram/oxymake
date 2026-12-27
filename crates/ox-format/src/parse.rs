@@ -589,7 +589,10 @@ fn parse_workflow_inner(
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
             validate_resource_aliases(&values, &format!("resource_classes.{name}"), file_path)?;
-            resource_classes.insert(name.clone(), parse_resources(&values));
+            resource_classes.insert(
+                name.clone(),
+                parse_resources(&values, &format!("resource_classes.{name}"))?,
+            );
             resource_class_origins.insert(name.clone(), file_path.to_path_buf());
         }
     }
@@ -1189,7 +1192,7 @@ fn parse_rule(
     let inputs = parse_inputs(&raw.input);
     let outputs = parse_outputs(&raw.output)?;
     let execution = parse_execution(name, raw, file_path)?;
-    let resources = parse_resources(&raw.resources);
+    let resources = parse_resources(&raw.resources, &format!("rule.{name}.resources"))?;
     let environment = parse_environment(&raw.environment, &format!("[rule.{name}.environment]"))?;
     let env = parse_env_vars(
         &raw.env,
@@ -1695,18 +1698,59 @@ impl RawRule {
 // Resource parsing
 // ---------------------------------------------------------------------------
 
-fn parse_resources(raw: &BTreeMap<String, toml::Value>) -> BTreeMap<String, ResourceValue> {
+/// The resource key that asks SLURM for a node of the rule's own.
+pub(crate) const EXCLUSIVE: &str = "exclusive";
+
+/// How `exclusive` may be shared, beside `true` and `false`: with another job
+/// of the same user, of the same MCS label, or of the same place in the
+/// topology, as `sbatch` spells them.
+const EXCLUSIVE_WORDS: [&str; 3] = ["user", "mcs", "topo"];
+
+/// Read the rule's or the class's `resources` table.
+///
+/// `exclusive` is the one key that takes a boolean, and the only other values
+/// it takes are [`EXCLUSIVE_WORDS`]. Any other, a number included, stops the
+/// command by name: the format used to accept `exclusive = 1`, which the SLURM
+/// backend then reported as a resource it does not use and dropped (#89). What
+/// a `{config.X}` stands for is not known yet: the backend reads it.
+///
+/// # Errors
+///
+/// [`ParseError::InvalidField`] for a value `exclusive` does not take.
+fn parse_resources(
+    raw: &BTreeMap<String, toml::Value>,
+    context: &str,
+) -> Result<BTreeMap<String, ResourceValue>, ParseError> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
+        if k == EXCLUSIVE {
+            let accepted = match v {
+                toml::Value::Boolean(_) => true,
+                toml::Value::String(word) => {
+                    EXCLUSIVE_WORDS.contains(&word.as_str()) || word.contains("{config.")
+                }
+                _ => false,
+            };
+            if !accepted {
+                return Err(ParseError::InvalidField {
+                    field: format!("{context}.{EXCLUSIVE}"),
+                    reason: format!(
+                        "invalid value {v}; expected true, false, or one of: {}",
+                        EXCLUSIVE_WORDS.join(", ")
+                    ),
+                });
+            }
+        }
         let rv = match v {
             toml::Value::Integer(i) => ResourceValue::Int(*i),
             toml::Value::Float(f) => ResourceValue::Float((*f).into()),
             toml::Value::String(s) => ResourceValue::Str(s.clone()),
+            // A boolean becomes its word, which the SLURM backend reads back.
             _ => ResourceValue::Str(v.to_string()),
         };
         out.insert(k.clone(), rv);
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2878,6 +2922,101 @@ message = "Review the build before deploying"
         assert_eq!(wf.gates[0].name, "review");
         assert_eq!(wf.gates[0].after, vec!["build"]);
         assert_eq!(wf.gates[0].before, vec!["deploy"]);
+    }
+
+    /// `exclusive` is the one resource key that takes a boolean, in a rule and
+    /// in a resource class, under either schema. The words `sbatch` takes come
+    /// through as themselves, and anything else — a number included — stops the
+    /// command by name (#89).
+    #[test]
+    fn a_rule_asks_for_a_node_of_its_own() {
+        let body = |value: &str| {
+            format!(
+                r#"
+format_version = "2"
+ox_version = ">=0.7.0"
+
+[rule.heavy]
+input = ["a.txt"]
+output = ["b.txt"]
+resources = {{ exclusive = {value} }}
+shell = "process {{input}} > {{output}}"
+"#
+            )
+        };
+        for (value, expected) in [
+            ("true", "true"),
+            ("false", "false"),
+            ("\"user\"", "user"),
+            ("\"mcs\"", "mcs"),
+            ("\"topo\"", "topo"),
+            ("\"{config.sharing}\"", "{config.sharing}"),
+        ] {
+            let wf = parse_workflow(&body(value), Path::new("test.toml"))
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(
+                wf.rules[0].resources.get("exclusive"),
+                Some(&ResourceValue::Str(expected.into())),
+                "{value}"
+            );
+        }
+
+        // A number is the value the format used to accept and the SLURM
+        // backend then dropped with a warning.
+        for value in ["1", "0", "\"yes\"", "\"NO\"", "[]"] {
+            let error = parse_workflow(&body(value), Path::new("test.toml"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("exclusive"), "{value}: {error}");
+        }
+
+        // A resource class can hold it too, and the rule that uses the class
+        // asks for the same thing.
+        let toml = r#"
+format_version = "2"
+ox_version = ">=0.7.0"
+
+[resource_classes.whole_node]
+cpu = 24
+exclusive = true
+
+[rule.heavy]
+input = ["a.txt"]
+output = ["b.txt"]
+resource_class = "whole_node"
+shell = "process {input} > {output}"
+"#;
+        let wf = parse_workflow(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(
+            wf.rules[0].resources.get("exclusive"),
+            Some(&ResourceValue::Str("true".into()))
+        );
+        let bad = toml.replace("exclusive = true", "exclusive = 2");
+        let error = parse_workflow(&bad, Path::new("test.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("resource_classes.whole_node.exclusive"),
+            "{error}"
+        );
+
+        // Schema 1 never reaches the structural check, and is held to the same
+        // values by the rule's own parsing.
+        let legacy = body("true").replace("format_version = \"2\"", "format_version = \"1\"");
+        assert!(parse_workflow(&legacy, Path::new("test.toml")).is_ok());
+        let legacy = body("3").replace("format_version = \"2\"", "format_version = \"1\"");
+        let error = parse_workflow(&legacy, Path::new("test.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rule.heavy.resources.exclusive"), "{error}");
+
+        // Every other key still refuses a boolean.
+        let other = body("true").replace("exclusive =", "cpu =");
+        let error = parse_workflow(&other, Path::new("test.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid resource value"), "{error}");
+        assert!(error.contains("rule.heavy.resources.cpu"), "{error}");
     }
 
     #[test]

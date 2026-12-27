@@ -97,26 +97,52 @@ shell = "python process.py {input} {output}"
 
 ### Rule Fields
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `input` | Array of strings | No | Input file patterns with `{wildcards}` |
-| `output` | Array of strings or descriptors | Yes | Output file patterns with `{wildcards}`; descriptors configure individual outputs |
-| `shell` | String | One of shell/run/script/call | Opaque shell command |
-| `run` | String | One of shell/run/script/call | Inline script (with `lang`) |
-| `script` | String | One of shell/run/script/call | Path to script file |
-| `call` | String | One of shell/run/script/call | Python function reference |
-| `lang` | String | With `run`/`script` | Language: `python`, `r`, `julia` |
-| `tags` | Table of string → string | No | Key/value labels for grouping and event filtering, e.g. `tags = { stage = "align", speed = "slow" }`. An array of strings is **not** accepted. |
-| `resources` | Table | No | Resource requirements; see [Resources](#resources) below for what each executor actually does with them |
-| `resource_class` | String | No | Schema 2 only: name of a root-level resource class whose values this rule inherits before applying its `resources` overrides |
-| `env` | Table of string → string | No | Environment variables for the command. Merged over the workflow-level `[env]` table, with the rule winning per key. |
-| `environment` | Table | No | The software environment backend (`uv`, conda, Docker, Nix, or Apptainer); see the environment backend section. |
-| `when` | String | No | Conditional guard expression |
-| `priority` | Non-negative integer (u32) | No | Default `0`; higher values win rule ambiguity resolution and take precedence among ready jobs in the local scheduler and Ray DAG submission. Dependencies always come first. |
-| `params` | Table | No | Rule-specific parameters |
-| `clean_outputs` | String | No | `always` (default), `on-failure`, `never`; see Output cleanup below |
-| `cache_platform` | String | No | `exact` (default), `any`; see Cross-platform cache reuse below |
-| `resume` | Table | No | `{ attempts = 10, notice = "5m" }`: how many executions a job may use on SLURM, and how long before its time limit the command is told; see [Resuming after a time limit](#resuming-after-a-time-limit) |
+<!-- rule-fields-table-start -->
+| Field | Type | Required | Applied by | Description |
+|-------|------|----------|------------|-------------|
+| `input` | Array of strings | No | every route | Input file patterns with `{wildcards}` |
+| `output` | Array of strings or descriptors | Yes | every route | Output file patterns with `{wildcards}`; descriptors configure individual outputs |
+| `shell` | String | One of shell/run/script/call | every route | Opaque shell command |
+| `run` | String | One of shell/run/script/call | every route | Inline script (with `lang`) |
+| `script` | String | One of shell/run/script/call | every route | Path to script file; the file's content is a cache dimension |
+| `call` | String | One of shell/run/script/call | local, Ray | Python function reference, `package.module:function`, called in a Python process that can pass outputs in memory. A SLURM job cannot run it: write the rule with `script` or `run` there |
+| `lang` | String | With `run`/`script` | every route | The program that runs the code: `python`, `python3.12`, `Rscript`, `julia` — the name is used as it stands |
+| `tags` | Table of string → string | No | no executor | Key/value labels for grouping and event filtering, e.g. `tags = { stage = "align", speed = "slow" }`. An array of strings is **not** accepted. |
+| `description` | String | No | no executor | Free text about the rule, for whoever reads the file. No command prints it |
+| `resources` | Table | No | local with `--resource-budget`, SLURM detached, SLURM mixed, Ray | Resource requirements; see [Resources](#resources) below for what each executor actually does with them |
+| `resource_class` | String | No | as `resources` | Schema 2 only: name of a root-level resource class whose values this rule inherits before applying its `resources` overrides |
+| `env` | Table of string → string | No | every route | Environment variables for the command. Merged over the workflow-level `[env]` table, with the rule winning per key. |
+| `environment` | Table | No | every route | The software environment backend (`uv`, conda, Docker, Nix, or Apptainer); see the environment backend section. A SLURM job refuses `docker` — a compute node has no daemon — and asks for `apptainer` instead |
+| `shell_executable` | String | No | every route | The shell the command is written for, `/bin/bash` by default. A SLURM job runs the command as `<shell> -c <command>`, with the options and the SIGTERM trap the job script would have given it |
+| `when` | String | No | every route | Conditional guard expression, read when the graph is planned |
+| `expand` | String | No | every route | `product` (default) or `zip`: how several wildcard lists are combined, read when the graph is planned |
+| `wildcard_constraints` | Table of string → string | No | every route | Regular expression per wildcard, read when the graph is planned |
+| `params` | Table | No | every route | Rule-specific parameters, reachable in the command as `{params.<name>}` |
+| `param_files` | Array of strings | No | every route | Files whose content is a cache dimension of the rule, without being inputs of the graph |
+| `priority` | Non-negative integer (u32) | No | local, Ray | Default `0`; higher values win rule ambiguity resolution on every route, and take precedence among ready jobs in the local scheduler and in Ray DAG submission. Dependencies always come first. A detached SLURM submission sends the whole graph at once and leaves the order to SLURM |
+| `timeout` | Duration string | No | local, SLURM detached, SLURM mixed, Ray | `"30s"`, `"10m"`, `"2h"`. Locally and on Ray the command is stopped when it runs out. On SLURM it only gives the job its time limit when `resources = { time = … }` does not: a tenth longer than the timeout, in whole minutes |
+| `retries` | Non-negative integer (u32) | No | local, SLURM mixed, Ray | `retries = N` allows N executions after the first. A **detached** SLURM run does not apply it: nothing is there to submit the job again, and `ox run` says so. For work that runs out of its time limit, declare `resume` instead |
+| `error_strategy` | String or table | No | local, SLURM mixed, Ray | `"terminate"` (default), `"ignore"`, `"finish"`, or `{ retry = N, backoff = "exponential" }` — `retry = N` means what `retries = N` means. Ray applies the retries and not `"ignore"` or `"finish"`; a detached SLURM run applies none of it |
+| `resume` | Table | No | SLURM detached, SLURM mixed | `{ attempts = 10, notice = "5m" }`: how many executions a job may use on SLURM, and how long before its time limit the command is told; see [Resuming after a time limit](#resuming-after-a-time-limit) |
+| `benchmark` | String | No | local, SLURM mixed | Path of a TSV file with the job's wall time, CPU time and peak memory; see [Benchmark output](#benchmark-output). A detached SLURM run does not write it, and neither does Ray; both say so before submitting |
+| `log` | Table | No | no executor | `{ stdout = "…", stderr = "…" }`. `{log}` in a command is the `stdout` path, and `log` in a Python `run` block holds both. **OxyMake writes nothing there** — the command redirects its own output |
+| `clean_outputs` | String | No | local, Ray | `always` (default), `on-failure`, `never`; see Output cleanup below. A SLURM job leaves its outputs where they are |
+| `cache_platform` | String | No | no executor | `exact` (default), `any`; read by the cache, see Cross-platform cache reuse below |
+| `reproducibility` | String | No | no executor | `deterministic`, `seed_deterministic`, `approximate`, `non_reproducible`: what the cache records about the result, not how the job runs |
+| `executor` | String | No | every route | `"local"` is the one value the format accepts: it pins the rule to the host running `ox`, whatever `ox run --executor` says, and makes a SLURM run **mixed**. Choosing a backend is a property of the run, not of a rule; see [Executor override](#executor-override) |
+| `source_line` | Non-negative integer | No | no executor | The line of the file a rule was translated from, written by `ox translate` and reported in diagnostics |
+<!-- rule-fields-table-end -->
+
+Every key the format accepts for a rule is in that table, and a test compares
+the two lists in both directions, so a new key cannot be forgotten.
+
+**Retries and the delay between two attempts.** `retries = N` and
+`error_strategy = { retry = N }` are the same thing: N executions after the
+first one, so N + 1 in all, and `retries = 0` runs the command once. The local
+scheduler waits between two attempts — 1 s, then 2 s, 4 s, 8 s with the default
+`backoff = "exponential"`; `"linear"` waits 1 s, 2 s, 3 s and `"constant"`
+waits 1 s each time. Ray starts the next attempt at once. The `attempts` of
+`resume` count executions, the first one included.
 
 `environment` selects a software backend; `env` declares environment
 variables. The names are intentionally distinct and have no third alias.

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`retries = N` now allows N executions after the first one, and not N in
+  all.** A rule that keeps failing runs once more than before: `retries = 3`
+  gives four executions where it gave three, and the last message says
+  `(failed after 4 attempts)` where it said `exhausted 3 retries`. `retries = 0`
+  still runs the command once, and `error_strategy = { retry = N }` means what
+  `retries = N` means. Snakemake's `retries` counts the same way.
+  `resume = { attempts = N }` is unchanged: it counts executions, and its name
+  says so (#90).
+- **Results a SLURM run recorded for a rule with a `shell_executable` of its own
+  were computed by `bash`.** Outside a `uv`, `nix` or `apptainer` environment the
+  declared shell was dropped from the job script, so a command written for `zsh`
+  either failed or — worse — succeeded under `bash` and entered the cache as the
+  rule's result. The cache key names the shell and has deliberately not changed:
+  those entries are still found up to date. Recompute them with
+  `ox run --forcerun <rule>` (#88).
 - **A Ray run now enters the environment the rule declares, runs its command
   with the rule's shell (`/bin/bash` by default), and takes `lang` as the
   program to run.** A `script`, `run` or `call` rule's `lang` used to be
@@ -31,12 +46,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`resources = { exclusive = true }` gives a rule a node of its own.**
+  `--exclusive` could only be set for the whole workflow, through
+  `[executor.slurm] extra_flags`, where it charged a whole node to every small
+  step as well. `"user"`, `"mcs"` and `"topo"` are the other values `sbatch`
+  takes, and `false` drops the option the configuration set. The option reaches
+  `slurmrestd` as well, as the `shared` field of the request. An exclusive job
+  has every core and every GPU of its nodes, but only the memory it asked for. A
+  local run accepts the key and does nothing with it. Jean Zay requires the
+  option for CUDA MPS, next to the `mps` feature: the guide's IDRIS section has
+  an example (#89).
 - **`ox plan --set` and `ox plan --profile`**, with the meaning they have for
   `ox run`: the jobs of a run with other settings, and the worst case of its
   SLURM hours, can be read before it is submitted (#96).
 
 ### Fixed
 
+- **A rule's `shell_executable` runs the command on SLURM.** The job script now
+  runs it as `<shell> -c <command>`, with the shell options and the SIGTERM trap
+  it would otherwise have had from the script itself, so a stopped or a resumed
+  job behaves as it does under `bash`. A rule that declares no shell keeps its
+  job script byte for byte (#88).
+- **A result is cached under the inputs it was computed from.** `ox run` hashed
+  a job's inputs when it decided whether the job had to run and kept those
+  hashes for the whole run. A job can start long after that decision — waiting
+  for a slot, or in SLURM's queue — and an input that changed in between was
+  computed with its new content and recorded under the old one; when the old
+  content came back the next run called the job `cached` and kept the wrong
+  output. A memoized input hash now counts only while the file still has the
+  size and the modification time it was hashed with, and a job whose inputs
+  changed between its last check and its end is **not** recorded: a warning
+  names the job and the input, and the next run computes it again. The same
+  holds from the submission on for a job of `--executor ray --follow`, and from
+  the job's own start for one that a mixed run takes over from SLURM. An input
+  that was only touched has the same content, so it costs nothing (#95).
+- **`ox run` no longer says that a SLURM run ignores `retries`.** A **mixed**
+  run — one with a rule that declares `executor = "local"` — is driven by the
+  scheduler, which submits a failed job again and writes its `benchmark`; only a
+  detached run applies neither. The warning is printed for a detached run alone,
+  it now names `benchmark` too, and the guide says which run applies what
+  (#88, #90).
+- **The reference lists every key a rule accepts.** The table of rule fields
+  held 18 of the 31, and said nothing about `description`, `error_strategy`,
+  `expand`, `log`, `param_files`, `retries`, `shell_executable`, `source_line`
+  or `timeout`. Each key now has a row saying which executors apply it, `retries`
+  and `error_strategy` are documented with the delay between two attempts, and a
+  test compares the table with the keys the format accepts in both directions
+  (#91).
 - **`--set` and `--profile` reach the default targets and the resources.** The
   rules were resolved with these options, and the targets with the `[config]`
   of the file. `ox run --set work=other` stopped, because no rule made the old
@@ -70,8 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destroy it; a `timeout` sends SIGTERM to the command's process group and
   SIGKILL to what is left of it after the grace period, and fails the task
   naming the limit; `retries = N` becomes
-  Ray's own `max_retries` with `retry_exceptions=True`, for the same number of
-  executions the local scheduler gives. `apptainer` or `singularity` is chosen
+  Ray's own `max_retries = N` with `retry_exceptions=True`, for the same number
+  of executions the local scheduler gives. `apptainer` or `singularity` is chosen
   by what the *worker* has. What is still not applied — `benchmark`, and
   `error_strategy = "ignore"` or `"finish"` (on Ray a failed task fails the
   tasks that depend on it, the independent rest of the graph still runs, and

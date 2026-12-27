@@ -112,6 +112,11 @@ pub struct JobDescription {
     /// `--open-mode`, as a list of flag names: `["APPEND"]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_mode: Option<Vec<String>>,
+    /// How the job shares the nodes it is given, `--exclusive`: a list with
+    /// one flag of SLURM's `JOB_SHARED` — `"none"` for a node of its own,
+    /// `"user"`, `"mcs"` or `"topo"` (#89).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Vec<String>>,
     /// Who the notice before the time limit goes to: `["BATCH_JOB"]` for the
     /// batch shell alone, what `--signal=B:` asks for.
     #[serde(skip_serializing_if = "Option::is_none")]

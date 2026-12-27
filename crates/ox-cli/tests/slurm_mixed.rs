@@ -256,6 +256,73 @@ fn a_running_job_is_adopted_not_submitted_again() {
     assert_eq!(fake.sbatch_calls(), 1, "the job was submitted twice");
 }
 
+/// A run may look at a job it takes over long after the job read its inputs:
+/// with one slot, once the job before it has ended. What changed in between is
+/// not what the result was computed from, so the result is not cached (#95).
+#[test]
+fn a_job_taken_over_is_not_cached_under_an_input_that_changed_since_it_ran() {
+    let fake = mixed(
+        r#"[rule.a]
+output = ["a.txt"]
+priority = 1
+shell = "echo a > a.txt"
+[rule.b]
+input = ["b.in"]
+output = ["b.txt"]
+shell = "cat b.in > b.txt"
+[rule.tail]
+input = ["a.txt", "b.txt"]
+output = ["tail.txt"]
+executor = "local"
+shell = "cat a.txt b.txt > tail.txt"
+"#,
+    );
+    fake.write("b.in", "one\n");
+    killed_mixed_run(&fake, &["tail.txt", "-j", "2"], 2);
+    let jobs = fake.submissions();
+
+    let mut second = fake.spawn_env(
+        &["run", "tail.txt", "--executor", "slurm", "-j", "1", "-vv"],
+        "deux",
+        &SHORT_LEASE,
+    );
+    assert!(
+        fake.wait_for(|| fake.log("deux").contains(TAKEN_OVER)),
+        "the second run did not take 'a' over: {}",
+        fake.log("deux")
+    );
+    // 'b' runs to its end while the run still waits for 'a'.
+    fake.run_job(jobs["b"]);
+    fake.write("b.in", "two\n");
+    fake.run_job(jobs["a"]);
+    assert!(
+        ended(&mut second, "the second run").success(),
+        "{}",
+        fake.log("deux")
+    );
+    assert_eq!(fake.sbatch_calls(), 2, "a job was submitted twice");
+    assert_eq!(
+        std::fs::read_to_string(fake.at("b.txt")).unwrap(),
+        "one\n",
+        "the job did not read its input before it changed"
+    );
+    let said = fake.log("deux");
+    assert!(
+        said.contains("not caching job b: input b.in changed while it ran"),
+        "{said}"
+    );
+    assert!(!said.contains("not caching job a"), "{said}");
+
+    let plan = fake.output(&["plan", "tail.txt", "--json"]);
+    let planned: Vec<String> = json(&plan.stdout)["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["job_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(planned, ["b", "tail"], "{}", stderr(&plan));
+}
+
 /// The job ended while nobody watched: the next run settles it, caches what
 /// it computed and submits nothing — as after a detached run.
 #[test]
@@ -1405,7 +1472,7 @@ shell = "echo seed > seed.txt"
 [rule.a]
 input = ["seed.txt"]
 output = ["a.txt"]
-retries = 2
+retries = 1
 shell = "exit 3"
 "#,
     ));

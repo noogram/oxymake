@@ -395,9 +395,10 @@ async fn slurmrestd_says_extra_flags_it_cannot_send() {
         "a mapped extra flag is sent, not reported: {printed}"
     );
 
-    // `--exclusive` has no field: it reaches the script and nothing else.
+    // `--contiguous` has no field: it reaches the script and nothing else.
+    // (`--exclusive` had none either until #89 gave it the `shared` field.)
     let (_bodies, _dir, _staging, printed) =
-        rest_submissions("extra_flags = [\"--exclusive\"]\n").await;
+        rest_submissions("extra_flags = [\"--contiguous\"]\n").await;
     let said: Vec<&str> = printed
         .lines()
         .filter(|l| l.contains("extra_flags"))
@@ -407,7 +408,7 @@ async fn slurmrestd_says_extra_flags_it_cannot_send() {
         1,
         "one warning per run, naming the entry: {printed}"
     );
-    assert!(said[0].contains("--exclusive"), "{printed}");
+    assert!(said[0].contains("--contiguous"), "{printed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -475,6 +476,74 @@ fn a_resource_slurm_does_not_use_is_named_once_with_its_rule() {
         !printed.contains("cpu'") && !printed.contains("\"cpu\""),
         "a documented key draws no warning: {printed}"
     );
+}
+
+/// `exclusive` may come from `[config]`, as the other resources may, and a
+/// value it does not take stops the command by name (#89).
+#[test]
+fn exclusive_may_come_from_the_configuration() {
+    let fake = Fake::new(|staging| {
+        format!(
+            r#"ox_version = "0.1"
+[config]
+sharing = "user"
+[executor.slurm]
+staging_dir = {:?}
+[rule.whole]
+output = ["whole.txt"]
+resources = {{ exclusive = "{{config.sharing}}" }}
+shell = "echo whole > whole.txt"
+"#,
+            staging.to_str().unwrap()
+        )
+    });
+    let dry_run = |set: &[&str]| {
+        let command = ["run", "whole.txt", "--executor", "slurm", "--dry-run"];
+        fake.ox(&[&command[..], set].concat())
+    };
+    let printed = String::from_utf8_lossy(&dry_run(&[]).stdout).to_string();
+    assert!(printed.contains("--exclusive=user"), "{printed}");
+    let refused = dry_run(&["--set", "sharing=weekly"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains("weekly") && said.contains("whole"), "{said}");
+}
+
+/// A run whose local rules are all cached is not mixed: SLURM is given the
+/// whole graph and nothing retries. The dry run says so, as the run does (#90).
+#[test]
+fn a_dry_run_whose_local_rule_is_cached_says_nothing_retries() {
+    let fake = Fake::new(|staging| {
+        format!(
+            r#"ox_version = "0.1"
+[executor.slurm]
+staging_dir = {:?}
+[rule.prep]
+output = ["prep.txt"]
+executor = "local"
+shell = "echo prep > prep.txt"
+[rule.train]
+input = ["prep.txt"]
+output = ["train.txt"]
+retries = 2
+shell = "cp prep.txt train.txt"
+"#,
+            staging.to_str().unwrap()
+        )
+    });
+    let warned = |more: &[&str]| {
+        let command = ["run", "train.txt", "--executor", "slurm", "--dry-run"];
+        let out = fake.ox(&[&command[..], more].concat());
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).contains("rule 'train' asks for 2 retries")
+    };
+    assert!(
+        !warned(&[]),
+        "the scheduler retries the jobs of a mixed run"
+    );
+    assert!(fake.ox(&["run", "prep.txt"]).status.success());
+    assert!(warned(&[]), "nothing retries the jobs of a detached run");
+    assert!(!warned(&["--forcerun", "prep"]), "'prep' runs again here");
 }
 
 #[test]
