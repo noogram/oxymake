@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detached run applies neither. The warning is printed for a detached run alone,
   it now names `benchmark` too, and the guide says which run applies what
   (#88, #90).
+- **The reference lists every key a rule accepts.** The table of rule fields
+  held 18 of the 31, and said nothing about `description`, `error_strategy`,
+  `expand`, `log`, `param_files`, `retries`, `shell_executable`, `source_line`
+  or `timeout`. Each key now has a row saying which executors apply it, `retries`
+  and `error_strategy` are documented with the delay between two attempts, and a
+  test compares the table with the keys the format accepts in both directions
+  (#91).
 
 - **`--set` and `--profile` reach the default targets and the resources.** The
   rules were resolved with these options, and the targets with the `[config]`
