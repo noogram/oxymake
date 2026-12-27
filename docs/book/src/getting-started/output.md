@@ -27,7 +27,8 @@ Completed: N succeeded, N failed, N skipped, N cancelled (<elapsed>)
 - **succeeded** -- jobs that ran and produced their outputs
 - **failed** -- jobs whose command exited non-zero
 - **skipped** -- jobs whose outputs were already up to date (cache hits)
-- **cancelled** -- jobs that did not run because an upstream job failed
+- **cancelled** -- jobs that did not run, or did not finish, because an upstream
+  job failed, `ox cancel` named them, or a gate was rejected
 
 A run is successful (exit code `0`) when both `failed` and `cancelled` are `0`.
 

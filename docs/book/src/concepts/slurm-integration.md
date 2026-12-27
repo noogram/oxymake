@@ -167,6 +167,9 @@ not cancelled: run the same command again to submit the others, or
 'ox cancel --all'
 ```
 
+Ctrl+C during a submission does the same: the `sbatch` under way is left to
+answer, its job is recorded, the rest is not submitted, and `ox` exits `130`.
+
 
 ## What a job leaves in its directory
 
@@ -263,14 +266,21 @@ current job limit, and says what happens if `ox` dies.
 **If `ox` dies, its SLURM jobs stay.** Each of them is recorded in
 `.oxymake/state.db` as soon as `sbatch` has answered — its number, its log,
 and the definition a later run compares against — so `ox status` names them,
-`ox cancel`
-reaches them, and **the same command takes them over**: a job SLURM still has
-is waited for instead of submitted again, and one that ended meanwhile is
-settled and cached as after a detached run. The refusals of a second run are
+`ox cancel` reaches them, and **the same command takes them over**: a job SLURM
+still has is waited for instead of submitted again, and one that ended meanwhile
+is settled and cached as after a detached run. The refusals of a second run are
 the ones [listed above](#cases-worth-knowing) — a changed rule, an input
 changed after the job started, `--forcerun`, an upstream that has to run
 again — and the way out of each is the one the message gives. A rule that ran
 on the submitting host and had not finished is simply run again.
+
+**Ctrl+C cancels them.** Interrupting a mixed run is not leaving it: the jobs
+SLURM has are cancelled with `scancel`, the one `sbatch` is submitting as soon
+as it has a number, and those that were waiting to be submitted are not
+submitted. If SLURM does not answer, or if a second Ctrl+C ends `ox`
+before SLURM has confirmed the cancellations, the run says how many jobs `may
+still be with SLURM`. Their rows still name them, so `ox status` follows them
+and `ox cancel` tries again.
 
 **While an `ox` waits for a job, it alone writes that job's end.** It decides
 on retries, checks the outputs and fills the cache. `ox status` and another
@@ -288,11 +298,12 @@ takes the job over.
 **`ox cancel <job>` cancels a SLURM job by its number**, together with the
 jobs that depend on it, whether or not the `ox` that submitted it is still
 there. That `ox` gets no signal: its other jobs go on and it ends as a run
-with a cancelled job does, with exit code 1. A job of the same run that runs
-on the submitting host keeps the documented behaviour — `SIGTERM` to its `ox`.
-A cancellation is a decision, not a fault, so a cancelled job is **not** tried
-again whatever its `retries`; a time limit, a lost node and memory stay
-failures that `retries` applies to.
+with a cancelled job does, with exit code 1. A job it has not submitted yet is
+cancelled the same way, and is not submitted when its turn comes. A job of the
+same run that is running on the submitting host keeps the documented behaviour
+— `SIGTERM` to its `ox`. A cancellation is a decision, not a fault, so a
+cancelled job is **not** tried again whatever its `retries`; a time limit, a
+lost node, a preemption and memory stay failures that `retries` applies to.
 
 `--resource-budget` is allowed in a mixed SLURM run and applies only to jobs
 routed locally. For example, `--jobs 8 --resource-budget cpu=2` permits up to
@@ -845,6 +856,10 @@ stateDiagram-v2
         REVOKED
     }
 ```
+
+SLURM cancels a preempted job to give its node to another one, which decides
+nothing about the job: the next `ox run` submits it again, and a mixed run
+applies the rule's `retries` to it.
 
 The state decides before the exit code: SLURM reports `0:0` for many of the
 jobs it kills, so any terminal state other than `COMPLETED` is a failure
