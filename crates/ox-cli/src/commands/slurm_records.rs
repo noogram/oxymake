@@ -22,7 +22,7 @@ use ox_exec_slurm::job_trace::{JobTrace, TraceMismatch};
 use ox_exec_slurm::slurm_cli::SacctRecord;
 use ox_exec_slurm::{
     JobRecords, Recorded, SlurmConfig, SlurmError, SlurmExecutor, Submission, SubmissionContext,
-    SubmissionId, never_ran, status_parser, still_with_slurm,
+    SubmissionId, Turn, never_ran, status_parser, still_with_slurm,
 };
 use ox_state::db::{
     CancelledSubmission, JobUsage, RemoteJobSubmission, StateDb, SubmissionEnd, SubmissionOutcome,
@@ -45,6 +45,9 @@ pub(super) struct LiveJob {
     pub state: Option<String>,
     /// Whether a live session holds the row: that `ox` writes the end.
     pub awaited: bool,
+    /// The slurmrestd address it was submitted to, if any. Its number means
+    /// nothing anywhere else.
+    pub address: Option<String>,
     trace: Option<JobTrace>,
 }
 
@@ -79,6 +82,15 @@ impl LiveJob {
                 .state
                 .as_deref()
                 .is_some_and(status_parser::is_terminal)
+    }
+
+    /// Whether SLURM has completed this job, whose row does not say so yet:
+    /// there is nothing left of it to cancel. A failure is another matter, the
+    /// `ox` waiting for the job may be about to try it again.
+    pub(super) fn completed_at_slurm(&self) -> bool {
+        self.state.as_deref().is_some_and(|state| {
+            status_parser::slurm_state_to_job_status(state) == JobStatus::Completed
+        })
     }
 }
 
@@ -396,6 +408,7 @@ async fn observe(
                     started_at: record.started_at,
                     state: Some(record.state),
                     awaited,
+                    address: submission.address.clone(),
                     trace,
                 };
                 live.insert(submission.job_id, job);
@@ -412,6 +425,7 @@ async fn observe(
                         started_at: None,
                         state: None,
                         awaited,
+                        address: submission.address.clone(),
                         trace,
                     },
                 );
@@ -593,6 +607,45 @@ impl Reconciled {
     }
 }
 
+/// Refuse a run that would give its jobs to SLURM at `address` while SLURM
+/// has some of them at another. The number of a job is the one that SLURM gave
+/// it: at the other address it names nothing, or the job of someone else, which
+/// this run would wait for and `ox cancel` would cancel.
+pub(super) fn refuse_other_address(
+    live: &HashMap<JobId, LiveJob>,
+    address: Option<&str>,
+) -> Result<()> {
+    let elsewhere = |job: &LiveJob| match (job.address.as_deref(), address) {
+        (Some(theirs), Some(ours)) => !same_address(theirs, ours),
+        (theirs, ours) => theirs != ours,
+    };
+    let mut jobs: Vec<(&str, Option<&str>)> = live
+        .iter()
+        .filter(|(_, job)| elsewhere(job))
+        .map(|(id, job)| (id.as_str(), job.address.as_deref()))
+        .collect();
+    jobs.sort_unstable();
+    let Some(&(_, theirs)) = jobs.first() else {
+        return Ok(());
+    };
+    let named = |address: Option<&str>| match address {
+        Some(address) => format!("slurmrestd at {address}"),
+        None => "sbatch".into(),
+    };
+    bail!(
+        "nothing was submitted: {} job(s) of this run are still with SLURM ({}), submitted through \
+         {}, and this run would use {}. Submit the same way as before, wait for them to end, or \
+         cancel them with 'ox cancel'",
+        jobs.len(),
+        jobs.iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+            .join(", "),
+        named(theirs),
+        named(address)
+    );
+}
+
 /// Bring state.db up to date with SLURM, and return the jobs it still has by
 /// OxyMake job ID. An error means that SLURM could not be read: nothing is
 /// known of the jobs state.db has as submitted.
@@ -635,13 +688,14 @@ pub(super) fn reconcile(db: &StateDb, file: impl FnOnce() -> FileToken) -> Resul
             anyhow::Ok(())
         })?;
     }
-    close_runs(db)?;
+    close_runs(db, None)?;
     Ok(reconciled)
 }
 
 /// Close the runs whose jobs have all ended, and end their event logs.
-pub(super) fn close_runs(db: &StateDb) -> Result<()> {
-    for run in db.close_finished_submissions("slurm")? {
+/// `session` is that of the calling run, which none of them is.
+pub(super) fn close_runs(db: &StateDb, session: Option<&str>) -> Result<()> {
+    for run in db.close_finished_submissions("slurm", session)? {
         super::ray_records::append_to_event_log(
             Path::new(EVENTS_DIR),
             &run.run_id,
@@ -1113,9 +1167,15 @@ impl JobRecords for Records {
             .map_err(|e| format!("{e:#}"))
     }
 
-    fn cancelled(&self, job: &JobId) -> Result<bool, String> {
-        let status = self.with(|db| db.job_status(job.as_str()))?;
-        Ok(status.as_deref() == Some("cancelled"))
+    fn turn(&self, job: &JobId) -> Result<Turn, String> {
+        let Some((status, holder)) = self.with(|db| db.job_holder(job.as_str()))? else {
+            return Err(format!("state.db has no row to record job '{job}' in"));
+        };
+        Ok(match &self.session {
+            _ if status == "cancelled" => Turn::Cancelled,
+            Some(session) if holder.as_ref() != Some(session) => Turn::Taken,
+            _ => Turn::Ours,
+        })
     }
 
     fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String> {
@@ -1154,7 +1214,7 @@ impl JobRecords for Records {
                 )
             })
             .collect();
-        self.with(|db| db.record_submissions(&rows))
+        self.with(|db| db.record_submissions(&rows, self.session.as_deref()))
     }
 
     fn relocate(&self, job: &JobId, log_path: &Path) -> Result<(), String> {
@@ -1244,8 +1304,8 @@ impl JobRecords for Counted {
         self.inner.lock()
     }
 
-    fn cancelled(&self, job: &JobId) -> Result<bool, String> {
-        self.inner.cancelled(job)
+    fn turn(&self, job: &JobId) -> Result<Turn, String> {
+        self.inner.turn(job)
     }
 
     fn recorded(&self, job: &JobId) -> Result<Option<Recorded>, String> {

@@ -57,9 +57,14 @@
 //! names the session again once SLURM has said that the job ended. Two things
 //! follow while it says `slurm`. The `ox` that made the claim is not the
 //! process of the job, and is running others: `ox cancel` sends it no signal.
-//! And once the row holds a submission ID, the session may not write its end,
+//! And once the row holds a submission ID, no session may write its end,
 //! whatever stops the run: SLURM may still have the job, and the row is the
 //! only way back to it. The next command reads that end from SLURM (#85).
+//!
+//! That outlives the session. A reclaimed row still says `slurm`, and so does
+//! that of a job submitted by a run that waits for nothing, which no session
+//! claims: the run that finds such a row has not submitted the job, and must
+//! neither call it cancelled when it stops nor take a cache hit for its end.
 //!
 //! # Fresh runs and old rows
 //!
@@ -115,7 +120,7 @@ pub(crate) const HELD_BY_CANCEL: &str = "ox cancel";
 /// `jobs.locked_by` of a claimed job that SLURM, not this host, will run.
 pub(crate) const BOUND_FOR_SLURM: &str = "slurm";
 
-/// The rows whose job SLURM may still have: claimed for it, and numbered.
+/// The rows whose job SLURM may still have: numbered, and not ended since.
 pub(crate) const WITH_SLURM: &str = "(locked_by IS 'slurm' AND executor_submission_id IS NOT NULL)";
 
 /// Heartbeat period for a session holding claims under `lease_secs`: a third
@@ -284,7 +289,12 @@ impl StateDb {
         }
         if row.session_id.as_deref() == Some(session_id) {
             match row.status.as_str() {
-                "running" => return Ok(ClaimOutcome::Won),
+                "running" => {
+                    if locked_by == BOUND_FOR_SLURM {
+                        self.next_attempt_of_ended_job(job_id, session_id)?;
+                    }
+                    return Ok(ClaimOutcome::Won);
+                }
                 "failed" => {
                     // Retry of our own failed attempt (ErrorStrategy::Retry),
                     // which has a submission of its own to come.
@@ -317,6 +327,19 @@ impl StateDb {
             .and_then(|r| r.session_id)
             .or(row.session_id);
         Ok(ClaimOutcome::Lost { owner })
+    }
+
+    /// Start the next attempt of a job of this session that SLURM has ended,
+    /// when the failure of the last one is not in the row yet: failures are
+    /// written on their own time, and may come after the retry. The row then
+    /// waits for a number again, which no late failure takes from it.
+    fn next_attempt_of_ended_job(&self, job_id: &str, session_id: &str) -> Result<(), StateError> {
+        self.conn().execute(
+            "UPDATE jobs SET started_at = ?1, locked_by = ?2, executor_submission_id = NULL
+             WHERE id = ?3 AND session_id = ?4 AND status = 'running' AND locked_by = ?4",
+            rusqlite::params![unix_now(), BOUND_FOR_SLURM, job_id, session_id],
+        )?;
+        Ok(())
     }
 
     /// A `completed` row is *history* for `session_id` — a verdict of an
@@ -1089,7 +1112,7 @@ mod tests {
         // Not submitted yet: the session may end it like any job of its own.
         claim();
         assert_eq!(db.running_job_ids_for_session(&session).unwrap(), ids);
-        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 0);
+        assert_eq!(db.jobs_with_slurm(&session, "run").unwrap(), 0);
 
         db.record_submission("j", "41", "/runs/j/slurm-41.log")
             .unwrap();
@@ -1101,7 +1124,7 @@ mod tests {
         assert!(!db.fail_job("j", &session, 1).unwrap());
         assert!(!db.complete_job("j", &session, 0, "").unwrap());
         assert!(db.running_job_ids_for_session(&session).unwrap().is_empty());
-        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 1);
+        assert_eq!(db.jobs_with_slurm(&session, "run").unwrap(), 1);
         assert_eq!(status(), "running");
 
         // SLURM ended it: whether that is a failure is the session's to say.
@@ -1115,7 +1138,7 @@ mod tests {
         assert_eq!(db.open_submission("j").unwrap(), None);
         db.record_submission("j", "42", "/runs/j/slurm-42.log")
             .unwrap();
-        assert_eq!(db.jobs_with_slurm(&session).unwrap(), 1);
+        assert_eq!(db.jobs_with_slurm(&session, "run").unwrap(), 1);
         assert!(db.end_submission("j", "42", &session, true).unwrap());
         assert_eq!(status(), "cancelled");
     }
@@ -1134,11 +1157,50 @@ mod tests {
         let ids = ["j".to_string()];
         assert_eq!(db.cancel_job_ids_for_session(&ids, &session).unwrap(), ids);
 
-        db.record_submissions(&[("j".into(), "41".into(), "/runs/j/slurm-41.log".into())])
+        let submission = ("j".into(), "41".into(), "/runs/j/slurm-41.log".into());
+        db.record_submissions(&[submission], Some(&session))
             .unwrap();
         assert_eq!(db.job_status("j").unwrap().as_deref(), Some("running"));
         assert!(db.end_submission("j", "41", &session, true).unwrap());
         assert_eq!(db.job_status("j").unwrap().as_deref(), Some("cancelled"));
+    }
+
+    /// The failure of an attempt is written on its own time: after the retry
+    /// was claimed, or even once SLURM has numbered it. Neither ends the retry.
+    #[test]
+    fn a_failure_written_late_does_not_end_the_next_attempt() {
+        let (tmp, db) = db_with_job("j");
+        let session = db.create_session(1, "h", None).unwrap();
+        let claimer =
+            StateJobClaimer::new(StateDb::open(tmp.path()).unwrap(), session.clone(), LEASE)
+                .with_slurm_jobs(HashSet::from([JobId::from("j")]));
+        let claim = || assert_eq!(claimer.claim_sync(&JobId::from("j")), ClaimOutcome::Won);
+        let record = |number: &str| {
+            let log = format!("/runs/j/slurm-{number}.log");
+            db.record_submissions(&[("j".into(), number.into(), log)], Some(&session))
+                .unwrap();
+        };
+        let end = |number: &str| assert!(db.end_submission("j", number, &session, false).unwrap());
+
+        claim();
+        record("41");
+        end("41");
+        claim();
+        assert_eq!(db.open_submission("j").unwrap(), None);
+        assert!(db.fail_job("j", &session, 1).unwrap());
+        record("42");
+        assert_eq!(db.job_status("j").unwrap().as_deref(), Some("running"));
+        end("42");
+
+        claim();
+        record("43");
+        assert!(!db.fail_job("j", &session, 1).unwrap());
+        assert_eq!(db.job_status("j").unwrap().as_deref(), Some("running"));
+        assert_eq!(
+            db.open_submission("j").unwrap().unwrap().0,
+            "43",
+            "the number of the attempt SLURM has"
+        );
     }
 
     /// A completed job that has to run again leaves its SLURM number behind,

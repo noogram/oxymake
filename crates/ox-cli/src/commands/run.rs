@@ -845,6 +845,9 @@ fn job_cache_key(job: &ConcreteJob, store: Option<&mut CacheStore>) -> Option<Co
 struct SchedulerCache {
     store: Mutex<CacheStore>,
     remote: Option<Arc<RemoteSession>>,
+    /// Jobs SLURM had when the run started. It is about to write their outputs
+    /// again, whatever the cache holds of them, so the run waits for them.
+    with_slurm: HashSet<JobId>,
     /// What each job was keyed on, collected as the cache layer computes
     /// it, so the run can write it into the audit trail afterwards (#12).
     /// Keyed by `JobId`; a job the cache layer never keyed is absent.
@@ -883,10 +886,15 @@ pub(super) fn job_provenance(
 }
 
 impl SchedulerCache {
-    fn new(store: CacheStore, remote: Option<Arc<RemoteSession>>) -> Self {
+    fn new(
+        store: CacheStore,
+        remote: Option<Arc<RemoteSession>>,
+        with_slurm: HashSet<JobId>,
+    ) -> Self {
         Self {
             store: Mutex::new(store),
             remote,
+            with_slurm,
             provenance: Mutex::new(HashMap::new()),
         }
     }
@@ -1090,6 +1098,9 @@ impl CacheCheck for SchedulerCache {
             let output_paths = output_file_paths(job);
             if output_paths.is_empty() {
                 return Err(RunReason::NotCacheable);
+            }
+            if self.with_slurm.contains(&job.id) {
+                return Err(RunReason::CacheMiss);
             }
             let output_refs: Vec<&Path> = output_paths.iter().map(|p| p.as_path()).collect();
 
@@ -2428,10 +2439,19 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
     let slurm_dag = args.executor == "slurm" && !mixed_slurm;
     let remote_dag = args.executor == "ray" || slurm_dag;
     // A SLURM run takes over what an earlier one left, mixed or not: the
-    // refusals of `keep_live_jobs` above are what guard it. A run with
-    // another executor cannot reach those jobs at all, and still refuses.
-    if args.executor != "slurm" && !live.is_empty() {
-        let mut ids: Vec<&str> = live.keys().map(|id| id.as_str()).collect();
+    // refusals of `keep_live_jobs` above are what guard it. A job that this
+    // run has for its own host cannot be taken over, and still refuses:
+    // another executor was asked for, or the job's rule is `local` by now.
+    let mut ids: Vec<&str> = live
+        .keys()
+        .filter(|id| {
+            let job = job_graph.get_job(id);
+            args.executor != "slurm"
+                || job.is_some_and(|job| job.executor.as_deref() == Some("local"))
+        })
+        .map(|id| id.as_str())
+        .collect();
+    if !ids.is_empty() {
         ids.sort_unstable();
         bail!(
             "{} job(s) of this run are still with SLURM: {}. Wait for them to end ('ox status') or cancel them ('ox cancel <job>')",
@@ -2439,6 +2459,11 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             ids.join(", ")
         );
     }
+    let slurm_address = args
+        .slurm_api
+        .as_deref()
+        .or_else(|| slurm_toml.and_then(|s| s.api_url.as_deref()));
+    slurm_records::refuse_other_address(&live, slurm_address)?;
     let slurm_staging = (args.executor == "slurm")
         .then(|| {
             let configured = slurm_toml.and_then(|s| s.staging_dir.as_deref());
@@ -2625,11 +2650,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // and stay invisible to `ox status`, `ox cancel` and the next run
         // (#85).
         if slurm_dag || mixed_slurm {
-            let address = args
-                .slurm_api
-                .as_deref()
-                .or_else(|| slurm_toml.and_then(|s| s.api_url.as_deref()));
-            db.record_dag_submission(&run_id, "slurm", address, to_run)
+            db.record_dag_submission(&run_id, "slurm", slurm_address, to_run)
                 .context("nothing was submitted: could not record the run in state.db")?;
         }
 
@@ -2650,7 +2671,11 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                     })
             })
             .collect();
-        let _ = db.register_jobs(&records);
+        let registered = db.register_jobs(&records);
+        if slurm_dag || mixed_slurm {
+            // The number of each job goes in its row.
+            registered.context("nothing was submitted: could not record the jobs in state.db")?;
+        }
 
         // Rows left behind by sessions that are no longer live (yesterday's
         // run, a crashed peer) are reset so this run re-evaluates them;
@@ -2664,10 +2689,12 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 .map(|id| id.to_string())
                 .collect();
             if remote_dag {
-                db.reset_rows_for_submission(&to_run, lease_secs)
+                db.reset_rows_for_submission(&to_run, lease_secs)?;
             } else {
-                db.forget_submissions(&to_run, lease_secs)
+                db.forget_submissions(&to_run, lease_secs)?;
             }
+            let live: Vec<String> = live.keys().map(JobId::to_string).collect();
+            db.mark_with_slurm(&live)
         });
         if let Err(e) = reset {
             eprintln!("warning: could not reset stale job rows in state.db: {e}");
@@ -2743,9 +2770,10 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
     // Build the cache checker for the scheduler (dynamic cache checking).
     // Keep a typed reference for saving the manifest after the run.
-    let scheduler_cache_impl: Option<Arc<SchedulerCache>> = cache_store
-        .take()
-        .map(|store| Arc::new(SchedulerCache::new(store, remote_cache)));
+    let scheduler_cache_impl: Option<Arc<SchedulerCache>> = cache_store.take().map(|store| {
+        let with_slurm = live.keys().cloned().collect();
+        Arc::new(SchedulerCache::new(store, remote_cache, with_slurm))
+    });
     let scheduler_cache: Option<Arc<dyn CacheCheck>> = scheduler_cache_impl
         .clone()
         .map(|sc| sc as Arc<dyn CacheCheck>);
@@ -3021,6 +3049,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         {
             let shutdown = shutdown.clone();
             let interrupted_session = session_id.clone();
+            let interrupted_run = run_id.clone();
             let db_path = state_db_path.clone();
             let interrupted = interrupted.clone();
             let slurm_interruption = Arc::clone(&slurm_interruption);
@@ -3075,7 +3104,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         if let Ok(ids) = db.running_job_ids_for_session(sid) {
                             let _ = db.cancel_job_ids_for_session(&ids, sid);
                         }
-                        say_what_slurm_keeps(&db, sid);
+                        say_what_slurm_keeps(&db, sid, &interrupted_run);
                     }
                 if slurm_interruption.force() {
                     eprintln!(
@@ -3628,9 +3657,9 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // not stay open: only a command that reads SLURM closes it, and a
         // mixed run is one (#85).
         if mixed_slurm {
-            let _ = slurm_records::close_runs(db);
+            let _ = slurm_records::close_runs(db, session_id.as_deref());
             if let Some(sid) = &session_id {
-                say_what_slurm_keeps(db, sid);
+                say_what_slurm_keeps(db, sid, &run_id);
             }
         }
 
@@ -3667,7 +3696,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
             // jobs, whichever `ox` command finds that they have ended.
             if slurm_dag {
                 if let Some(ref db) = state_db
-                    && let Err(e) = slurm_records::close_runs(db)
+                    && let Err(e) = slurm_records::close_runs(db, session_id.as_deref())
                 {
                     eprintln!("warning: could not close finished runs in state.db: {e:#}");
                 }
@@ -3813,8 +3842,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
 
 /// Say how many jobs of the session `sid` SLURM may still have when its run
 /// stops: one it could not cancel, or whose end it has not told yet (#85).
-fn say_what_slurm_keeps(db: &ox_state::db::StateDb, sid: &str) {
-    if let Ok(jobs @ 1..) = db.jobs_with_slurm(sid) {
+fn say_what_slurm_keeps(db: &ox_state::db::StateDb, sid: &str, run_id: &str) {
+    if let Ok(jobs @ 1..) = db.jobs_with_slurm(sid, run_id) {
         eprintln!(
             "{jobs} job(s) may still be with SLURM: 'ox status' follows them, 'ox cancel' stops them"
         );
@@ -4072,11 +4101,11 @@ mod cache_key_tests {
         let open = |name| {
             CacheStore::open_with(&dir.path().join(name), CacheValidation::ContentHash).unwrap()
         };
-        let writer = SchedulerCache::new(open("writer"), Some(remote.clone()));
+        let writer = SchedulerCache::new(open("writer"), Some(remote.clone()), HashSet::new());
         std::fs::write(&output, "published").unwrap();
         writer.record(&job).await;
         std::fs::remove_file(&output).unwrap();
-        let reader = SchedulerCache::new(open("reader"), Some(remote));
+        let reader = SchedulerCache::new(open("reader"), Some(remote), HashSet::new());
         // Cover a legacy local-row lookup as well as a fresh remote-entry lookup.
         for cache in [&writer, &reader] {
             assert!(cache.check_with_reason(&job).await.is_err());
