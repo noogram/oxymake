@@ -120,11 +120,69 @@ pub struct JobOptions {
     pub open_mode: Option<String>,
     /// `--signal`: the notice a job is given before its time limit.
     pub kill_warning: Option<KillWarning>,
+    /// `--exclusive`: whether the job has the nodes it is given to itself.
+    pub exclusive: Option<Exclusive>,
     /// The options of `extra_flags` this module carries no field for, each
     /// with the words that follow it, written so `sbatch` reads them back
     /// unchanged. The script carries them; `slurmrestd` cannot be told about
     /// them, and the run says so once.
     pub unmapped_flags: Vec<String>,
+}
+
+/// How a job shares the nodes it is given: what `--exclusive` asks for.
+///
+/// A site may require it — Jean Zay does for CUDA MPS — and it is charged as a
+/// whole node, so it belongs to a rule and not to the whole workflow (#89).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exclusive {
+    /// `--exclusive`: no other job on the nodes of this one.
+    Node,
+    /// `--exclusive=user`: only another job of the same user.
+    User,
+    /// `--exclusive=mcs`: only another job of the same MCS label.
+    Mcs,
+    /// `--exclusive=topo`: only another job in the same place of the topology.
+    Topo,
+}
+
+impl Exclusive {
+    /// The value `sbatch` reads, and `None` for the bare option: `sbatch`
+    /// takes a value only as `--exclusive=<value>`, so the word after a bare
+    /// `--exclusive` is not its value.
+    fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Node => None,
+            Self::User => Some("user"),
+            Self::Mcs => Some("mcs"),
+            Self::Topo => Some("topo"),
+        }
+    }
+
+    /// The flag `slurmrestd` carries in the `shared` list of `JOB_DESC_MSG`,
+    /// read in SLURM 25.11's `JOB_SHARED`
+    /// (`src/plugins/data_parser/v0.0.44/parsers.c`).
+    fn shared(self) -> &'static str {
+        match self {
+            Self::Node => "none",
+            Self::User => "user",
+            Self::Mcs => "mcs",
+            Self::Topo => "topo",
+        }
+    }
+
+    /// What a value asked for: the option, or `Some(None)` for `false`, which
+    /// removes it. `None` for a value `--exclusive` does not take.
+    fn read(value: &str) -> Option<Option<Self>> {
+        Some(match value.trim() {
+            // A bare `--exclusive` in `extra_flags` carries no value.
+            "" | "true" => Some(Self::Node),
+            "false" => None,
+            "user" => Some(Self::User),
+            "mcs" => Some(Self::Mcs),
+            "topo" => Some(Self::Topo),
+            _ => return None,
+        })
+    }
 }
 
 /// `--signal=[{R|B}:]<signal>[@<seconds>]`: what is signalled, with what, and
@@ -248,6 +306,7 @@ pub fn compute(
             "constraint" => "--constraint",
             "hint" => "--hint",
             "time" => "--time",
+            "exclusive" => "--exclusive",
             // A resource SLURM does not use. It may still be a real one:
             // the local scheduler counts named tokens of its own.
             _ => {
@@ -433,9 +492,9 @@ fn read_flags(entry: &str, options: &mut JobOptions) -> Result<(), SlurmError> {
         };
 
         if let Some(flag) = long_name(&name) {
-            // `--requeue` and `--no-requeue` take none, so the word after one
-            // of them is not its value.
-            if matches!(flag, "--requeue" | "--no-requeue") {
+            // `--requeue`, `--no-requeue` and `--exclusive` take no value
+            // from a following word: `sbatch` reads one only as `--name=value`.
+            if matches!(flag, "--requeue" | "--no-requeue" | "--exclusive") {
                 let origin = format!("[executor.slurm] extra_flags {entry:?}");
                 set_option(
                     options,
@@ -505,6 +564,7 @@ fn long_name(name: &str) -> Option<&'static str> {
         "--no-requeue" => "--no-requeue",
         "--open-mode" => "--open-mode",
         "--signal" => "--signal",
+        "--exclusive" => "--exclusive",
         _ => return None,
     })
 }
@@ -540,6 +600,14 @@ fn set_option(
         "--no-requeue" => options.requeue = Some(false),
         "--open-mode" => options.open_mode = Some(open_mode(value, origin)?),
         "--signal" => options.kill_warning = Some(kill_warning(value, origin)?),
+        "--exclusive" => {
+            options.exclusive = Exclusive::read(value).ok_or_else(|| {
+                SlurmError::InvalidOption(format!(
+                    "{origin}: {value:?} is not a value --exclusive takes; use true, false, \
+                     \"user\", \"mcs\" or \"topo\""
+                ))
+            })?;
+        }
         // Every value `sbatch` takes is written; `compute` refuses what
         // `slurmrestd` cannot be told, and only on that path.
         "--hint" => options.hint = Some(value.to_string()),
@@ -574,6 +642,7 @@ fn clear_option(options: &mut JobOptions, flag: &str) {
         "--requeue" | "--no-requeue" => options.requeue = None,
         "--open-mode" => options.open_mode = None,
         "--signal" => options.kill_warning = None,
+        "--exclusive" => options.exclusive = None,
         _ => {}
     }
     options
@@ -794,6 +863,7 @@ impl JobOptions {
             requeue,
             open_mode,
             kill_warning,
+            exclusive,
             unmapped_flags,
         } = self;
 
@@ -863,6 +933,11 @@ impl JobOptions {
         if let Some(v) = kill_warning {
             push("--signal", Some(v.value()));
         }
+        // A node of the rule's own (#89). `--exclusive` carries a value only
+        // as `--exclusive=<value>`.
+        if let Some(v) = exclusive {
+            push("--exclusive", v.value().map(str::to_string));
+        }
         // Not a directive of its own: an entry here names no option of this
         // struct, so `as_flags` writes it verbatim and nothing of the rule
         // can be overridden by it.
@@ -891,6 +966,7 @@ impl JobOptions {
             requeue,
             open_mode,
             kill_warning,
+            exclusive,
             // No field: the caller says so once per run (#70).
             unmapped_flags: _,
         } = self;
@@ -933,6 +1009,7 @@ impl JobOptions {
             .as_ref()
             .and_then(|warning| warning.delay_secs)
             .map(crate::slurm_rest::Seconds::new);
+        job.shared = exclusive.map(|how| vec![how.shared().to_string()]);
         job.tres_per_job = gpus.as_deref().map(gpus_tres);
         job.tres_per_node = gres.as_deref().map(gres_tres);
         // `--hint=nomultithread` asks for one thread per core. No other
@@ -1191,6 +1268,82 @@ mod tests {
         );
     }
 
+    /// A rule asks for a node of its own, and what `sbatch` and `slurmrestd`
+    /// are then given. `sbatch` takes the value only as `--exclusive=<value>`,
+    /// so the word after a bare `--exclusive` is not its value and a rule
+    /// still overrides the configuration (#89).
+    #[test]
+    fn a_rule_asks_for_a_whole_node() {
+        for (value, flag, shared) in [
+            ("true", "--exclusive", "none"),
+            ("user", "--exclusive=user", "user"),
+            ("mcs", "--exclusive=mcs", "mcs"),
+            ("topo", "--exclusive=topo", "topo"),
+        ] {
+            let computed = options(
+                &[("exclusive", ResourceValue::Str(value.into()))],
+                &SlurmConfig::default(),
+            )
+            .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert!(computed.unused_keys.is_empty(), "{value}");
+            assert_eq!(
+                computed.options.as_flags(),
+                vec![flag.to_string()],
+                "{value}"
+            );
+            let mut job = crate::slurm_rest::JobDescription::default();
+            computed.options.apply(&mut job);
+            assert_eq!(job.shared, Some(vec![shared.to_string()]), "{value}");
+        }
+
+        // `false` removes the option the configuration set, and sends no field.
+        let config = SlurmConfig {
+            extra_flags: vec!["--exclusive".into()],
+            ..SlurmConfig::default()
+        };
+        let computed = options(
+            &[("exclusive", ResourceValue::Str("false".into()))],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(computed.options.exclusive, None);
+        assert!(computed.options.as_flags().is_empty());
+        let mut job = crate::slurm_rest::JobDescription::default();
+        computed.options.apply(&mut job);
+        assert_eq!(job.shared, None);
+
+        // The rule overrides the value the configuration set, and the option
+        // that follows a bare `--exclusive` is read as an option of its own.
+        let config = SlurmConfig {
+            extra_flags: vec!["--exclusive --constraint h100".into()],
+            ..SlurmConfig::default()
+        };
+        let computed =
+            options(&[("exclusive", ResourceValue::Str("user".into()))], &config).unwrap();
+        assert_eq!(computed.options.exclusive, Some(Exclusive::User));
+        assert_eq!(computed.options.constraint.as_deref(), Some("h100"));
+
+        // A value `--exclusive` does not take stops the command by name. The
+        // format refuses it in a rule, so this is the `extra_flags` way in.
+        let config = SlurmConfig {
+            extra_flags: vec!["--exclusive=weekly".into()],
+            ..SlurmConfig::default()
+        };
+        let error = options(&[], &config).unwrap_err().to_string();
+        assert!(error.contains("--exclusive"), "{error}");
+        assert!(error.contains("weekly"), "{error}");
+
+        // `omit_flags` drops it, whoever asked for it.
+        let config = SlurmConfig {
+            omit_flags: vec!["--exclusive".into()],
+            ..SlurmConfig::default()
+        };
+        let computed =
+            options(&[("exclusive", ResourceValue::Str("true".into()))], &config).unwrap();
+        assert_eq!(computed.options.exclusive, None);
+        assert!(computed.options.as_flags().is_empty());
+    }
+
     #[test]
     fn every_spelling_of_an_extra_flag_is_the_same_option() {
         for spelling in [
@@ -1220,7 +1373,7 @@ mod tests {
     #[test]
     fn an_extra_flag_entry_is_read_the_way_sbatch_reads_the_line() {
         let config = SlurmConfig {
-            extra_flags: vec!["--constraint=a --exclusive".into()],
+            extra_flags: vec!["--constraint=a --contiguous".into()],
             ..SlurmConfig::default()
         };
         let computed = options(
@@ -1235,7 +1388,7 @@ mod tests {
         );
         assert_eq!(
             computed.options.unmapped_flags,
-            vec!["--exclusive".to_string()]
+            vec!["--contiguous".to_string()]
         );
 
         // `sbatch` removes the quotes of a value quoted as a whole, so they
@@ -1244,7 +1397,7 @@ mod tests {
             extra_flags: vec![
                 "--constraint=\"gpu&ssd\"".into(),
                 "-C ssd".into(),
-                "--comment=\"two words\" --exclusive".into(),
+                "--comment=\"two words\" --contiguous".into(),
                 "--time 4:00 # the rest is a comment".into(),
             ],
             ..SlurmConfig::default()
@@ -1256,7 +1409,7 @@ mod tests {
             computed.options.unmapped_flags,
             vec![
                 "--comment=\"two words\"".to_string(),
-                "--exclusive".to_string()
+                "--contiguous".to_string()
             ],
             "a value with a space is written back quoted"
         );
@@ -1271,7 +1424,7 @@ mod tests {
 
         // An option this module carries, with nothing to give it.
         let config = SlurmConfig {
-            extra_flags: vec!["--constraint --exclusive".into()],
+            extra_flags: vec!["--constraint --contiguous".into()],
             ..SlurmConfig::default()
         };
         assert!(options(&[], &config).is_err());
@@ -1280,18 +1433,18 @@ mod tests {
     #[test]
     fn an_extra_flag_with_no_option_here_stays_in_the_script() {
         let config = SlurmConfig {
-            extra_flags: vec!["--exclusive".into(), "--no-kill".into()],
+            extra_flags: vec!["--contiguous".into(), "--no-kill".into()],
             ..SlurmConfig::default()
         };
         let computed = options(&[], &config).unwrap();
         assert_eq!(
             computed.options.unmapped_flags,
-            vec!["--exclusive".to_string(), "--no-kill".to_string()]
+            vec!["--contiguous".to_string(), "--no-kill".to_string()]
         );
         let flags = computed.options.as_flags();
         assert_eq!(
             flags,
-            vec!["--exclusive".to_string(), "--no-kill".to_string()],
+            vec!["--contiguous".to_string(), "--no-kill".to_string()],
             "a verbatim entry keeps its spelling and gains no empty value"
         );
     }

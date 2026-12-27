@@ -3011,16 +3011,17 @@ async fn handle_completion<E: Executor + ?Sized>(
                     }
                 }
             }
-            ErrorStrategy::Retry { count, backoff } => {
-                // Check if we have retries remaining.
+            ErrorStrategy::Retry { backoff, .. } => {
+                // `retries = N` allows N executions after the first (#90),
+                // and the Ray backend reads the same number (#86).
+                let executions = msg.job.error_strategy.max_executions();
+                let attempts = |n: u32| if n == 1 { "attempt" } else { "attempts" };
                 let (current_attempt, should_retry) = {
                     let mut s = state.lock().await;
                     let attempt = s.retry_counts.entry(msg.job_id.clone()).or_insert(0);
                     *attempt += 1;
                     let a = *attempt;
-                    // The number of executions `retries = N` allows, shared
-                    // with the Ray backend (#86).
-                    let retry = a < msg.job.error_strategy.max_executions();
+                    let retry = a < executions;
                     if retry {
                         s.set_status(msg.job_id.clone(), JobLifecycle::Pending);
                         // Re-add to frontier — deps are still satisfied.
@@ -3035,8 +3036,7 @@ async fn handle_completion<E: Executor + ?Sized>(
                     event_bus.emit(Event::JobFailed {
                         job_id: msg.job_id.clone(),
                         error_message: format!(
-                            "{} (attempt {}/{}, retrying)",
-                            error_msg, current_attempt, count
+                            "{error_msg} (attempt {current_attempt} of {executions}, retrying)"
                         ),
                         exit_code: Some(exit_code),
                         stderr_tail: msg.result.stderr_tail.clone(),
@@ -3061,7 +3061,10 @@ async fn handle_completion<E: Executor + ?Sized>(
                 } else {
                     event_bus.emit(Event::JobFailed {
                         job_id: msg.job_id.clone(),
-                        error_message: format!("{} (exhausted {} retries)", error_msg, count),
+                        error_message: format!(
+                            "{error_msg} (failed after {executions} {})",
+                            attempts(executions)
+                        ),
                         exit_code: Some(exit_code),
                         stderr_tail: msg.result.stderr_tail.clone(),
                     });
@@ -4258,34 +4261,34 @@ mod tests {
             .filter(|e| matches!(e, Event::JobFailed { .. }))
             .collect();
 
-        // With count=3: attempts 1 and 2 trigger retries, attempt 3 exhausts.
-        // So we expect 3 JobFailed events total (2 retry + 1 exhaustion).
-        assert_eq!(fail_events.len(), 3);
+        // With count=3: attempts 1, 2 and 3 trigger retries, attempt 4 is the
+        // last. So we expect 4 JobFailed events total (3 retry + 1 exhaustion).
+        assert_eq!(fail_events.len(), 4);
 
         // Verify retry attempt messages.
-        if let Event::JobFailed { error_message, .. } = &fail_events[0] {
-            assert!(error_message.contains("attempt 1/3"));
-            assert!(error_message.contains("retrying"));
-        } else {
-            panic!("expected JobFailed event");
-        }
-
-        if let Event::JobFailed { error_message, .. } = &fail_events[1] {
-            assert!(error_message.contains("attempt 2/3"));
-            assert!(error_message.contains("retrying"));
-        } else {
-            panic!("expected JobFailed event");
+        for (index, attempt) in [1u32, 2, 3].into_iter().enumerate() {
+            if let Event::JobFailed { error_message, .. } = &fail_events[index] {
+                assert!(
+                    error_message.contains(&format!("(attempt {attempt} of 4, retrying)")),
+                    "{error_message}"
+                );
+            } else {
+                panic!("expected JobFailed event");
+            }
         }
 
         // Final event should indicate exhaustion.
-        if let Event::JobFailed { error_message, .. } = &fail_events[2] {
-            assert!(error_message.contains("exhausted 3 retries"));
+        if let Event::JobFailed { error_message, .. } = &fail_events[3] {
+            assert!(
+                error_message.contains("(failed after 4 attempts)"),
+                "{error_message}"
+            );
         } else {
             panic!("expected JobFailed event");
         }
 
-        // Total executions: 1 original + 2 retries = 3.
-        assert_eq!(executor.call_count.load(Ordering::SeqCst), 3);
+        // Total executions: 1 original + 3 retries = 4.
+        assert_eq!(executor.call_count.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4336,7 +4339,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_succeeds_on_last_attempt() {
-        // Job fails count-1 times (2 failures with count=3), then succeeds.
+        // Job fails on every execution but the last one it is allowed
+        // (3 failures with count=3), then succeeds.
         let jobs = vec![make_job_with_strategy(
             "flaky",
             "build",
@@ -4348,10 +4352,10 @@ mod tests {
             },
         )];
         let graph = JobGraph::build(jobs).unwrap();
-        // Fail 2 times, succeed on 3rd execution.
+        // Fail 3 times, succeed on the 4th execution.
         let executor = Arc::new(RetryMockExecutor::new(BTreeMap::from([(
             "flaky".into(),
-            2,
+            3,
         )])));
         let config = SchedulerConfig::default();
         let bus = EventBus::new();
@@ -4363,12 +4367,12 @@ mod tests {
 
         assert_eq!(result.succeeded, 1);
         assert_eq!(result.failed, 0);
-        assert_eq!(executor.total_attempts("flaky"), 3);
+        assert_eq!(executor.total_attempts("flaky"), 4);
     }
 
     #[tokio::test(start_paused = true)]
     async fn retry_exponential_backoff_timing() {
-        // Verify exponential backoff delays: 1s, 2s for count=3 (2 retries).
+        // Verify exponential backoff delays: 1s, 2s, 4s for count=3 (3 retries).
         let jobs = vec![make_job_with_strategy(
             "flaky",
             "build",
@@ -4394,15 +4398,15 @@ mod tests {
             .unwrap();
         let elapsed = start.elapsed();
 
-        // Exponential: attempt 1 → 1000ms, attempt 2 → 2000ms.
-        // Total backoff = 3000ms. With paused time, this is exact.
+        // Exponential: attempt 1 → 1000ms, attempt 2 → 2000ms, attempt 3 →
+        // 4000ms. Total backoff = 7000ms. With paused time, this is exact.
         assert!(
-            elapsed >= Duration::from_millis(3000),
-            "expected >=3000ms total backoff, got {:?}",
+            elapsed >= Duration::from_millis(7000),
+            "expected >=7000ms total backoff, got {:?}",
             elapsed
         );
         assert!(
-            elapsed < Duration::from_millis(3500),
+            elapsed < Duration::from_millis(7500),
             "backoff took too long: {:?}",
             elapsed
         );
@@ -4410,7 +4414,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_linear_backoff_timing() {
-        // Verify linear backoff delays: 1s, 2s for count=3 (2 retries).
+        // Verify linear backoff delays: 1s, 2s, 3s for count=3 (3 retries).
         let jobs = vec![make_job_with_strategy(
             "flaky",
             "build",
@@ -4436,15 +4440,15 @@ mod tests {
             .unwrap();
         let elapsed = start.elapsed();
 
-        // Linear: attempt 1 → 1000ms, attempt 2 → 2000ms.
-        // Total backoff = 3000ms.
+        // Linear: attempt 1 → 1000ms, attempt 2 → 2000ms, attempt 3 → 3000ms.
+        // Total backoff = 6000ms, which an exponential backoff would not give.
         assert!(
-            elapsed >= Duration::from_millis(3000),
-            "expected >=3000ms total backoff, got {:?}",
+            elapsed >= Duration::from_millis(6000),
+            "expected >=6000ms total backoff, got {:?}",
             elapsed
         );
         assert!(
-            elapsed < Duration::from_millis(3500),
+            elapsed < Duration::from_millis(6500),
             "backoff took too long: {:?}",
             elapsed
         );
@@ -4452,7 +4456,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_constant_backoff_timing() {
-        // Verify constant backoff delays: 1s, 1s for count=3 (2 retries).
+        // Verify constant backoff delays: 1s each for count=3 (3 retries).
         let jobs = vec![make_job_with_strategy(
             "flaky",
             "build",
@@ -4478,15 +4482,15 @@ mod tests {
             .unwrap();
         let elapsed = start.elapsed();
 
-        // Constant: attempt 1 → 1000ms, attempt 2 → 1000ms.
-        // Total backoff = 2000ms.
+        // Constant: 1000ms before each of the three retries.
+        // Total backoff = 3000ms.
         assert!(
-            elapsed >= Duration::from_millis(2000),
-            "expected >=2000ms total backoff, got {:?}",
+            elapsed >= Duration::from_millis(3000),
+            "expected >=3000ms total backoff, got {:?}",
             elapsed
         );
         assert!(
-            elapsed < Duration::from_millis(2500),
+            elapsed < Duration::from_millis(3500),
             "backoff took too long: {:?}",
             elapsed
         );
@@ -4576,16 +4580,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retry_count_one_means_no_retries() {
-        // count=1 means: attempt 1 → 1 < 1 = false → immediate exhaustion.
-        // So the job fails on first attempt with no retry.
+    async fn retry_count_zero_means_no_retries() {
+        // count=0 means: attempt 1 → 1 < 1 = false → immediate exhaustion.
+        // So the job fails on its first and only attempt (#90).
         let jobs = vec![make_job_with_strategy(
             "flaky",
             "build",
             vec![],
             vec!["out.txt"],
             ErrorStrategy::Retry {
-                count: 1,
+                count: 0,
                 backoff: Backoff::Constant,
             },
         )];
@@ -4605,7 +4609,7 @@ mod tests {
             .unwrap();
         let elapsed = start.elapsed();
 
-        // count=1: attempt 1, 1 < 1 = false → no retry, no backoff.
+        // count=0: attempt 1, 1 < 1 = false → no retry, no backoff.
         assert!(
             elapsed < Duration::from_millis(500),
             "should have no backoff delay, got {:?}",
@@ -4620,7 +4624,10 @@ mod tests {
         // Only 1 failure event (exhaustion, no retries).
         assert_eq!(fail_events.len(), 1);
         if let Event::JobFailed { error_message, .. } = &fail_events[0] {
-            assert!(error_message.contains("exhausted 1 retries"));
+            assert!(
+                error_message.contains("(failed after 1 attempt)"),
+                "{error_message}"
+            );
         }
 
         assert_eq!(executor.call_count.load(Ordering::SeqCst), 1);
@@ -4681,9 +4688,10 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, Event::JobFailed { job_id, .. } if job_id.as_str() == "Y"))
             .count();
-        // Each job: 1 retry attempt + 1 exhaustion = 2 failure events.
-        assert_eq!(x_fails, 2);
-        assert_eq!(y_fails, 2);
+        // Each job asks for two retries, and emits one failure event per
+        // execution: two retries, then the exhaustion (#90).
+        assert_eq!(x_fails, 3);
+        assert_eq!(y_fails, 3);
     }
 
     #[tokio::test(start_paused = true)]

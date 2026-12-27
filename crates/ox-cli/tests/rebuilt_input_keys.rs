@@ -125,3 +125,109 @@ fn local_record_uses_rebuilt_input_hash() {
 fn remote_record_uses_rebuilt_input_hash_and_restores_coherent_chain() {
     rebuilt_input_keys(true);
 }
+
+// ---------------------------------------------------------------------------
+// An input that changes while its job runs (#95)
+// ---------------------------------------------------------------------------
+
+/// A rule whose command says when it started and then waits for `go`, so the
+/// test can change its input while the job holds.
+const HELD: &str = r#"ox_version = "0.1"
+[rule.copy]
+input = ["in.txt"]
+output = ["out.txt"]
+shell = "touch started; for i in $(seq 1 2000); do [ -f go ] && break; sleep 0.01; done; cp in.txt out.txt"
+"#;
+
+/// Start a run of `HELD` and wait until its job is running.
+fn held_run(root: &Path) -> std::process::Child {
+    let binary = assert_cmd::cargo::cargo_bin("ox");
+    let mut child = std::process::Command::new(&binary)
+        .args(["run", "out.txt"])
+        .current_dir(root)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..2000 {
+        if root.join("started").exists() {
+            return child;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Reaped here: the run is the test's and nothing else will wait for it.
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the job never started");
+}
+
+/// Run `HELD` again, with `go` already there, and say whether the job was
+/// computed instead of being called cached.
+fn ran_again(root: &Path) -> bool {
+    fs::remove_file(root.join("started")).unwrap();
+    Command::cargo_bin("ox")
+        .unwrap()
+        .current_dir(root)
+        .args(["run", "out.txt"])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+    root.join("started").exists()
+}
+
+/// The sequence of #95. A job's input changes while the job runs, so its result
+/// was computed from content the cache key does not name. Nothing is recorded,
+/// the run says which input changed, and the next run computes the job again
+/// instead of calling it cached and keeping an output that was never computed
+/// from the input it names.
+#[test]
+fn an_input_that_changed_while_its_job_ran_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Oxymakefile.toml"), HELD).unwrap();
+    fs::write(root.join("in.txt"), "one\n").unwrap();
+
+    let child = held_run(root);
+    fs::write(root.join("in.txt"), "two\n").unwrap();
+    fs::write(root.join("go"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The command read the input as it stood when it ran.
+    assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), "two\n");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("not caching job") && said.contains("in.txt"),
+        "the run said nothing about the input that changed: {said}"
+    );
+    assert!(ran_again(root), "the job was called cached");
+}
+
+/// An input that was only touched holds the same content, so the result is
+/// recorded as usual and the next run is a cache hit (#95).
+#[test]
+fn an_input_that_was_only_touched_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Oxymakefile.toml"), HELD).unwrap();
+    fs::write(root.join("in.txt"), "one\n").unwrap();
+
+    let child = held_run(root);
+    fs::write(root.join("in.txt"), "one\n").unwrap();
+    fs::write(root.join("go"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !said.contains("not caching job"),
+        "a touched input was taken for a changed one: {said}"
+    );
+    assert!(!ran_again(root), "the job was computed again for nothing");
+}

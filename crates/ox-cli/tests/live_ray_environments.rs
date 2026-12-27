@@ -108,7 +108,7 @@ shell = "sleep 120 && touch {output}"
     );
 }
 
-/// `retries = 2` gives the rule a second execution, as it does locally.
+/// `retries = 1` gives the rule a second execution, as it does locally (#90).
 #[test]
 #[ignore = "needs a live Ray; run by the `ray` workflow"]
 fn a_rule_that_fails_once_succeeds_on_its_retry() {
@@ -117,7 +117,7 @@ fn a_rule_that_fails_once_succeeds_on_its_retry() {
         r#"ox_version = "0.1"
 [rule.flaky]
 output = ["done.txt"]
-retries = 2
+retries = 1
 shell = "if [ -e attempted ]; then echo second > {output}; else touch attempted; exit 1; fi"
 "#,
     );

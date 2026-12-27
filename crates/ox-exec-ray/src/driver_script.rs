@@ -539,9 +539,9 @@ fn write_task_submission(
         options_parts.push(format!("memory={memory_bytes}"));
     }
 
-    // `retries = N` means N executions, here as locally: Ray counts retries
-    // after the first, and only retries an exception when told to (#86). A
-    // rule without `retries` keeps Ray's default.
+    // `retries = N` allows N executions after the first, which is what Ray's
+    // own `max_retries` counts (#90). Ray retries an exception only when told
+    // to (#86). A rule without `retries` keeps Ray's default.
     let executions = job.error_strategy.max_executions();
     if executions > 1 {
         options_parts.push(format!("max_retries={}", executions - 1));
@@ -992,7 +992,7 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let script = generate_driver(&graph, &ctx(), staging.path(), &no_skip()).unwrap();
         let line = submission(&script, "a");
-        assert!(line.contains("max_retries=2"), "{line}");
+        assert!(line.contains("max_retries=3"), "{line}");
         assert!(line.contains("retry_exceptions=True"), "{line}");
         assert_eq!(
             ErrorStrategy::Retry {
@@ -1000,7 +1000,7 @@ mod tests {
                 backoff: Backoff::Constant
             }
             .max_executions(),
-            3
+            4
         );
 
         let plain = shell_job("b", "true", vec![], vec![]);

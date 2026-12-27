@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use ox_core::environment::{self, Wrap};
-use ox_core::model::{ConcreteJob, ExecutionBlock, Resume};
+use ox_core::model::{ConcreteJob, EnvSpec, ExecutionBlock, Resume};
 
 use crate::error::SlurmError;
 use crate::executor::SlurmConfig;
@@ -530,13 +530,37 @@ pub(crate) fn shell_quote(value: &str) -> String {
 /// `ox run` refuses the same environments before the first `sbatch`; this is
 /// the backstop, so that no script can be written for one.
 fn wrap(command: &str, job: &ConcreteJob) -> Result<environment::Wrapped, SlurmError> {
-    let shell = job
-        .shell_executable
-        .as_deref()
-        .unwrap_or(ox_core::model::DEFAULT_SHELL);
-    environment::wrap(command, job.environment.as_ref(), &Wrap::offline(shell)).map_err(|refused| {
+    let declared = job.shell_executable.as_deref();
+    let shell = declared.unwrap_or(ox_core::model::DEFAULT_SHELL);
+    let mut wrapped = environment::wrap(command, job.environment.as_ref(), &Wrap::offline(shell))
+        .map_err(|refused| {
         SlurmError::SubmitFailed(format!("rule '{}' declares {refused}", job.rule))
-    })
+    })?;
+    // `environment::wrap` gives the shell to the tool it starts — `uv run`,
+    // `nix develop`, `apptainer exec` — and that tool runs the command inside
+    // it. With no environment, and with conda, which is activated in the job
+    // script's own `bash` so that nothing stands between SLURM's signals and
+    // the program, the command would run in that `bash` instead of the shell
+    // the rule declared (#88). Hand it over here, with the options and the
+    // SIGTERM trap the script would otherwise have given it: a line that fails
+    // still ends the job, and the shell waits for the program it runs.
+    if let Some(shell) = declared
+        && matches!(
+            job.environment,
+            None | Some(EnvSpec::System) | Some(EnvSpec::Conda { .. })
+        )
+    {
+        wrapped.command = format!(
+            "{} -c {}",
+            shell_quote(shell),
+            shell_quote(&format!(
+                "{}{}",
+                environment::keep_options(shell),
+                wrapped.command
+            ))
+        );
+    }
+    Ok(wrapped)
 }
 
 #[cfg(test)]
@@ -2635,6 +2659,9 @@ mod tests {
         /// case turns on is in the command's own shell: there the script
         /// signals that shell and walks nothing, which is the same answer.
         without_proc: bool,
+        /// The shell the rule declares, so the command runs under one more
+        /// shell than usual (#88).
+        shell: Option<&'static str>,
     }
 
     /// A case whose command is `bash inner.sh`, told once, which must leave
@@ -2667,6 +2694,7 @@ mod tests {
             requeue: None,
             slow: false,
             without_proc: false,
+            shell: None,
         }
     }
 
@@ -2723,6 +2751,13 @@ mod tests {
             self
         }
 
+        /// The rule declares this shell, which the job script hands the
+        /// command to (#88).
+        fn shell(mut self, shell: &'static str) -> Self {
+            self.shell = Some(shell);
+            self
+        }
+
         /// Whether this case can be asserted on a host without `/proc`.
         /// Where SLURM tells every process itself the script walks none of
         /// them; every other case needs `/proc`, so Linux runs it and this
@@ -2730,7 +2765,11 @@ mod tests {
         /// needs Linux as well: the stand-in is a copy of `bash`, and macOS
         /// kills a system binary copied out of its signature on sight.
         fn everywhere(&self) -> bool {
+            // A declared shell stands between the job script's subshell and
+            // the command, so a case whose trap is in the command itself
+            // needs `/proc` to be walked down to.
             !self.command.contains("uv run")
+                && (self.shell.is_none() || !self.without_proc)
                 && (self.without_proc
                     || self.steps.iter().all(|step| match step {
                         Step::Signal(_, to, _) => *to == To::All,
@@ -2739,6 +2778,16 @@ mod tests {
                         Step::Answers(..) => false,
                     }))
         }
+    }
+
+    /// A shell that is not `bash`, for the cases a rule's own shell is the
+    /// subject of. Never skipped: a host with `bash` alone cannot answer what
+    /// those cases ask, and a silent skip would hide it (#88).
+    fn other_shell() -> &'static str {
+        ["/bin/zsh", "/bin/dash", "/bin/ksh"]
+            .into_iter()
+            .find(|shell| Path::new(shell).exists())
+            .expect("a shell besides bash (/bin/zsh, /bin/dash or /bin/ksh)")
     }
 
     /// SLURM's answer to `scontrol show job`, the three lines the script
@@ -2910,6 +2959,7 @@ mod tests {
             job.resources
                 .insert("time".into(), ResourceValue::Str("0:05:00".into()));
         }
+        job.shell_executable = case.shell.map(str::to_string);
         let staging = dir.join("staging");
         std::fs::create_dir_all(staging.join(job.id.as_str())).unwrap();
         let script = generate(&job, &test_config(), &staging, &[], &dir).unwrap();
@@ -3089,6 +3139,16 @@ mod tests {
                     SAVED,
                 )
                 .command("sh inner.sh"),
+                // The rule declares a shell of its own, so the job script
+                // hands the command to it: one more shell above the program,
+                // held like the others while it saves (#88).
+                nested(
+                    named("a nested script under a declared shell"),
+                    &format!("python3 save.py{NEXT}"),
+                    to,
+                    SAVED,
+                )
+                .shell(other_shell()),
                 nested(
                     named("two levels of script"),
                     &format!("bash deeper.sh{NEXT}"),
@@ -3453,6 +3513,21 @@ mod tests {
                     Step::Answers(STILL_RUNNING, 2000),
                     Step::Signal("TERM", To::Script, 0),
                 ]),
+            // The same, with a shell of the rule's own between the job
+            // script and the program: the notice reaches the program, and the
+            // requeue is the script's own doing above that shell (#88).
+            asked(
+                "told under a declared shell, and it stops",
+                STOPS_AT_THE_NOTICE,
+            )
+            .resumes(60, 60, Some("4242"))
+            .shell(other_shell())
+            .steps(vec![
+                Step::Answers(STILL_RUNNING, 0),
+                Step::Signal("USR1", To::Script, 0),
+                Step::Answers(STILL_RUNNING, 2000),
+                Step::Signal("TERM", To::Script, 0),
+            ]),
             asked(
                 "a SIGUSR1 long before the end, and it stops",
                 STOPS_AT_THE_NOTICE,
@@ -3516,5 +3591,132 @@ mod tests {
     #[test]
     fn what_stops_the_job_is_the_answer_slurm_gives() {
         run_nested_cases(asked_cases());
+    }
+
+    /// The scripts the byte-for-byte fixtures hold: a rule that declares no
+    /// shell, in the three shapes the script takes.
+    fn fixture_scripts() -> Vec<(&'static str, String)> {
+        let plain = test_job("j-fixture", "echo hello");
+
+        let mut conda = test_job("j-fixture", "python train.py");
+        conda.environment = Some(EnvSpec::Conda { env: "ml".into() });
+
+        let mut resume =
+            ox_core::job_graph::make_test_job("j-fixture", &["in.txt"], &["out/result.txt"]);
+        resume.rule = RuleName::from("test_rule");
+        resume.execution = ExecutionBlock::Shell {
+            command: "python train.py".into(),
+        };
+        resume.resume = Some(Resume {
+            attempts: 3,
+            notice: Duration::from_secs(60),
+        });
+        resume
+            .resources
+            .insert("time".into(), ResourceValue::Str("0:05:00".into()));
+
+        [("plain", plain), ("conda", conda), ("resume", resume)]
+            .into_iter()
+            .map(|(name, job)| {
+                let script = generate(
+                    &job,
+                    &test_config(),
+                    &PathBuf::from("/scratch/staging"),
+                    &[],
+                    &test_project_dir(),
+                )
+                .unwrap();
+                (name, script)
+            })
+            .collect()
+    }
+
+    /// A rule that declares no shell keeps the job script it had, byte for
+    /// byte. The fixtures were written by the code of the commit before the
+    /// declared shell reached SLURM (#88); nothing but a deliberate change to
+    /// the script may touch them.
+    #[test]
+    fn a_rule_without_a_declared_shell_keeps_its_script() {
+        for (name, script) in fixture_scripts() {
+            let expected = match name {
+                "plain" => include_str!("fixtures/job_script_plain.sh"),
+                "conda" => include_str!("fixtures/job_script_conda.sh"),
+                "resume" => include_str!("fixtures/job_script_resume.sh"),
+                other => panic!("no fixture for the {other} case"),
+            };
+            assert_eq!(
+                script, expected,
+                "the job script of the {name} case changed"
+            );
+        }
+    }
+
+    /// The command of a rule that declares a shell runs under that shell, with
+    /// the options and the trap the job script would otherwise have given it.
+    /// With no environment and with conda the job script hands it over itself;
+    /// with `uv`, `nix` or `apptainer` the tool already does, and there must
+    /// be no second shell (#88).
+    #[test]
+    fn a_declared_shell_runs_the_command() {
+        let inside = "'/bin/zsh' -c 'set -euo pipefail\ntrap \"exit 143\" TERM\npython train.py'";
+        for environment in [
+            None,
+            Some(EnvSpec::System),
+            Some(EnvSpec::Conda { env: "ml".into() }),
+        ] {
+            let mut job = test_job("j-shell", "python train.py");
+            job.shell_executable = Some("/bin/zsh".into());
+            job.environment = environment.clone();
+            let script = generate(
+                &job,
+                &test_config(),
+                &PathBuf::from("/scratch/staging"),
+                &[],
+                &test_project_dir(),
+            )
+            .unwrap();
+            assert!(script.contains(inside), "{environment:?}: {script}");
+            assert_eq!(script.matches("/bin/zsh").count(), 1, "{script}");
+        }
+
+        let mut job = test_job("j-shell", "python train.py");
+        job.shell_executable = Some("/bin/zsh".into());
+        job.environment = Some(EnvSpec::Nix {
+            expr: ".#default".into(),
+        });
+        let script = generate(
+            &job,
+            &test_config(),
+            &PathBuf::from("/scratch/staging"),
+            &[],
+            &test_project_dir(),
+        )
+        .unwrap();
+        assert!(
+            script.contains(&format!("nix develop --offline '.#default' -c {inside}")),
+            "{script}"
+        );
+        assert_eq!(script.matches("/bin/zsh").count(), 1, "{script}");
+    }
+
+    /// A shell that has no options to keep gets the command as it stands: the
+    /// job script must not write `set -euo pipefail` for a command written for
+    /// something that is not a POSIX shell (#88).
+    #[test]
+    fn a_shell_without_those_options_is_given_none() {
+        let mut job = test_job("j-shell", "print('hello')");
+        job.shell_executable = Some("/usr/bin/python3".into());
+        let script = generate(
+            &job,
+            &test_config(),
+            &PathBuf::from("/scratch/staging"),
+            &[],
+            &test_project_dir(),
+        )
+        .unwrap();
+        assert!(
+            script.contains("'/usr/bin/python3' -c 'print('\\''hello'\\'')'"),
+            "{script}"
+        );
     }
 }

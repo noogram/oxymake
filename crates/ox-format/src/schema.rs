@@ -118,6 +118,44 @@ pub(crate) fn collect_sources(
 
 // Close structural tables only. Named maps (config, tags, params, resources,
 // profile.set, wildcard_constraints and named inputs/outputs) remain open.
+/// Every key a rule accepts.
+///
+/// A test compares this list with the table of the reference, in both
+/// directions, so that a key added here is documented before it ships (#91).
+pub(crate) const RULE_KEYS: &[&str] = &[
+    "input",
+    "output",
+    "shell",
+    "run",
+    "script",
+    "call",
+    "lang",
+    "tags",
+    "resources",
+    "resource_class",
+    "environment",
+    "env",
+    "when",
+    "expand",
+    "error_strategy",
+    "timeout",
+    "executor",
+    "priority",
+    "description",
+    "benchmark",
+    "retries",
+    "resume",
+    "wildcard_constraints",
+    "params",
+    "param_files",
+    "log",
+    "shell_executable",
+    "reproducibility",
+    "clean_outputs",
+    "cache_platform",
+    "source_line",
+];
+
 pub(crate) fn structural(
     value: &Value,
     path: &Path,
@@ -141,39 +179,7 @@ pub(crate) fn structural(
             "executor",
             "resource_classes",
         ],
-        "rule" => &[
-            "input",
-            "output",
-            "shell",
-            "run",
-            "script",
-            "call",
-            "lang",
-            "tags",
-            "resources",
-            "resource_class",
-            "environment",
-            "env",
-            "when",
-            "expand",
-            "error_strategy",
-            "timeout",
-            "executor",
-            "priority",
-            "description",
-            "benchmark",
-            "retries",
-            "resume",
-            "wildcard_constraints",
-            "params",
-            "param_files",
-            "log",
-            "shell_executable",
-            "reproducibility",
-            "clean_outputs",
-            "cache_platform",
-            "source_line",
-        ],
+        "rule" => RULE_KEYS,
         "profile" => &[
             "jobs",
             "cache_validation",
@@ -250,7 +256,7 @@ pub(crate) fn structural(
                     ),
                 ));
             }
-            resource_value(child, path, &format!("{location}.{key}"))?;
+            resource_value(child, path, &format!("{location}.{key}"), key)?;
         }
         return Ok(());
     }
@@ -282,7 +288,7 @@ pub(crate) fn structural(
             ("rule", "resources") => {
                 if let Some(resources) = child.as_table() {
                     for (name, value) in resources {
-                        resource_value(value, path, &format!("{at}.{name}"))?;
+                        resource_value(value, path, &format!("{at}.{name}"), name)?;
                     }
                 }
             }
@@ -326,11 +332,16 @@ pub(crate) fn structural(
     Ok(())
 }
 
-fn resource_value(value: &Value, path: &Path, location: &str) -> Result<(), ParseError> {
-    if !matches!(
+/// `exclusive` is the one resource key that takes a boolean — a node of the
+/// rule's own, or `false` to drop the option the configuration set (#89).
+/// Which words it accepts besides is checked when the rule is parsed, so that a
+/// schema 1 file, which never reaches this function, is held to the same ones.
+fn resource_value(value: &Value, path: &Path, location: &str, key: &str) -> Result<(), ParseError> {
+    let accepted = matches!(
         value,
         Value::Integer(_) | Value::Float(_) | Value::String(_)
-    ) {
+    ) || (key == crate::parse::EXCLUSIVE && matches!(value, Value::Boolean(_)));
+    if !accepted {
         return Err(error(
             path,
             format!(
@@ -339,4 +350,54 @@ fn resource_value(value: &Value, path: &Path, location: &str) -> Result<(), Pars
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rule_key_tests {
+    use std::collections::BTreeSet;
+
+    /// The reference's table of rule fields, read from the book.
+    fn documented() -> BTreeSet<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/book/src/reference/format.md"
+        );
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let table = text
+            .split_once("<!-- rule-fields-table-start -->")
+            .and_then(|(_, rest)| rest.split_once("<!-- rule-fields-table-end -->"))
+            .map(|(table, _)| table.to_owned())
+            .expect("the markers around the table of rule fields");
+        table
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("| `"))
+            .filter_map(|rest| rest.split('`').next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every key a rule accepts has a row in the reference, and every row of
+    /// that table is a key a rule accepts. Both directions: a key added to the
+    /// format without a row, and a row for a key that was taken away, are the
+    /// same mistake (#91).
+    #[test]
+    fn the_reference_names_every_rule_key() {
+        let documented = documented();
+        let accepted: BTreeSet<String> = super::RULE_KEYS.iter().map(|k| (*k).to_owned()).collect();
+        let undocumented: Vec<_> = accepted.difference(&documented).collect();
+        let invented: Vec<_> = documented.difference(&accepted).collect();
+        assert!(
+            undocumented.is_empty(),
+            "keys a rule accepts with no row in docs/book/src/reference/format.md: {undocumented:?}"
+        );
+        assert!(
+            invented.is_empty(),
+            "rows in docs/book/src/reference/format.md for keys a rule does not accept: {invented:?}"
+        );
+        assert_eq!(
+            accepted.len(),
+            super::RULE_KEYS.len(),
+            "a key is listed twice"
+        );
+    }
 }
