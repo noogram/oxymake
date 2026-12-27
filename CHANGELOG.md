@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`retries = N` now allows N executions after the first one, and not N in
+  all.** A rule that keeps failing runs once more than before: `retries = 3`
+  gives four executions where it gave three, and the last message says
+  `(failed after 4 attempts)` where it said `exhausted 3 retries`. `retries = 0`
+  still runs the command once, and `error_strategy = { retry = N }` means what
+  `retries = N` means. Snakemake's `retries` counts the same way.
+  `resume = { attempts = N }` is unchanged: it counts executions, and its name
+  says so (#90).
 - **Results a SLURM run recorded for a rule with a `shell_executable` of its own
   were computed by `bash`.** Outside a `uv`, `nix` or `apptainer` environment the
   declared shell was dropped from the job script, so a command written for `zsh`
@@ -101,8 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destroy it; a `timeout` sends SIGTERM to the command's process group and
   SIGKILL to what is left of it after the grace period, and fails the task
   naming the limit; `retries = N` becomes
-  Ray's own `max_retries` with `retry_exceptions=True`, for the same number of
-  executions the local scheduler gives. `apptainer` or `singularity` is chosen
+  Ray's own `max_retries = N` with `retry_exceptions=True`, for the same number
+  of executions the local scheduler gives. `apptainer` or `singularity` is chosen
   by what the *worker* has. What is still not applied — `benchmark`, and
   `error_strategy = "ignore"` or `"finish"` (on Ray a failed task fails the
   tasks that depend on it, the independent rest of the graph still runs, and

@@ -971,13 +971,14 @@ impl ErrorStrategy {
     /// One function for both schedulers: the local one re-runs the command
     /// itself, and a Ray task is given `max_retries` computed from the same
     /// number, so that a rule runs the same number of times wherever it is
-    /// computed (#86). `retries = N` therefore means N executions, which is
-    /// what the local scheduler has always done; whether it should mean N
-    /// retries after the first is #90.
+    /// computed (#86). `retries = N` means N executions **after** the first, so
+    /// N + 1 in all, the way Snakemake's `--retries` counts them: `retries = 0`
+    /// runs the command once (#90).
     pub fn max_executions(&self) -> u32 {
         match self {
-            // `retries = 0` still runs the job once.
-            Self::Retry { count, .. } => (*count).max(1),
+            // N executions after the first, so `retries = 0` runs the job
+            // once and never again (#90).
+            Self::Retry { count, .. } => count.saturating_add(1),
             Self::Terminate | Self::Ignore | Self::Finish => 1,
         }
     }
@@ -994,7 +995,7 @@ mod error_strategy_tests {
         assert_eq!(ErrorStrategy::Terminate.max_executions(), 1);
         assert_eq!(ErrorStrategy::Ignore.max_executions(), 1);
         assert_eq!(ErrorStrategy::Finish.max_executions(), 1);
-        for (count, executions) in [(0, 1), (1, 1), (3, 3)] {
+        for (count, executions) in [(0, 1), (1, 2), (3, 4), (u32::MAX, u32::MAX)] {
             assert_eq!(
                 ErrorStrategy::Retry {
                     count,

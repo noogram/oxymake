@@ -1405,7 +1405,7 @@ shell = "echo seed > seed.txt"
 [rule.a]
 input = ["seed.txt"]
 output = ["a.txt"]
-retries = 2
+retries = 1
 shell = "exit 3"
 "#,
     ));

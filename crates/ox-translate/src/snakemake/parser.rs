@@ -473,15 +473,18 @@ impl<'a> SnakefileParser<'a> {
                             &dir.body,
                             Some(dir.line + 1),
                             EscalationInstructions::new(
-                                &format!("'{}' directive not yet supported in OxyMake", dir.name),
+                                &format!(
+                                    "'{}' is a key an OxyMake rule accepts, which this translator does not map yet",
+                                    dir.name
+                                ),
                                 vec![
                                     &format!(
-                                        "Track OxyMake feature request for '{}' support",
+                                        "Set '{}' on the OxyMake rule by hand; `ox help format` says what it does there",
                                         dir.name
                                     ),
-                                    "Once supported, re-run translator for mechanical conversion",
+                                    "Once the translator maps it, run it again for a mechanical conversion",
                                 ],
-                                vec![&format!("OxyMake supports '{}' directive", dir.name)],
+                                vec![&format!("the OxyMake rule declares '{}'", dir.name)],
                             ),
                         )
                         .with_context(EscalationContext {
