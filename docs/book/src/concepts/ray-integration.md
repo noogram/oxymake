@@ -140,7 +140,8 @@ requests do not remain pending forever.
 ## Token-authenticated dashboards
 
 Set `RAY_AUTH_MODE=token` when the Ray dashboard requires token
-authentication. OxyMake then loads the client token using Ray's precedence:
+authentication, as every cluster does by default since Ray 2.61. OxyMake then
+loads the client token using Ray's precedence:
 
 1. `RAY_AUTH_TOKEN`
 2. the file named by `RAY_AUTH_TOKEN_PATH`

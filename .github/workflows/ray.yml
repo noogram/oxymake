@@ -20,6 +20,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RAY_VERSION: "2.61.0"
+  # Since 2.61 every cluster asks for a token, and `ox` sends one in this mode.
+  RAY_AUTH_MODE: token
 
 jobs:
   live:
@@ -45,12 +47,19 @@ jobs:
           uv pip install --python "$HOME/ray-venv/bin/python" "ray[default]==${RAY_VERSION}"
           command -v python3
           python3 -c 'import ray; print(ray.__version__)'
+          # Written to ~/.ray/auth_token, where the cluster and `ox` read it.
+          ray get-auth-token --generate > /dev/null
           ray start --head --num-cpus=2 --dashboard-host=127.0.0.1 --dashboard-port=8265
+          # The header comes from the file, so the token is not in the log.
+          version() {
+            sed 's/.*/header = "Authorization: Bearer &"/' ~/.ray/auth_token |
+              curl -sf -K - http://127.0.0.1:8265/api/version
+          }
           for _ in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8265/api/version && break
+            version && break
             sleep 1
           done
-          curl -sf http://127.0.0.1:8265/api/version
+          version
 
       - name: The worker's Python does not have the package the rule asks for
         run: |

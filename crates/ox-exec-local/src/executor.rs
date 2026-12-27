@@ -780,7 +780,8 @@ impl Executor for LocalExecutor {
 
     /// Execute a job by spawning a child process.
     ///
-    /// The command is derived from the job's [`ExecutionBlock`]:
+    /// The command is derived from the job's
+    /// [`ExecutionBlock`](ox_core::model::ExecutionBlock):
     /// - `Shell` — run directly via the job's shell (default `/bin/bash`)
     /// - `Run`   — pass inline code to the language interpreter
     /// - `Script`— invoke the script file with the interpreter
