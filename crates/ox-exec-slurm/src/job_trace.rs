@@ -75,6 +75,13 @@ impl JobTrace {
         log_path.parent().map(Self::new)
     }
 
+    /// Whether this is the directory of one job: its script is there. The
+    /// path of a log also leads to the directory every log of the project ends
+    /// in, which belongs to no job.
+    pub fn is_job_directory(&self) -> bool {
+        self.dir.join(SCRIPT).is_file()
+    }
+
     /// Write the job's script, with the identity of what it computes for a
     /// later run to compare. Returns the script's path.
     pub async fn write_script(

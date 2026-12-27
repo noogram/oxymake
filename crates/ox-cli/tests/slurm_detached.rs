@@ -1695,6 +1695,45 @@ fn a_ctrl_c_during_a_submission_loses_no_job() {
     assert_eq!(fake.sbatch_calls(), 2);
 }
 
+/// SLURM refuses a job that waits for one it has forgotten, and the run submits
+/// it again without that one: but not after Ctrl+C, which came while the
+/// refused submission was under way.
+#[test]
+fn a_refused_submission_is_not_tried_again_after_an_interruption() {
+    let fake = Fake::new(&workflow(None, CHAIN));
+    fake.write("in.txt", "seed");
+    let args = ["run", "b.txt", "--executor", "slurm"];
+    submit(&fake, &["a.txt"]);
+    fake.flag("hold", true);
+    fake.flag("forgot_dependency", true);
+
+    let mut run = fake.spawn(&args, "run");
+    assert!(
+        fake.wait_for(|| fake.sbatch_calls() == 2),
+        "the second job was not submitted: {}",
+        fake.log("run")
+    );
+    fake.run_job(FIRST_ID);
+    interrupt(&run);
+    assert!(
+        fake.wait_for(|| fake.log("run").contains("Interrupted")),
+        "{}",
+        fake.log("run")
+    );
+    fake.flag("release", true);
+
+    let status = ended(&mut run, "the interrupted run");
+    assert_eq!(status.code(), Some(130), "{}", fake.log("run"));
+    assert!(!fake.at("slurm/forgot_dependency").exists());
+    assert_eq!(fake.sbatch_calls(), 2, "a job was submitted after Ctrl+C");
+
+    // Without the interruption, the second attempt goes through.
+    fake.flag("forgot_dependency", true);
+    let again = fake.output(&args);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(fake.submissions()["b"], FIRST_ID + 1);
+}
+
 /// A job in flight that this run leaves out keeps the run that submitted it:
 /// that run is what its end is counted against.
 #[test]

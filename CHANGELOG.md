@@ -90,8 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule, an input changed after the job started, `--forcerun`, an upstream that
   must run again) still apply, also to a job another `ox` submitted after this
   run had started. A run with another executor keeps refusing to start while a
-  job of its graph is in flight. If the number cannot be recorded, the job is
-  cancelled at once and the run fails naming it (#85).
+  job of its graph is in flight, and so does one in which the job's rule has
+  become `executor = "local"`. If the number cannot be recorded, or if another
+  `ox` took the job over while this one was stopped, the job is cancelled at
+  once and the run fails naming it (#85).
+- **A run that submits elsewhere no longer takes over the jobs in flight.** The
+  number of a job means something only to the SLURM that gave it. With another
+  `--slurm-api` address than the earlier run, or with one of the two using
+  `sbatch`, `ox run` moved the rows of the jobs in flight to its own address,
+  where `ox status` and `ox cancel` then asked about other jobs. It now submits
+  nothing and names both ways (#85).
 - **An interrupted mixed run submits nothing more, and does not lose a job
   SLURM would not cancel.** After Ctrl+C the jobs that wait their turn are not
   submitted, and the one `sbatch` has at that moment is cancelled as soon as it
@@ -109,9 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ox cancel <job>` reaches a SLURM job of a run that is still going.** It
   cancels the job by its number, with its dependents, and sends no signal on
   its behalf: the `ox` waiting for it keeps its other jobs and ends as a run
-  with a cancelled job does. A job that runs on the submitting host keeps the
-  `SIGTERM` it had. Both the summary line and `--json` now say what was done
-  to each job (#85).
+  with a cancelled job does. A job SLURM has completed by then is named and left
+  to that `ox`. A job that runs on the submitting host keeps the `SIGTERM` it
+  had. Both the summary line and `--json` now say what was done to each job
+  (#85).
 - **`ox cancel` of a job that has not started keeps it from starting.** The run
   in progress used to start it all the same when its turn came, on this host or
   on SLURM. It now ends the job as cancelled, with its dependents, and goes on

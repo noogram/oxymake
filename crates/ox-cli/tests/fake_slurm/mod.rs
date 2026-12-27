@@ -281,7 +281,8 @@ impl Fake {
     }
 
     /// Turn a behaviour of the fake on (`down`, `no_accounting`,
-    /// `sacct_fails_once`, `auto_run`, `refuse_cancel`) or off.
+    /// `sacct_fails_once`, `auto_run`, `refuse_cancel`, `forgot_dependency`)
+    /// or off.
     pub fn flag(&self, name: &str, on: bool) {
         let path = self.at(&format!("slurm/{name}"));
         if on {
@@ -637,6 +638,14 @@ held() {
 # Held open before SLURM has the job, so a second `ox` can start while this
 # one is between its first sbatch and its last.
 if [ -e "$F/hold" ]; then held; fi
+# SLURM refuses a job that waits for one it has forgotten: once, here.
+if [ -e "$F/forgot_dependency" ]; then
+    case "$*" in *--dependency=*)
+        rm "$F/forgot_dependency"
+        echo "sbatch: error: Batch job submission failed: Job dependency problem" >&2
+        exit 1 ;;
+    esac
+fi
 for argument do script="$argument"; done
 # `--array=<indexes>[%<cap>]`: one submission, one task per index.
 array=$(sed -n 's/^#SBATCH --array=//p' "$script" | head -1)

@@ -530,6 +530,9 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
     disk_writer: Option<DiskWriterHandle>,
     claimer: Option<Arc<dyn JobClaim>>,
 ) -> Result<SchedulerResult, OxError> {
+    #[cfg(test)]
+    let _returns = tests::must_return();
+
     // Fail closed for callers bypassing the workflow parser or using a
     // remote executor without the local routing adapter.
     for id in graph.job_ids() {
@@ -705,7 +708,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
     // Armed when graceful shutdown starts: the instant after which any job
     // still in flight is hard-killed. `None` once the escalation has fired
     // (or while no shutdown is in progress).
-    let mut hard_kill_at: Option<Instant> = None;
+    let mut hard_kill_at: Option<tokio::time::Instant> = None;
     let mut escalated = false;
     // Gates this run has already registered with the checker and announced
     // via `GateReached`; the poll loop revisits pending gates every
@@ -1141,7 +1144,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                 } else {
                     grace
                 };
-                hard_kill_at = Some(Instant::now() + wait);
+                hard_kill_at = Some(tokio::time::Instant::now() + wait);
             }
         }
 
@@ -1180,7 +1183,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
             let kill_at = hard_kill_at;
             let hard_kill_fut = async move {
                 match kill_at {
-                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
             };
@@ -1221,7 +1224,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                     }
                     // Arm the bounded escalation: a child deaf to SIGTERM
                     // gets SIGKILL once the grace period elapses.
-                    hard_kill_at = Some(Instant::now() + shutdown_grace());
+                    hard_kill_at = Some(tokio::time::Instant::now() + shutdown_grace());
                     // Don't break — continue the loop to collect completions
                     // from the join_set so finalize_workspace can run.
                 }
@@ -3334,6 +3337,34 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    // -- A run that does not return -------------------------------------------
+
+    /// How long a run may take before [`must_return`] fails the tests.
+    const MUST_RETURN_WITHIN: Duration = Duration::from_secs(60);
+
+    /// Held by every run of these tests until it returns. A scheduler that
+    /// loses a job waits for ever: this ends the test program with a failure
+    /// that names the test, where it would hang until somebody stopped it. It
+    /// reads the machine's clock, because tokio's does not move, once paused,
+    /// while the scheduler keeps itself busy.
+    pub(super) fn must_return() -> std::sync::mpsc::Sender<()> {
+        use std::io::Write as _;
+        let (returned, run) = std::sync::mpsc::channel();
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        std::thread::spawn(move || {
+            let ended = run.recv_timeout(MUST_RETURN_WITHIN);
+            if ended == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                // `eprintln!` would be captured, and lost with the program.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{test}: the run did not return within {MUST_RETURN_WITHIN:?}"
+                );
+                std::process::exit(101);
+            }
+        });
+        returned
+    }
+
     // -- Mock executor -------------------------------------------------------
 
     /// A mock executor for testing that returns configured exit codes per job.
@@ -3345,15 +3376,13 @@ mod tests {
         delay: Option<Duration>,
         /// Count of execute calls (for concurrency verification).
         call_count: AtomicUsize,
+        /// Jobs the backend says were cancelled, whatever their exit code.
+        cancelled: HashSet<String>,
     }
 
     impl MockExecutor {
         fn new() -> Self {
-            Self {
-                results: BTreeMap::new(),
-                delay: None,
-                call_count: AtomicUsize::new(0),
-            }
+            Self::with_results(BTreeMap::new())
         }
 
         fn with_results(results: BTreeMap<String, i32>) -> Self {
@@ -3361,6 +3390,7 @@ mod tests {
                 results,
                 delay: None,
                 call_count: AtomicUsize::new(0),
+                cancelled: HashSet::new(),
             }
         }
     }
@@ -3383,6 +3413,9 @@ mod tests {
         }
         fn capabilities(&self) -> ExecutorCapabilities {
             ExecutorCapabilities::default()
+        }
+        fn ended_cancelled(&self, job_id: &JobId) -> bool {
+            self.cancelled.contains(job_id.as_str())
         }
         fn max_concurrency(&self) -> Option<usize> {
             None
@@ -5719,6 +5752,10 @@ mod tests {
         cancel_signal: Arc<Notify>,
         /// Jobs that exit 0 at once instead of blocking until cancelled.
         instant: HashSet<String>,
+        /// How many kills a job outlives. Such a job ignores cancel() too.
+        outlives: usize,
+        /// When kill() was called.
+        kills: std::sync::Mutex<Vec<tokio::time::Instant>>,
     }
 
     impl ShutdownMockExecutor {
@@ -5728,6 +5765,8 @@ mod tests {
                 started: Arc::new(Notify::new()),
                 cancel_signal: Arc::new(Notify::new()),
                 instant: HashSet::new(),
+                outlives: 0,
+                kills: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -5804,7 +5843,17 @@ mod tests {
         }
         async fn cancel(&self, job_id: &JobId) -> Result<(), MockError> {
             self.cancelled.lock().await.push(job_id.to_string());
-            self.cancel_signal.notify_waiters();
+            if self.outlives == 0 {
+                self.cancel_signal.notify_waiters();
+            }
+            Ok(())
+        }
+        async fn kill(&self, _job_id: &JobId) -> Result<(), MockError> {
+            let mut kills = self.kills.lock().unwrap();
+            kills.push(tokio::time::Instant::now());
+            if kills.len() > self.outlives {
+                self.cancel_signal.notify_waiters();
+            }
             Ok(())
         }
         async fn poll_status(&self, _job_id: &JobId) -> Result<JobStatus, MockError> {
@@ -5869,6 +5918,83 @@ mod tests {
             ),
             Err(_) => {} // Also acceptable — scheduler may return error on shutdown.
         }
+    }
+
+    /// A job deaf to the polite stop is killed when the grace period is over,
+    /// and one that outlives its kill is killed again a grace period later.
+    #[tokio::test(start_paused = true)]
+    async fn a_deaf_job_is_killed_once_per_grace_period() {
+        let graph = JobGraph::build(vec![make_job("deaf", "r", vec![], vec!["o.txt"])]).unwrap();
+        let executor = Arc::new(ShutdownMockExecutor {
+            outlives: 2,
+            ..ShutdownMockExecutor::new()
+        });
+        let shutdown = Arc::new(Notify::new());
+        let (started, signal) = (executor.started.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            started.notified().await;
+            signal.notify_one();
+        });
+        let told = tokio::time::Instant::now();
+
+        let result = run_scheduler_with_cache(
+            &graph,
+            executor.clone(),
+            &SchedulerConfig::default(),
+            &EventBus::new(),
+            &default_ctx(),
+            None,
+            None,
+            None,
+            Some(shutdown),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.cancelled, 1);
+        let kills = executor.kills.lock().unwrap();
+        let after: Vec<u64> = kills.iter().map(|at| (*at - told).as_secs()).collect();
+        let grace = shutdown_grace().as_secs();
+        assert_eq!(after, [grace, 2 * grace, 3 * grace]);
+    }
+
+    /// A job the backend says was cancelled did not fail: it ends cancelled
+    /// with its dependents, its `retries` do not apply, and the run goes on.
+    /// One that had succeeded by then stays a success.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_cancelled_at_its_backend_is_not_tried_again() {
+        let mut stopped = make_job("stopped", "rA", vec![], vec!["a.txt"]);
+        stopped.error_strategy = ErrorStrategy::Retry {
+            count: 3,
+            backoff: Backoff::Constant,
+        };
+        let graph = JobGraph::build(vec![
+            stopped,
+            make_job("after_it", "rB", vec!["a.txt"], vec!["b.txt"]),
+            make_job("done_by_then", "rC", vec![], vec!["c.txt"]),
+        ])
+        .unwrap();
+        let executor = Arc::new(MockExecutor {
+            cancelled: HashSet::from(["stopped".into(), "done_by_then".into()]),
+            ..MockExecutor::with_results(BTreeMap::from([("stopped".into(), 143)]))
+        });
+
+        let result = run_scheduler(
+            &graph,
+            executor.clone(),
+            &SchedulerConfig::default(),
+            &EventBus::new(),
+            &default_ctx(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (result.succeeded, result.failed, result.cancelled),
+            (1, 0, 2)
+        );
+        assert_eq!(executor.call_count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -8933,9 +9059,8 @@ mod tests {
         ];
         let graph = JobGraph::build(jobs).unwrap();
         let executor = Arc::new(MockExecutor {
-            results: BTreeMap::new(),
             delay: Some(Duration::from_secs(4)),
-            call_count: AtomicUsize::new(0),
+            ..MockExecutor::new()
         });
         let bus = EventBus::new();
         let mut rx = bus.subscribe();

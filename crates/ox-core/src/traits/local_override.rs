@@ -213,6 +213,9 @@ mod tests {
         fn endpoint(&self, _: &ConcreteJob) -> Option<String> {
             Some(format!("{}-endpoint", self.name))
         }
+        fn ended_cancelled(&self, _: &JobId) -> bool {
+            self.name == "slurm"
+        }
         async fn init(&self) -> Result<(), ExecError> {
             Ok(())
         }
@@ -323,6 +326,9 @@ mod tests {
         assert_eq!(router.max_concurrency(), Some(2));
         assert!(router.uses_resource_budget(&local));
         assert!(!router.uses_resource_budget(&remote));
+        // Each backend answers for its own jobs.
+        assert!(router.ended_cancelled(&remote.id));
+        assert!(!router.ended_cancelled(&local.id));
         let caps = router.capabilities();
         assert!(!caps.supports_dag_submission);
         assert!(!caps.supports_job_arrays);

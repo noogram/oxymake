@@ -40,6 +40,11 @@ impl Interruption {
         self.asked.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the run was interrupted, for a submission to be tried again.
+    pub(crate) fn asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
+
     /// Stop `sbatch` too. True when a submission was under way: SLURM may
     /// then have a job that nothing names.
     pub fn force(&self) -> bool {
@@ -59,7 +64,7 @@ impl Interruption {
         // the answer finds a submission under way.
         self.submitting.store(true, Ordering::SeqCst);
         let submitting = Submitting(self);
-        (!self.asked.load(Ordering::SeqCst)).then_some(submitting)
+        (!self.asked()).then_some(submitting)
     }
 }
 

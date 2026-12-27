@@ -18,6 +18,7 @@ use ox_core::job_graph::JobGraph;
 use ox_core::model::{JobId, OutputRef};
 use ox_core::resolver::ResolveRequest;
 
+use super::slurm_records::LiveJob;
 use super::{common, slurm_records, submit_lock};
 
 // ---------------------------------------------------------------------------
@@ -76,9 +77,13 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
 
     // Jobs that have ended are not cancelled. When SLURM cannot say, the
     // attempt to cancel below decides.
-    if let Err(error) = slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
-        eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
-    }
+    let live = match slurm_records::reconcile(&db, || slurm_records::file_token(&args.file)) {
+        Ok(reconciled) => reconciled.live,
+        Err(error) => {
+            eprintln!("Warning: SLURM did not say which jobs have ended: {error:#}");
+            HashMap::new()
+        }
+    };
 
     // Collect PIDs of running jobs before cancelling so we can send signals.
     let running_before = db.running_jobs_detail()?;
@@ -90,6 +95,15 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         let session_id = resolve_session_id(&db, args.session)?;
         db.cancellable_job_ids(args.rule.as_deref(), session_id.as_deref())?
     };
+    // One that SLURM has completed is not cancelled either. Its row still says
+    // `running` when an `ox` waits for it: that one has yet to ask SLURM, and
+    // writes the end (#85).
+    let (completed, selected): (Vec<String>, Vec<String>) = selected
+        .into_iter()
+        .partition(|id| live.get(id).is_some_and(LiveJob::completed_at_slurm));
+    for id in &completed {
+        eprintln!("{id}: SLURM has completed it, so it is not cancelled");
+    }
     // A queued remote driver must be stopped before local rows are cancelled.
     // A failed stop leaves those rows retryable. One Ray driver owns the DAG,
     // so selecting any member also cancels its active siblings.
@@ -113,7 +127,7 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     // still this run's: a later run that submits the job again takes that row
     // over, and the hours of the cancelled attempt belong to this one.
     slurm_records::record_cancelled(&db, &cancelled_ids)?;
-    slurm_records::close_runs(&db)?;
+    slurm_records::close_runs(&db, None)?;
 
     // Send SIGTERM to processes that were running (not just pending).
     //
