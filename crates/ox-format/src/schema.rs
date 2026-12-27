@@ -250,7 +250,7 @@ pub(crate) fn structural(
                     ),
                 ));
             }
-            resource_value(child, path, &format!("{location}.{key}"))?;
+            resource_value(child, path, &format!("{location}.{key}"), key)?;
         }
         return Ok(());
     }
@@ -282,7 +282,7 @@ pub(crate) fn structural(
             ("rule", "resources") => {
                 if let Some(resources) = child.as_table() {
                     for (name, value) in resources {
-                        resource_value(value, path, &format!("{at}.{name}"))?;
+                        resource_value(value, path, &format!("{at}.{name}"), name)?;
                     }
                 }
             }
@@ -326,11 +326,16 @@ pub(crate) fn structural(
     Ok(())
 }
 
-fn resource_value(value: &Value, path: &Path, location: &str) -> Result<(), ParseError> {
-    if !matches!(
+/// `exclusive` is the one resource key that takes a boolean — a node of the
+/// rule's own, or `false` to drop the option the configuration set (#89).
+/// Which words it accepts besides is checked when the rule is parsed, so that a
+/// schema 1 file, which never reaches this function, is held to the same ones.
+fn resource_value(value: &Value, path: &Path, location: &str, key: &str) -> Result<(), ParseError> {
+    let accepted = matches!(
         value,
         Value::Integer(_) | Value::Float(_) | Value::String(_)
-    ) {
+    ) || (key == crate::parse::EXCLUSIVE && matches!(value, Value::Boolean(_)));
+    if !accepted {
         return Err(error(
             path,
             format!(

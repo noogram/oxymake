@@ -395,9 +395,10 @@ async fn slurmrestd_says_extra_flags_it_cannot_send() {
         "a mapped extra flag is sent, not reported: {printed}"
     );
 
-    // `--exclusive` has no field: it reaches the script and nothing else.
+    // `--contiguous` has no field: it reaches the script and nothing else.
+    // (`--exclusive` had none either until #89 gave it the `shared` field.)
     let (_bodies, _dir, _staging, printed) =
-        rest_submissions("extra_flags = [\"--exclusive\"]\n").await;
+        rest_submissions("extra_flags = [\"--contiguous\"]\n").await;
     let said: Vec<&str> = printed
         .lines()
         .filter(|l| l.contains("extra_flags"))
@@ -407,7 +408,7 @@ async fn slurmrestd_says_extra_flags_it_cannot_send() {
         1,
         "one warning per run, naming the entry: {printed}"
     );
-    assert!(said[0].contains("--exclusive"), "{printed}");
+    assert!(said[0].contains("--contiguous"), "{printed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

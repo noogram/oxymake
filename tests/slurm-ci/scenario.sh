@@ -706,6 +706,75 @@ TOML
 fi
 
 # =================================================================================
+# A rule asks for a node of its own. `scontrol show job` prints OverSubscribe=NO
+# for an exclusive job and OK for one that did not ask, in both submission
+# modes: the field is read while the controller still has the job (#89).
+# =================================================================================
+say "exclusive: one rule takes a whole node, the other does not, in both modes"
+# The exclusive job holds the single node of this cluster, so its neighbour
+# waits for it; both are in the controller while `scontrol` is read.
+over_subscribe_of() {
+    scontrol show job "$1" 2> /dev/null | tr ' ' '\n' | sed -n 's/^OverSubscribe=//p' | head -1
+}
+exclusive_graph() {
+    project "$1" "${2:-no}"
+    cat >> "$1/Oxymakefile.toml" <<'TOML'
+[rule.whole]
+output = ["whole.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00", exclusive = true }
+shell = """
+sleep 20
+echo whole > {output}
+"""
+
+[rule.share]
+input = ["whole.txt"]
+output = ["share.txt"]
+resources = { cpus = 1, mem_mb = 128, time = "0:05:00" }
+shell = """
+cp -f {input} {output}
+"""
+TOML
+}
+# $1 names the mode for the report, $2 and the rest are the run's own options.
+exclusive_step() {
+    local mode=$1 dir=$WORK/exclusive-$1 before whole_job share_job whole_over share_over rc
+    shift
+    exclusive_graph "$dir" "$mode"
+    before=$(next_id)
+    (cd "$dir" && "$OX" run share.txt --executor slurm "$@" > run.log 2>&1)
+    rc=$?
+    whole_job=$(job_named "$before" whole || true)
+    share_job=$(job_named "$before" share || true)
+    whole_over=$(over_subscribe_of "$whole_job")
+    share_over=$(over_subscribe_of "$share_job")
+    echo "   $mode: ox run exited $rc; whole=$whole_job($whole_over) share=$share_job($share_over)"
+    if [ "$whole_over" = NO ]; then
+        ok "exclusive-asked-$mode"
+    else
+        ko "exclusive-asked-$mode" \
+            "scontrol says OverSubscribe='$whole_over' for the exclusive job $whole_job, expected NO: $(tail -3 "$dir/run.log" | tr '\n' ' ')"
+    fi
+    if [ -n "$share_over" ] && [ "$share_over" != NO ]; then
+        ok "exclusive-not-asked-$mode"
+    else
+        ko "exclusive-not-asked-$mode" \
+            "scontrol says OverSubscribe='$share_over' for the ordinary job $share_job, which does not tell it from the exclusive one"
+    fi
+    until_true 300 queue_empty || echo "   the $mode exclusive graph was still in flight after 300 s"
+}
+exclusive_step sbatch
+if ! listening "$REST_PORT" && [ "${OX_CI_REQUIRE_REST:-no}" != yes ]; then
+    for name in exclusive-asked-rest exclusive-not-asked-rest; do
+        skip "$name" "nothing listens on $REST_URL"
+    done
+else
+    # `project … rest` gives the file its `api_url` and `token_cmd`, as the
+    # slurmrestd step below does.
+    exclusive_step rest
+fi
+
+# =================================================================================
 # 7. The environment a rule declares, prepared here and entered there. The
 # compute nodes of many sites have no route to the network: the job script must
 # neither resolve nor download anything (#73).

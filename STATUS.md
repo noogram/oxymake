@@ -179,6 +179,10 @@ bump and a `CHANGELOG.md` entry:
   process asks SLURM, added with #70.
 - `constraint`, `account` and `hint` in a rule's `resources` — SLURM-only
   keys, added with #70.
+- `exclusive` in a rule's `resources` — `true`, `false`, `"user"`, `"mcs"` or
+  `"topo"`: a node of the rule's own on SLURM, added with #89. It is the one
+  resource key that takes a boolean. A local run accepts it and does nothing
+  with it.
 - `resume` (`attempts`, `notice`) in a rule — how many executions a SLURM job
   may use when it reaches its time limit, added with #72. Every other executor
   ignores it.

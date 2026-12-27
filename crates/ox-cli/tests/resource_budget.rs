@@ -357,3 +357,43 @@ fn failed_logs_continue_past_missing_file() {
         .stdout(predicate::str::contains("==> b_present <=="))
         .stdout(predicate::str::contains("surviving failure detail"));
 }
+
+/// A local run accepts `exclusive`, which only SLURM applies, and does nothing
+/// with it: the command is the one the rule declares, and nothing is said about
+/// a key this executor ignores (#89).
+#[test]
+fn a_local_run_accepts_exclusive_and_does_nothing_with_it() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Oxymakefile.toml"),
+        r#"ox_version = "0.1"
+
+[rule.whole]
+output = ["a.out"]
+resources = { cpu = 1, exclusive = true }
+shell = "echo $# > a.out"
+"#,
+    )
+    .unwrap();
+
+    let output = ox()
+        .current_dir(dir.path())
+        .args(["run", "a.out"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.out")).unwrap().trim(),
+        "0",
+        "the command was given an argument it did not ask for"
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !said.to_lowercase().contains("exclusive"),
+        "a local run said something about `exclusive`: {said}"
+    );
+}
