@@ -1866,7 +1866,8 @@ export OX_SESSION_LEASE_SECS=5
 # `prep` runs here and writes what the SLURM rules read. The SLURM rules sleep,
 # so `ox` can be killed while its job is still queued or has just started —
 # which of the two depends on how busy the cluster is, and both are asserted
-# below.
+# below. `tail` runs here as well, after `train`: a run that still has it to do
+# when `prep` is done is a mixed run again.
 mixed_project() {
     project "$1"
     # Still inside [executor.slurm]: the default 30 s would make every step of
@@ -1890,6 +1891,12 @@ input = ["prep.txt"]
 output = ["eval.txt"]
 resources = { cpus = 1, mem_mb = 256, time = "0:10:00" }
 shell = "sleep 20 && cat prep.txt > eval.txt"
+
+[rule.tail]
+input = ["train.txt"]
+output = ["tail.txt"]
+executor = "local"
+shell = "cat train.txt > tail.txt"
 TOML
 }
 
@@ -1957,10 +1964,12 @@ else
 fi
 
 # --- killed while the job runs ---------------------------------------------------
+# `tail` makes the second run a mixed one too, so it is the scheduler that takes
+# the job over here; above, it was the submission of a whole graph.
 MIXRUN=$WORK/mixed-killed-running
 mixed_project "$MIXRUN"
 mixrun_before=$(next_id)
-(cd "$MIXRUN" && exec "$OX" run train.txt --executor slurm > run-un.log 2>&1) &
+(cd "$MIXRUN" && exec "$OX" run tail.txt --executor slurm > run-un.log 2>&1) &
 mixrun_pid=$!
 until_true 180 recorded_submissions "$MIXRUN" 1 || true
 mixrun_sub=$(submission_for "$MIXRUN" train)
@@ -1974,18 +1983,18 @@ else
         echo "   job $mixrun_sub was not running after 180 s"
     kill -KILL "$mixrun_pid" 2> /dev/null
     wait "$mixrun_pid" 2> /dev/null
-    (cd "$MIXRUN" && "$OX" run train.txt --executor slurm > run-deux.log 2>&1) || true
+    (cd "$MIXRUN" && "$OX" run tail.txt --executor slurm > run-deux.log 2>&1) || true
     until_true 300 is_over "$mixrun_sub" || echo "   job $mixrun_sub had not ended after 300 s"
     until_true 120 ox_completed "$MIXRUN" train ||
         echo "   ox did not report train completed after 120 s"
     mixrun_jobs=$(jobs_since "$mixrun_before")
     mixrun_says=$(units_say "$MIXRUN")
-    if [ "$mixrun_jobs" = 1 ] && [ -s "$MIXRUN/train.txt" ] &&
+    if [ "$mixrun_jobs" = 1 ] && [ -s "$MIXRUN/tail.txt" ] &&
         [ "${mixrun_says#*train=completed}" != "$mixrun_says" ]; then
         ok mixed-killed-running-submits-once
     else
         ko mixed-killed-running-submits-once \
-            "$mixrun_jobs job(s) since the kill, ox status says '$mixrun_says'"
+            "$mixrun_jobs job(s) since the kill, ox status says '$mixrun_says': $(tail -3 "$MIXRUN/run-deux.log" | tr '\n' ' ')"
     fi
 fi
 
