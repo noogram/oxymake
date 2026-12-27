@@ -207,6 +207,18 @@ impl Fake {
         self.calls("sbatch").len()
     }
 
+    /// Whether the last `sbatch` called still runs. The script cannot say it
+    /// was stopped: `ox` is gone, and it would write to a closed pipe.
+    pub fn sbatch_runs(&self) -> bool {
+        let pid = fs::read_to_string(self.at("slurm/sbatch_pid")).unwrap();
+        StdCommand::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
     /// Wait until the fake has `count` submissions, then kill `child` with
     /// SIGKILL, as a lost login node does. Fails rather than hangs.
     pub fn kill_after_submission(&self, child: &mut Child, count: usize) {
@@ -619,8 +631,7 @@ pub fn json(bytes: &[u8]) -> Value {
 
 /// `sbatch --parsable [--dependency=afterok:…] [--kill-on-invalid-dep=yes] <script>`
 pub const SBATCH: &str = r#"
-# Before the call is counted: a test stops this script once it sees the call.
-trap 'touch "$F/sbatch_stopped"; exit 143' TERM
+echo $$ > "$F/sbatch_pid"
 echo "sbatch $*" >> "$F/calls"
 date +%s >> "$F/sbatch_times"
 if [ -e "$F/down" ]; then
