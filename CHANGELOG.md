@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it would otherwise have had from the script itself, so a stopped or a resumed
   job behaves as it does under `bash`. A rule that declares no shell keeps its
   job script byte for byte (#88).
+- **A Python `run` block on SLURM has the objects it has elsewhere**: `input`,
+  `output`, `params`, `wildcards`, `threads`, `resources` and `log`. The job
+  script left them out, so the block stopped with a `NameError` after its wait
+  in the queue. A `call` rule, which always failed there, is now refused before
+  anything is submitted: `ox run` names the rule and what to write instead. A
+  rule that is up to date, or that declares `executor = "local"`, stops nothing
+  (#101).
 - **A result is cached under the inputs it was computed from.** `ox run` hashed
   a job's inputs when it decided whether the job had to run and kept those
   hashes for the whole run. A job can start long after that decision — waiting

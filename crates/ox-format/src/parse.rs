@@ -1745,8 +1745,7 @@ fn parse_resources(
             toml::Value::Integer(i) => ResourceValue::Int(*i),
             toml::Value::Float(f) => ResourceValue::Float((*f).into()),
             toml::Value::String(s) => ResourceValue::Str(s.clone()),
-            // The word, which the SLURM backend reads back.
-            toml::Value::Boolean(b) => ResourceValue::Str(b.to_string()),
+            // A boolean becomes its word, which the SLURM backend reads back.
             _ => ResourceValue::Str(v.to_string()),
         };
         out.insert(k.clone(), rv);
