@@ -16,6 +16,10 @@ ox-cache = { path = "../ox-cache" }
 ox-plan = { path = "../ox-plan" }
 thiserror.workspace = true
 regex.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
