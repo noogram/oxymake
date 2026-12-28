@@ -25,6 +25,7 @@
 //! - [`SessionBuilder`]: configure and resolve a build with sensible defaults
 //! - [`Session`]: the resolved build graph, ready for inspection
 //! - [`plan`]: topologically-ordered job list for dry-run analysis
+//! - [`execution::determine_execution`]: what a run would execute, and why
 //! - [`ApiError`]: unified error type across all internal crates
 //! - Re-exports of the key types callers need from inner crates
 //!
@@ -37,6 +38,7 @@
 pub mod builder;
 pub mod discover;
 pub mod error;
+pub mod execution;
 pub mod resolution;
 pub mod run;
 

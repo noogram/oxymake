@@ -100,6 +100,13 @@ pub struct CacheStore {
     validation: CacheValidation,
     /// In-memory session cache for input file hashes (avoids repeated SQLite lookups).
     input_memo: HashMap<PathBuf, Memo>,
+    /// Whether this store was opened read-only. A reader cannot write the
+    /// marker a missing output leaves behind, and does not need to: the
+    /// marker only serves a comparison made after a rebuild (#19), which no
+    /// reader makes. Without this, the write fails and reading a project
+    /// whose output was deleted reports no cache entry instead of the
+    /// missing output (#98).
+    read_only: bool,
 }
 
 /// What a memoized input hash was computed from.
@@ -274,6 +281,7 @@ impl CacheStore {
             cache_dir,
             validation,
             input_memo: HashMap::new(),
+            read_only: true,
         })
     }
 
@@ -355,6 +363,7 @@ impl CacheStore {
             cache_dir,
             validation,
             input_memo: HashMap::new(),
+            read_only: false,
         };
         store.migrate_json_if_needed()?;
         Ok(store)
@@ -574,14 +583,16 @@ impl CacheStore {
                 // output in the retained entry, including missing outputs after
                 // this one that this check has not reached. Keep the marker until
                 // a successful record replaces it.
-                self.conn
-                    .execute(
-                        "UPDATE output_records SET size = -1 WHERE cache_key = ?1",
-                        params![cache_key.as_str()],
-                    )
-                    .map_err(|e| {
-                        CacheError::Manifest(format!("sqlite invalidate metadata: {e}"))
-                    })?;
+                if !self.read_only {
+                    self.conn
+                        .execute(
+                            "UPDATE output_records SET size = -1 WHERE cache_key = ?1",
+                            params![cache_key.as_str()],
+                        )
+                        .map_err(|e| {
+                            CacheError::Manifest(format!("sqlite invalidate metadata: {e}"))
+                        })?;
+                }
                 return Ok(CacheHitStatus::OutputMissing { path: key });
             }
 

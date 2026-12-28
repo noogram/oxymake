@@ -30,7 +30,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "ox_plan".into(),
-            description: "Show the execution plan without running. Resolves the DAG and reports what would execute, what is cached, and the dependency structure.".into(),
+            description: "Show the execution plan without running. Resolves the DAG, reads the cache read-only, and reports for every job whether it would execute — with the reason — or is already cached.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -253,6 +253,28 @@ fn handle_status(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallRes
 }
 
 fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResult> {
+    // A pattern that does not compile is named before anything is resolved,
+    // so an agent cannot read a regular-expression mistake as an empty plan.
+    let selector = match args.get("rule").and_then(|value| value.as_str()) {
+        Some(pattern) => match ox_api::execution::RuleSelector::parse(pattern) {
+            Ok(selector) => Some(selector),
+            Err(error) => {
+                let mut refused = ToolCallResult::json(&json!({
+                    "error": {
+                        "code": "INVALID_RULE",
+                        "message": format!("rule '{pattern}' is not a regular expression: {error}"),
+                        "hint": "Give an exact rule name, or a regular expression between slashes."
+                    }
+                }));
+                // The caller gave a wrong argument: the call failed, and a
+                // client that reads nothing but `isError` must see that.
+                refused.is_error = Some(true);
+                return Ok(refused);
+            }
+        },
+        None => None,
+    };
+
     let file = workdir.join("Oxymakefile.toml");
     if !file.exists() {
         return Ok(ToolCallResult::json(&json!({
@@ -316,21 +338,43 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
     let job_graph = ox_core::job_graph::JobGraph::build(resolve_result.jobs)
         .context("failed to build JobGraph")?;
 
+    // The same decision `ox plan` and `ox run` make, on the same cache. The
+    // store is opened read-only and only when the project has one: reading a
+    // project that never ran must create nothing.
+    let validation = ox_api::execution::resolve_cache_validation(None, &request.config)?;
+    let oxymake_dir = workdir.join(".oxymake");
+    let mut store = if validation != ox_cache::CacheValidation::Mtime
+        && oxymake_dir.join("cache/cache.db").exists()
+    {
+        ox_cache::CacheStore::open_read_only(&oxymake_dir, validation).ok()
+    } else {
+        None
+    };
+    let execution =
+        ox_api::execution::determine_execution(&job_graph, true, validation, store.as_mut(), None);
+
     let topo = job_graph.topological_order().unwrap_or_default();
     let nodes: Vec<serde_json::Value> = topo
         .iter()
         .filter_map(|job_id| {
             let job = job_graph.get_job(job_id)?;
+            if let Some(selector) = &selector
+                && !selector.matches(job.rule.as_str())
+            {
+                return None;
+            }
             let outputs: Vec<String> = job.outputs.iter().map(format_output_ref).collect();
             let inputs: Vec<String> = job
                 .inputs
                 .iter()
                 .map(|i| format_output_ref_inner(&i.reference))
                 .collect();
+            let cached = execution.skip_jobs.contains(job_id);
             Some(json!({
                 "id": job_id.as_str(),
                 "rule": job.rule.as_str(),
-                "status": "to_run",
+                "status": if cached { "cached" } else { "to_run" },
+                "reason": execution.run_reasons.get(job_id).map(ToString::to_string),
                 "inputs": inputs,
                 "outputs": outputs,
                 "tags": job.wildcards,
@@ -338,11 +382,15 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         })
         .collect();
 
+    let cached = nodes
+        .iter()
+        .filter(|node| node["status"] == "cached")
+        .count();
     Ok(ToolCallResult::json(&json!({
         "level": "jobs",
         "total_nodes": nodes.len(),
-        "to_run": nodes.len(),
-        "cached": 0,
+        "to_run": nodes.len() - cached,
+        "cached": cached,
         "nodes": nodes,
     })))
 }
@@ -1191,6 +1239,58 @@ shell = "cat {input} > {output}"
         let text = &result.content[0].text;
         let v: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(v["error"]["code"], "OXYMAKEFILE_NOT_FOUND");
+    }
+
+    /// `rule` keeps the jobs of the rules it names. What is cached needs the
+    /// real program, which reads the paths a rule declares from its own
+    /// directory; the rules a plan is about can be read from here.
+    #[test]
+    fn handle_plan_keeps_the_rules_the_filter_names() {
+        let dir = workdir_with_oxymakefile();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+        for (rule, kept) in [("build", 1), ("other", 0), ("/^bui/", 1), ("/zzz/", 0)] {
+            let plan = handle_plan(&json!({"rule": rule}), dir.path()).unwrap();
+            let plan: serde_json::Value = serde_json::from_str(&plan.content[0].text).unwrap();
+            assert_eq!(plan["total_nodes"], kept, "{rule}: {plan}");
+            assert_eq!(
+                plan["nodes"].as_array().unwrap().len(),
+                kept,
+                "{rule}: {plan}"
+            );
+        }
+    }
+
+    /// A regular expression that does not compile is an error that names it,
+    /// not a plan with nothing in it.
+    #[test]
+    fn handle_plan_names_a_rule_expression_that_does_not_compile() {
+        let dir = workdir_with_oxymakefile();
+        let refused = handle_plan(&json!({"rule": "/[/"}), dir.path()).unwrap();
+        assert_eq!(refused.is_error, Some(true));
+        let plan: serde_json::Value = serde_json::from_str(&refused.content[0].text).unwrap();
+        assert_eq!(plan["error"]["code"], "INVALID_RULE", "{plan}");
+        assert!(
+            plan["error"]["message"].as_str().unwrap().contains("/[/"),
+            "{plan}"
+        );
+        assert!(plan["nodes"].is_null(), "{plan}");
+    }
+
+    /// Every job of a project that never ran says why it would run.
+    #[test]
+    fn handle_plan_gives_a_reason_for_every_job_it_would_run() {
+        let dir = workdir_with_oxymakefile();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+        let plan = handle_plan(&json!({}), dir.path()).unwrap();
+        let plan: serde_json::Value = serde_json::from_str(&plan.content[0].text).unwrap();
+        assert_eq!(plan["to_run"], plan["total_nodes"], "{plan}");
+        assert_eq!(plan["cached"], 0, "{plan}");
+        for node in plan["nodes"].as_array().unwrap() {
+            assert_eq!(node["status"], "to_run", "{plan}");
+            assert!(node["reason"].is_string(), "{plan}");
+        }
     }
 
     // -- handle_explain tests --
