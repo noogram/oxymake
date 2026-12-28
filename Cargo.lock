@@ -1879,14 +1879,18 @@ checksum = "d211803b9b6b570f68772237e415a029d5a50c65d382910b879fb19d3271f94d"
 name = "ox-api"
 version = "0.10.0"
 dependencies = [
+ "anyhow",
+ "blake3",
  "ox-cache",
  "ox-core",
  "ox-format",
  "ox-plan",
  "ox-state",
  "regex",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

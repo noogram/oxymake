@@ -33,7 +33,7 @@ receives the job's cache key from its caller, reads the `cache_entries` row for
 that key from the local `cache.db`, and fetches the blobs named in its
 `output_records`.
 Without a local row it returns `false` and the job runs. It is called from two
-places: the planning pre-scan (`execution_plan::determine_execution`, which
+places: the planning pre-scan (`ox_api::execution::determine_execution`, which
 walks the job graph in topological order) and the scheduler's cache check
 (`SchedulerCache::check_with_reason`). Publication happens in
 `SchedulerCache::record_with_hashes`: after the local row is written, each

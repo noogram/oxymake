@@ -172,7 +172,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
     } else {
         None
     };
-    let execution = super::execution_plan::determine_execution(
+    let execution = ox_api::execution::determine_execution(
         &job_graph,
         cache_enabled,
         cache_validation,
