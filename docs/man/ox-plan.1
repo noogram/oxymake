@@ -4,7 +4,7 @@
 .SH NAME
 ox\-plan \- Show the execution plan without running
 .SH SYNOPSIS
-\fBox\-plan\fR [\fB\-\-level\fR] [\fB\-\-no\-optimize\fR] [\fB\-\-json\fR] [\fB\-f\fR|\fB\-\-file\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fITARGETS\fR] 
+\fBox\-plan\fR [\fB\-\-level\fR] [\fB\-\-no\-optimize\fR] [\fB\-\-set\fR] [\fB\-\-profile\fR] [\fB\-\-json\fR] [\fB\-f\fR|\fB\-\-file\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fITARGETS\fR] 
 .SH DESCRIPTION
 Show the execution plan without running
 .SH OPTIONS
@@ -14,6 +14,12 @@ Plan detail level: rules, jobs, or optimized (default)
 .TP
 \fB\-\-no\-optimize\fR
 Skip optimization passes
+.TP
+\fB\-\-set\fR \fI<KEY=VALUE>\fR
+Override a value of `[config]`, as `ox run \-\-set` does
+.TP
+\fB\-\-profile\fR \fI<NAME>\fR
+Plan with a named profile, as `ox run \-\-profile` does
 .TP
 \fB\-\-json\fR
 Output NDJSON
