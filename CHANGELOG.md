@@ -62,6 +62,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `ox_plan` tool of `ox serve --mcp` reads the cache.** It answered
+  `to_run` for every job and `cached: 0` whatever the project held, so an agent
+  that asked what a run would do was told to recompute everything, and its
+  `rule` argument was not read at all. Each node now carries `status`
+  (`cached` or `to_run`) and, for a job that would run, `reason` — the words
+  `ox plan --json` uses — and `to_run` and `cached` count the nodes listed.
+  `rule` keeps the jobs of the rules it names, by exact name or by `/regex/`;
+  an expression that does not compile is an error naming it. The decision is
+  the one `ox run` and `ox plan` make: it moved to `ox-api`, which both the
+  command line and the server call. The server also enters its `--workdir`
+  before serving, because the paths a rule declares and the cache key are read
+  from the directory of the process; a `--workdir` it cannot enter stops it
+  with an error naming the directory (#98).
+- **A plan read from a cache opened read-only names a deleted output.** A
+  missing output leaves a marker in the cache for the comparison made after the
+  rebuild, and writing it failed on a store opened read-only — so `ox_plan` and
+  `ox run --dry-run` reported `no cache entry` where `ox plan` reported `output
+  missing: <path>`. A reader does not make that comparison and no longer writes
+  the marker; what it reports is what `ox plan` reports (#98).
 - **A rule's `shell_executable` runs the command on SLURM.** The job script now
   runs it as `<shell> -c <command>`, with the shell options and the SIGTERM trap
   it would otherwise have had from the script itself, so a stopped or a resumed

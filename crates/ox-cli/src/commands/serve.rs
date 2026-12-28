@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use ox_mcp::{LogLevel, ServerConfig};
 
@@ -26,10 +26,23 @@ pub fn cmd_serve(args: ServeArgs) -> Result<()> {
         bail!("ox serve requires --mcp flag. Usage: ox serve --mcp");
     }
 
+    // The jobs a tool inspects carry the paths their rules declare, and the
+    // cache key is computed against the directory of the process: a server
+    // that stayed elsewhere would answer about other files, or about none.
+    // Enter the directory it serves, once, before serving it.
     let workdir = match args.workdir {
-        Some(ref p) => PathBuf::from(p),
+        Some(ref p) => {
+            let path = PathBuf::from(p);
+            std::fs::canonicalize(&path).with_context(|| format!("--workdir {}", path.display()))?
+        }
         None => std::env::current_dir()?,
     };
+    std::env::set_current_dir(&workdir)
+        .with_context(|| format!("cannot enter --workdir {}", workdir.display()))?;
+    // `canonicalize` resolves the links of the path it is given; the process
+    // directory may still be reported through another one. Serve the
+    // directory as the process reads it, so both name the same files.
+    let workdir = std::env::current_dir()?;
 
     let log_level = match args.log_level.as_str() {
         "quiet" | "none" => LogLevel::Quiet,
