@@ -24,6 +24,7 @@ ox lock generate -f path/Oxymakefile.toml
 |------|-------------|
 | `-f, --file <FILE>` | Oxymakefile path (default: `Oxymakefile.toml`) |
 | `-o, --output <OUTPUT>` | Output lockfile path (default: `ox.lock` next to the Oxymakefile) |
+| `--json` | Structured JSON instead of text |
 
 ### `ox lock verify`
 
@@ -40,6 +41,7 @@ ox lock verify -l locks/my.lock         # Verify against a custom lockfile
 |------|-------------|
 | `-f, --file <FILE>` | Oxymakefile path (default: `Oxymakefile.toml`) |
 | `-l, --lockfile <LOCKFILE>` | Lockfile path (default: `ox.lock` next to the Oxymakefile) |
+| `--json` | Structured JSON, with the list of mismatches |
 
 **Exit codes:**
 - `0` — Lock matches current state

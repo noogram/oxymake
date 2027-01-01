@@ -12,7 +12,7 @@
 treats every `0.X.Y → 0.(X+1).0` bump as potentially breaking. We use that
 window to consolidate the unstable surfaces below.
 
-**Last reviewed:** 2026-05-27 (per the §M8 public-contracts decision).
+**Last reviewed:** 2027-01-01, against 0.11.0.
 Re-read every 8 weeks or at every minor-version bump, whichever comes first.
 
 ---
@@ -37,7 +37,7 @@ Each surface is detailed below. **Anything not explicitly listed under
 
 ## 1. `ox` CLI subcommands and flags
 
-The `ox` binary exposes 27 subcommands today (see `crates/ox-cli/src/lib.rs`).
+The `ox` binary exposes 29 subcommands today (see `crates/ox-cli/src/lib.rs`).
 
 ### Stable today
 
@@ -280,7 +280,6 @@ object per line (NDJSON). The schema lives in
 
 - `run_started`
 - `job_planned`
-- `job_queued`
 - `job_started`
 - `job_completed`
 - `job_failed`
@@ -288,11 +287,11 @@ object per line (NDJSON). The schema lives in
 - `gate_reached`
 - `gate_approved`
 - `run_completed`
-- `run_failed`
-- `run_summary` (terminal event)
 
-These twelve event names will not be removed or renamed without a minor
-bump and a `CHANGELOG.md` entry.
+These nine event names will not be removed or renamed without a minor
+bump and a `CHANGELOG.md` entry. `job_queued`, `run_failed` and `run_summary`
+are defined in the schema and reserved; `ox run` does not emit them. A run ends
+with `run_completed`, also when it failed.
 
 ### Stable today (required payload fields)
 
@@ -310,8 +309,7 @@ bump and a `CHANGELOG.md` entry.
   a terminal run may leave one not run when an upstream is byte-identical.
 - `job_*` events always carry `"job_id"` (string).
 - `run_completed` always carries `total`, `succeeded`, `failed`, `skipped`,
-  and `duration_ms`; `run_summary` carries the same counts with `total_jobs`
-  instead of `total`. `run_completed` also carries terminal `status`
+  and `duration_ms`. It also carries terminal `status`
   (`success`, `all_cached`, `failed`, or `interrupted`). `all_cached` means
   nothing ran and every skipped job was a cache hit; a run whose other skips
   are jobs excluded by `--until` / `--omit-from` is `success`.
@@ -321,7 +319,7 @@ bump and a `CHANGELOG.md` entry.
 - All other payload fields are unstable in name and shape. New fields
   may be added at any time; consumers must ignore unknown keys.
 - The order of events within a run beyond the obvious causal order
-  (`run_started` first, `run_summary` last) is unstable.
+  (`run_started` first, `run_completed` last) is unstable.
 
 ### Forward compatibility
 

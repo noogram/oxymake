@@ -1,7 +1,7 @@
 # Quickstart
 
 Get up and running with OxyMake in under five minutes. This guide covers
-only features that are tested and working in v0.1.0.
+the essential commands.
 
 ## Install
 
@@ -97,7 +97,11 @@ Output:
 ```
 Dry run: 2 job(s) would execute for 2 target(s)
   [process-B] rule=process outputs=[results/B.txt]
+    execution (shell):
+      | sort data/B.csv > results/B.txt
   [process-A] rule=process outputs=[results/A.txt]
+    execution (shell):
+      | sort data/A.csv > results/A.txt
 ```
 
 ## Run

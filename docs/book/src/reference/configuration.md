@@ -115,6 +115,7 @@ The `.oxymake/` directory contains:
 .oxymake/
   state.db          # SQLite execution state + audit log
   cache/            # Content-addressable output cache
+  locks/            # One lock file per output path of a local job
   logs/             # Per-rule stdout/stderr
   events/           # NDJSON run event streams
   runs/             # Per-run staging: Ray drivers and task records,

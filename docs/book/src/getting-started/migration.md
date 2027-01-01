@@ -26,8 +26,8 @@ ox lint -f Oxymakefile.toml
 ```
 
 Use `environment = { uv = "requirements.txt" }` for the software backend.
-There is no variables table yet, and rule `env` is rejected in schema 2. Keep
-any existing shell assignments in the command. Schema 2 supports
+Environment variables of the command go in the root `[env]` table or in the
+`env` of a rule, in both schemas. Schema 2 supports
 [named resource classes](../reference/format.md#named-resource-classes-schema-2).
 Migrate each file that declares or references a class: schema 1 ignores those
 fields and warns. Overrides preserve the class spelling, so rule `cpus = 6`
