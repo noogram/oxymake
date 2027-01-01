@@ -209,7 +209,8 @@ mod tests {
             .map(|i| JobRecord {
                 id: format!("j{i}"),
                 rule_name: "build".into(),
-                wildcards: "{}".into(), tags: "{}".into(),
+                wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             })
