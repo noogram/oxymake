@@ -1,9 +1,10 @@
 //! Implementation of `ox cancel` — cancel running or pending jobs.
 //!
-//! Supports three modes:
+//! Supports four modes:
 //! - `ox cancel <job-name>...` — cancel specific jobs and their downstream dependents
 //! - `ox cancel --all` — cancel every running/pending job
 //! - `ox cancel --rule <name>` — cancel all jobs for a rule (legacy)
+//! - `ox cancel --where KEY=VALUE` — cancel the jobs that carry those tags
 //!
 //! A name is read against `state.db` first and the Oxymakefile only after, so
 //! a running job is reachable whatever the workflow's default targets select,
@@ -37,9 +38,18 @@ pub struct CancelArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// Filter by tag (KEY=VALUE)
-    #[arg(long = "where", value_name = "KEY=VALUE")]
-    pub filters: Vec<String>,
+    /// Filter by tag (KEY=VALUE, repeatable; a job must carry all of them)
+    ///
+    /// Selects among the running and pending jobs `state.db` holds, and
+    /// combines with --rule and --session. Not with job names or --all,
+    /// which select jobs of their own.
+    #[arg(
+        long = "where",
+        value_name = "KEY=VALUE",
+        value_parser = common::parse_tag_filter,
+        conflicts_with_all = ["names", "all"],
+    )]
+    pub filters: Vec<(String, String)>,
 
     /// Cancel only jobs for this rule
     #[arg(long)]
@@ -93,7 +103,8 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         select_by_names(&args, &db)?
     } else {
         let session_id = resolve_session_id(&db, args.session)?;
-        db.cancellable_job_ids(args.rule.as_deref(), session_id.as_deref())?
+        let cancellable = db.cancellable_job_ids(args.rule.as_deref(), session_id.as_deref())?;
+        select_by_tags(&db, cancellable, &args.filters)?
     };
     // One that SLURM has completed is not cancelled either. Its row still says
     // `running` when an `ox` waits for it: that one has yet to ask SLURM, and
@@ -179,7 +190,14 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else if cancelled_ids.is_empty() {
-        println!("No running or pending jobs to cancel.");
+        if args.filters.is_empty() {
+            println!("No running or pending jobs to cancel.");
+        } else {
+            println!(
+                "No running or pending job carries {}. Nothing was cancelled.",
+                common::describe_tag_filters(&args.filters)
+            );
+        }
     } else {
         let cancelled_at_slurm = match slurm_cancelled {
             0 => String::new(),
@@ -208,6 +226,51 @@ pub fn cmd_cancel(args: CancelArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Selection by tag
+// ---------------------------------------------------------------------------
+
+/// Keep the jobs that carry every filter tag, as `state.db` recorded them.
+///
+/// The tags come from the database, not from the workflow: a job is selected
+/// on what was submitted, which may no longer be what the Oxymakefile would
+/// build. A row registered before `state.db` kept tags has none recorded; it
+/// is left alone rather than cancelled on a guess, and named so it can be
+/// cancelled by name.
+fn select_by_tags(
+    db: &ox_state::db::StateDb,
+    cancellable: Vec<String>,
+    filters: &[(String, String)],
+) -> Result<Vec<String>> {
+    if filters.is_empty() {
+        return Ok(cancellable);
+    }
+    let recorded = db.job_tags(&cancellable)?;
+    let mut selected = Vec::new();
+    let mut unknown = Vec::new();
+    for id in cancellable {
+        match recorded.get(&id) {
+            Some(Some(tags)) => {
+                if filters
+                    .iter()
+                    .all(|(key, value)| tags.get(key).is_some_and(|held| held == value))
+                {
+                    selected.push(id);
+                }
+            }
+            _ => unknown.push(id),
+        }
+    }
+    unknown.sort();
+    for id in &unknown {
+        eprintln!(
+            "{id}: no tags were recorded for this job, so --where cannot judge it; \
+             it is left alone. Cancel it by name or with --rule"
+        );
+    }
+    Ok(selected)
 }
 
 // ---------------------------------------------------------------------------

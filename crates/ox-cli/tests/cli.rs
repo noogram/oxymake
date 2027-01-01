@@ -2380,6 +2380,7 @@ fn status_syncs_results_before_counting() {
         id: "job-1".into(),
         rule_name: "build".into(),
         wildcards: "{}".into(),
+        tags: "{}".into(),
         cache_key: None,
         run_id: Some("run-001".into()),
     }])
@@ -2434,6 +2435,7 @@ fn status_reports_an_interrupted_sessions_row_as_orphaned_not_running() {
             id: "substrate_tests".into(),
             rule_name: "substrate_tests".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some("run-72860".into()),
         },
@@ -2441,6 +2443,7 @@ fn status_reports_an_interrupted_sessions_row_as_orphaned_not_running() {
             id: "repro_spheres".into(),
             rule_name: "repro_spheres".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some("run-72860".into()),
         },
@@ -2526,6 +2529,7 @@ fn status_keeps_a_live_sessions_row_running() {
         id: "job-1".into(),
         rule_name: "build".into(),
         wildcards: "{}".into(),
+        tags: "{}".into(),
         cache_key: None,
         run_id: Some("run-1".into()),
     }])
@@ -2604,7 +2608,7 @@ fn clean_state_removes_corrupt_state_db() {
 
     // The next open regenerates a fully usable DB at the latest schema.
     let db = ox_state::db::StateDb::open(&oxdir.join("state.db")).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 15);
+    assert_eq!(db.schema_version().unwrap(), 16);
 }
 
 /// `ox clean --all` removes the database too, and must take the same
@@ -2690,6 +2694,7 @@ fn clean_refuses_when_live_session_exists() {
         id: "j1".into(),
         rule_name: "build".into(),
         wildcards: "{}".into(),
+        tags: "{}".into(),
         cache_key: None,
         run_id: None,
     }];

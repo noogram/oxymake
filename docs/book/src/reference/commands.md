@@ -690,7 +690,27 @@ Cancel running jobs.
 ```bash
 ox cancel                   # Cancel all running jobs
 ox cancel stats-alice       # Cancel a specific job
+ox cancel --rule stats      # Cancel the jobs of one rule
+ox cancel --where stage=align   # Cancel the jobs that carry a tag
 ```
+
+`--where KEY=VALUE` is repeatable and selects the running and pending jobs
+that carry **all** the tags given, on the tags `state.db` recorded when the
+jobs were registered. It narrows `--rule` and `--session` rather than
+replacing them, and is refused with job names and with `--all`, which select
+jobs of their own. A filter that is not `KEY=VALUE`, or whose key is empty,
+stops the command before any job is touched; a filter that matches nothing
+cancels nothing and says so. A job registered by an earlier release has no
+tags recorded: `--where` leaves it alone and names it on stderr. One Ray
+driver owns its whole DAG, so selecting any of its jobs stops the driver and
+cancels that job's active siblings with it, whatever their tags. See
+[Tags and Filtering](../concepts/tags.md).
+
+`--where` selects which jobs the command cancels, not how far the signal
+reaches: a *running local* job is stopped by signalling the `ox run` that
+owns it, and that run stops every job it has in flight, as described below.
+A job with SLURM is taken back by its own `scancel`, and one that has not
+started is never started, so for those the selection is exact.
 
 `ox cancel` marks the jobs cancelled in `.oxymake/state.db` and sends
 `SIGTERM` to the owning `ox run`, which handles it on the same graceful path

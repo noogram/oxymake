@@ -336,6 +336,7 @@ fn failed_logs_continue_past_missing_file() {
             id: id.into(),
             rule_name: id.into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
