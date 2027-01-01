@@ -6,7 +6,7 @@
 OxyMake is a fast, declarative workflow orchestration tool that combines the
 proven ideas of Snakemake (file-based rules, backward-chaining DAG, wildcards)
 with modern engineering: content-addressable caching, polyglot execution,
-in-memory data passing, and first-class support for both human and AI agent users.
+and first-class support for both human and AI agent users.
 
 ## Key Features
 

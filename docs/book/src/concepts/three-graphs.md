@@ -45,8 +45,6 @@ The JobGraph goes through **optimization passes** before execution:
 | Pass | What it does |
 |------|-------------|
 | Cache pruning | Marks up-to-date jobs as "skip" |
-| Task fusion | Merges sequential `call`-mode jobs |
-| Materialization elimination | Removes unnecessary file I/O |
 | Critical path analysis | Prioritizes bottleneck jobs |
 
 These passes run internally; `ox plan` reports the resolved jobs after
@@ -57,13 +55,14 @@ optimization. For the 3-rule workflow from
 $ ox plan
 Plan: 3 rules, 3 jobs, 2 source files
 Targets: results/summary.json
-  1. [stats-bob] rule=stats -> [results/bob_stats.json]
-  2. [stats-alice] rule=stats -> [results/alice_stats.json]
-  3. [summary] rule=summary -> [results/summary.json]
+  1. [stats-bob] rule=stats -> [results/bob_stats.json] — no cache entry
+  2. [stats-alice] rule=stats -> [results/alice_stats.json] — no cache entry
+  3. [summary] rule=summary -> [results/summary.json] — upstream rebuilt
 ```
 
 The header line summarizes the graph (`N rules, N jobs, N source files`),
-followed by the requested targets and the concrete jobs that would run.
+followed by the requested targets and the concrete jobs that would run, each
+with the reason it was selected.
 
 **What you can learn from the JobGraph:**
 - How many concrete jobs will execute?

@@ -25,8 +25,9 @@ a legacy include still warns and has no enforced binary requirement.
 Schema 2 rejects unknown structural keys, including nested rule, profile, gate,
 executor, log, input/output descriptor and guard fields. Dynamic maps (`config`,
 `tags`, `params`, resource names, wildcard constraints, profile overrides and
-named input/output paths) keep their user-defined names. Named resource classes,
-variables tables and resource exports are not implemented.
+named input/output paths) keep their user-defined names. Schema 2 also accepts
+[named resource classes](#named-resource-classes-schema-2). Variables tables and
+resource exports are not implemented.
 
 Use [`ox migrate --to-format 2`](commands/migrate.md) to review an upgrade.
 
@@ -114,7 +115,7 @@ shell = "python process.py {input} {output}"
 | `env` | Table of string → string | No | every route | Environment variables for the command. Merged over the workflow-level `[env]` table, with the rule winning per key. |
 | `environment` | Table | No | every route | The software environment backend (`uv`, conda, Docker, Nix, or Apptainer); see the environment backend section. A SLURM job refuses `docker` — a compute node has no daemon — and asks for `apptainer` instead |
 | `shell_executable` | String | No | every route | The shell the command is written for, `/bin/bash` by default. A SLURM job runs the command as `<shell> -c <command>`, with the options and the SIGTERM trap the job script would have given it |
-| `when` | String | No | every route | Conditional guard expression, read when the graph is planned |
+| `when` | Table | No | every route | Condition for the job to exist, read when the graph is planned; see [Conditions](./expressions.md#conditions-when) |
 | `expand` | String | No | every route | `product` (default) or `zip`: how several wildcard lists are combined, read when the graph is planned |
 | `wildcard_constraints` | Table of string → string | No | every route | Regular expression per wildcard, read when the graph is planned |
 | `params` | Table | No | every route | Rule-specific parameters, reachable in the command as `{params.<name>}` |
@@ -148,7 +149,8 @@ waits 1 s each time. Ray starts the next attempt at once. The `attempts` of
 variables. The names are intentionally distinct and have no third alias.
 
 `materialize` belongs to an output descriptor, not directly to the rule. Its
-values are `always`, `auto`, `never`, and `final`:
+values are `always` (the default), `auto`, `never`, and `final`. Only `always`
+is usable today: see [Materialization Policy](../concepts/materialization.md):
 
 <!-- schema2-materialize-example-start -->
 ```toml
@@ -300,7 +302,7 @@ tasks. Ray also verifies outputs after success, then stages/commits them unless
 the policy is `never`. Commands still write to their final paths. A hard kill
 can leave partial final files because no cleanup runs (see
 [Ray output finalization](../concepts/ray-integration.md#output-finalization)).
-Ray call-mode applies finalization only to files its wrapper materializes;
+Ray call-mode applies finalization only to files its wrapper writes;
 object-store-only outputs and Slurm retain their existing behavior. Explicit `ox clean`
 and output lifecycle policies such as `temp` are separate mechanisms.
 
@@ -356,11 +358,12 @@ lang = "python"
 script = "scripts/analyze.py"
 ```
 
-**call** -- Pure function reference. Supports in-memory Arrow IPC passing.
+**call** -- Pure function reference. OxyMake reads the inputs and writes the
+outputs in the declared formats.
 ```toml
 [rule.features]
 input = [{ path = "data/{sample}.parquet", format = "parquet" }]
-output = [{ path = "features/{sample}.parquet", format = "parquet", materialize = "auto" }]
+output = [{ path = "features/{sample}.parquet", format = "parquet" }]
 call = "pipeline.features:compute_features"
 ```
 
@@ -427,7 +430,7 @@ dimensions from its class, so `cpus` may override class `cpu`, but aliases may
 not be duplicated within either table. An override keeps the class spelling:
 class `cpu = 2` plus rule `cpus = 6` yields `cpu = 6`, so
 `{resources.cpu}` and `{threads}` both expand to `6`; `{resources.cpus}`
-stays literal. A new dimension keeps the rule spelling.
+is an unresolved placeholder, which `ox lint` and `ox run` refuse. A new dimension keeps the rule spelling.
 
 Classes resolve before command interpolation. Their effective values therefore
 expand `{resources.NAME}` using the effective spelling. As with inline resources,
@@ -685,11 +688,12 @@ leave RSS and CPU absent.
 [rule.expensive]
 output = ["results/{seed}.txt"]
 shell = "compute {seed}"
-when = "seed in @selected_seeds"
+when = { op = "in", field = "seed", values = ["@selected_seeds"] }
 ```
 
 Guards are evaluated at DAG resolution time. Jobs whose guard is false are
-never created.
+never created. The operators are listed in
+[Conditions](./expressions.md#conditions-when).
 
 ## Include Directives
 

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The documentation describes the commands and keys that exist.** The reference,
+  the README, `STATUS.md` and the getting-started pages were read line by line
+  against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
+  string; `{{` is not an escape and `{rule}` is not a placeholder; `ox run` has
+  neither `--config` nor `--where`; a failed job emits `job_failed`; a run ends
+  with `run_completed`, and `job_queued`, `run_failed` and `run_summary` are never
+  emitted; rule `env` and named resource classes are accepted under schema 2;
+  `ox translate` and `ox export` also handle WDL. In the concept pages:
+  `materialize` is only usable with `always`, so rules exchange files on every
+  executor ([#105](https://github.com/noogram/oxymake/issues/105),
+  [#106](https://github.com/noogram/oxymake/issues/106)); there is no
+  `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
+  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; `ox subscribe
+  --where` returns nothing
+  ([#111](https://github.com/noogram/oxymake/issues/111)) and `ox cancel --where`
+  cancels every job ([#113](https://github.com/noogram/oxymake/issues/113)); a changed Nix flake
+  does not invalidate the cache
+  ([#112](https://github.com/noogram/oxymake/issues/112)).
+
 ## [0.11.0] - 2026-12-28
 
 ### Breaking changes

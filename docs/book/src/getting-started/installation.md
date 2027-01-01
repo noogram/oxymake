@@ -77,6 +77,9 @@ your-project/
     logs/                # Job execution logs
 ```
 
+Runs add other entries; see
+[State Directory](../reference/configuration.md#state-directory).
+
 No daemon, no server, no background processes. Each `ox run` is a
 self-contained process that reads state, executes, writes state, and exits.
 

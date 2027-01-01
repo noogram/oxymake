@@ -124,9 +124,9 @@ You should see something like:
 ```
 Plan: 3 rules, 3 jobs, 2 source files
 Targets: results/summary.json
-  1. [stats-bob] rule=stats -> [results/bob_stats.json]
-  2. [stats-alice] rule=stats -> [results/alice_stats.json]
-  3. [summary] rule=summary -> [results/summary.json]
+  1. [stats-bob] rule=stats -> [results/bob_stats.json] — no cache entry
+  2. [stats-alice] rule=stats -> [results/alice_stats.json] — no cache entry
+  3. [summary] rule=summary -> [results/summary.json] — upstream rebuilt
 ```
 
 OxyMake resolved the `{student}` wildcard from `config.students` and

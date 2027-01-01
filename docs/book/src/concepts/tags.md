@@ -37,17 +37,12 @@ agent can select jobs by tag before deciding what to do:
 ox plan --json | jq '.jobs[] | select(.tags.stage == "align") | .job_id'
 ```
 
-**In the event stream.** The `job_queued` event carries the originating job's
-tags, and `ox subscribe` filters on them with `--where KEY=VALUE` (repeatable,
-AND logic):
+Two commands accept `--where KEY=VALUE`, and neither filters today:
 
-```bash
-ox subscribe --where stage=align                 # only alignment jobs
-ox subscribe --where stage=align --where cost=heavy
-```
-
-Events that carry no tags — everything other than `job_queued` — are dropped
-while a `--where` filter is active.
+- **Do not use `ox cancel --where`.** The filter is ignored and every job is
+  cancelled ([#113](https://github.com/noogram/oxymake/issues/113)). Select with `--rule` or with job names.
+- `ox subscribe --where` returns nothing: it filters on the tags of the
+  `job_queued` event, which no executor emits ([#111](https://github.com/noogram/oxymake/issues/111)).
 
 ## What Tags Do Not Do
 
@@ -67,8 +62,6 @@ does not group by tag.
 
 ## Use Cases
 
-- **Observability**: subscribe to just the GPU jobs and route their events
-  elsewhere.
 - **Reporting**: post-process `ox plan --json` to count work per stage.
 - **Downstream scheduling**: an agent reads tags to decide which executor or
   queue a job belongs to.

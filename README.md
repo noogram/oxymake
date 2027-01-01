@@ -61,7 +61,7 @@ nothing.
 - **Polyglot** — shell, Python, R, Julia per rule
 - **Daemon-free** — `ox run` starts, works, exits. No server to manage.
 - **Agent-friendly** — `--json` output, structured events, typed API
-- **Job scheduling** — `-j N` declares the parallelism budget. *In v0.1 jobs in a ready batch still run sequentially*; true intra-batch parallelism is on the roadmap. Distributed fan-out across nodes works today via the SLURM and Ray executors.
+- **Job scheduling** — `-j N` runs up to N ready jobs at the same time on this machine. The SLURM and Ray executors spread jobs across nodes.
 - **Scales** — same workflow on a laptop, a SLURM cluster, or a Ray cluster (a Kubernetes executor is designed but not yet shipped)
 
 ## Quick Start
@@ -171,7 +171,7 @@ ox lint                     # Validate the Oxymakefile
 ox plan                     # Show execution plan
 ox run                      # Execute the workflow
 ox run --dry-run            # Show what would execute
-ox run -j 4                 # Set the job budget (see note in Features: v0.1 runs ready batches sequentially)
+ox run -j 4                 # Run up to 4 jobs at the same time
 ox run --json               # NDJSON output for agents
 ox run --rule process       # Run only 'process' rules
 ox run -k                   # Continue after failures
@@ -230,8 +230,8 @@ ox run --executor slurm
 ox run --executor ray
 ```
 
-The Ray executor submits jobs via the Ray Jobs API, supports GPU scheduling,
-and uses Ray's object store for in-memory data passing between `call`-mode rules.
+The Ray executor submits jobs via the Ray Jobs API and supports GPU scheduling.
+As with SLURM, rules exchange files on a shared filesystem.
 
 The Ray dashboard is expected at `http://127.0.0.1:8265`. Name another one on
 the command line:
@@ -278,7 +278,7 @@ df.to_parquet("{output}")
 # External script
 script = "scripts/process.py"
 
-# Pure function (enables in-memory passing)
+# Pure function (OxyMake reads its inputs and writes its outputs)
 call = "pipeline.features:compute"
 lang = "python"
 ```
@@ -287,17 +287,14 @@ lang = "python"
 
 ```toml
 [rule.special_analysis]
-when = "sample in @special_samples"
+when = { op = "in", field = "sample", values = ["@special_samples"] }
 ```
 
-### Tags and filtering
+### Tags
 
 ```toml
 [rule.features]
 tags = { stage = "features", domain = "genomics" }
-
-# Run only tagged subgraph:
-# ox run --where stage=features --where cohort=human
 ```
 
 ### Named profiles
@@ -408,8 +405,8 @@ demanding day job. Concretely:
 
 ## Project Status
 
-**v0.2.0** — Core pipeline and all CLI commands functional; gates are enforced
-and two concurrent sessions execute a job once. See the
+Pre-1.0: a minor version may break a surface that [STATUS.md](STATUS.md) lists as
+unstable. See the
 [CHANGELOG](CHANGELOG.md) and the
 [Functional Test Report](docs/FUNCTIONAL-TEST-REPORT.md) for detailed status.
 
@@ -438,10 +435,10 @@ and two concurrent sessions execute a job once. See the
 - **Remote cache**: shared-directory backend via `ox-cache-remote`
   (atomic store, content re-verification on fetch, one computation entry per
   cache key so fresh checkouts restore completed units)
-- **Translation**: bidirectional Snakemake (`ox translate` / `ox export snakemake`)
+- **Translation**: Snakemake and WDL, in both directions (`ox translate` / `ox export`)
 - **Query**: Bazel-style dependency graph queries (`deps`, `rdeps`, `allpaths`)
 
-### Known limitations (v0.2)
+### Known limitations
 - Kubernetes executor designed but not yet implemented
 - Environment management is delegation-only: the `EnvironmentProvider`
   crates (`ox-env-system`, `ox-env-uv`) are stubs, and there is no managed

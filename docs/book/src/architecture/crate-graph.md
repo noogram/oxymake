@@ -54,6 +54,7 @@ graph TB
         envsys["ox-env-system"]
         envuv["ox-env-uv"]
         storage["ox-storage-local"]
+        cacheremote["ox-cache-remote"]
         repjson["ox-report-json"]
         repterm["ox-report-term"]
         render["ox-render"]
@@ -64,6 +65,7 @@ graph TB
 
     cli --> api
     cli -->|"+ every driven adapter (see table)"| driven
+    mcp --> api
     mcp --> core
     mcp --> format
     mcp --> state
@@ -84,12 +86,14 @@ graph TB
 
     execlocal --> codec
     execlocal --> core
+    execlocal --> state
     execray --> codec
     execray --> core
     execslurm --> core
     envsys --> core
     envuv --> core
     storage --> core
+    cacheremote --> core
     repjson --> core
     repterm --> render
     repterm --> core
@@ -124,8 +128,8 @@ styling leaf that `ox-report-term` builds on, not a second hub.)
 | `ox-format` | Parse and serialize the `Oxymakefile.toml` surface. |
 | `ox-state` | Run-state persistence — the SQLite `state.db`. |
 | `ox-cache` | Content-addressable output cache. |
-| `ox-plan` | Optimization passes on the JobGraph — pruning, merging, scheduling hints. |
-| `ox-codec-core` | The `FormatCodec` trait and built-in codecs (JSON, CSV, Parquet) for in-memory data passing between jobs. |
+| `ox-plan` | Optimization passes on the JobGraph — cache pruning and critical-path analysis. |
+| `ox-codec-core` | The `FormatCodec` trait and built-in codecs (JSON, CSV, Parquet) with which `call` rules read and write their files. |
 | `ox-lock` | The reproducibility lockfile (`ox.lock`) — captures exact workflow state for drift detection. |
 
 ### Composition layer
@@ -138,19 +142,20 @@ styling leaf that `ox-report-term` builds on, not a second hub.)
 
 | Crate | Role |
 |-------|------|
-| `ox-cli` | The `ox` binary. Depends on 21 of the 24 `ox-*` crates — `ox-api` plus every supporting library and driven adapter — everything except itself and the two not-yet-wired crates below. It is the shell that assembles the whole engine. |
-| `ox-mcp` | Model Context Protocol server for AI agents. Composes the same inner crates as `ox-api` (it does *not* go through `ox-api`). |
+| `ox-cli` | The `ox` binary. Depends on 22 of the 24 `ox-*` crates: everything except itself and `ox-metrics`. It is the shell that assembles the whole engine. |
+| `ox-mcp` | Model Context Protocol server for AI agents. Goes through `ox-api`, and also uses the inner crates directly. |
 
 ### Driven adapters (the engine calls them — each implements an `ox-core` trait)
 
 | Crate | Role |
 |-------|------|
 | `ox-exec-local` | Local-process executor. |
-| `ox-exec-ray` | Ray-cluster executor (uses `ox-codec-core` for data passing). |
+| `ox-exec-ray` | Ray-cluster executor (uses `ox-codec-core` to read and write files). |
 | `ox-exec-slurm` | SLURM executor. |
 | `ox-env-system` | System/host environment provider. |
 | `ox-env-uv` | uv-managed per-rule Python virtualenvs. |
 | `ox-storage-local` | Local-filesystem `Storage` implementation. |
+| `ox-cache-remote` | Remote-cache backends. `ox run --cache-remote` uses the local-directory one, which verifies content. |
 | `ox-report-json` | JSON run reports. |
 | `ox-report-term` | Terminal run reports (builds on `ox-render`). |
 | `ox-render` | Semantic color roles and terminal styling. No `ox-*` deps. |
@@ -160,13 +165,11 @@ styling leaf that `ox-report-term` builds on, not a second hub.)
 
 ### Not yet wired into the `ox` binary
 
-These crates compile and depend only inward, but no entrypoint consumes them
-yet. They are staged for a future release, not dead code.
+This crate compiles and depends only inward, but no entrypoint consumes it yet.
 
 | Crate | Role |
 |-------|------|
 | `ox-metrics` | Prometheus metrics export over `ox-state`. |
-| `ox-cache-remote` | Remote-cache backends; the CLI currently wires the content-verifying local-directory backend. |
 
 ### Outside the engine graph
 
@@ -198,7 +201,7 @@ this table (and re-confirm the inward-pointing rule).
 | `ox-exec-slurm` | `ox-core` |
 | `ox-storage-local` | `ox-core` |
 | `ox-report-json` | `ox-core` |
-| `ox-exec-local` | `ox-codec-core`, `ox-core` |
+| `ox-exec-local` | `ox-codec-core`, `ox-core`, `ox-state` |
 | `ox-exec-ray` | `ox-codec-core`, `ox-core` |
 | `ox-report-term` | `ox-core`, `ox-render` |
 | `ox-translate` | `ox-core`, `ox-format` |
@@ -206,7 +209,7 @@ this table (and re-confirm the inward-pointing rule).
 | `ox-monitor-tui` | `ox-core`, `ox-state` |
 | `ox-metrics` | `ox-core`, `ox-state` |
 | `ox-api` | `ox-core`, `ox-format`, `ox-state`, `ox-cache`, `ox-plan` |
-| `ox-mcp` | `ox-core`, `ox-format`, `ox-state`, `ox-cache`, `ox-plan` |
+| `ox-mcp` | `ox-api`, `ox-core`, `ox-format`, `ox-state`, `ox-cache`, `ox-plan` |
 | `ox-cli` | `ox-api` + 21 others = 22 of the 24 `ox-*` crates (all except itself and `ox-metrics`) |
 | `oxymake` | *(name reservation — no `ox-*` deps)* |
 

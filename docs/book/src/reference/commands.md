@@ -1,7 +1,7 @@
 # CLI Commands
 
-OxyMake provides the `ox` command-line tool. Every command supports `--json`
-for structured NDJSON output.
+OxyMake provides the `ox` command-line tool. Most commands support
+`--json` for structured output.
 
 ## Core Commands
 
@@ -279,7 +279,7 @@ consumers receive their normal cache check and may be skipped. A producer whose
 cache key changed still forces its consumers, even when its bytes are identical.
 Changed outputs still
 invalidate consumers transitively. Missing recorded hashes, non-cacheable rules,
-`--no-cache`, and `cache.validation = "mtime"` retain conservative rebuilding.
+`--no-cache`, and `cache_validation = "mtime"` under `[config]` retain conservative rebuilding.
 
 ```bash
 ox plan                     # Show what would run (optimized)
@@ -311,7 +311,7 @@ undefined wildcards.
 Visualize the dependency graph.
 
 ```bash
-ox dag                      # Graphviz DOT output (default)
+ox dag                      # Graphviz DOT output (`--format text`, the default, and `dot` are the same)
 ox dag --format mermaid     # Mermaid graph syntax
 ox dag --group-by rule      # Collapse nodes by field
 ox dag --json               # Structured JSON
@@ -603,7 +603,7 @@ Rules of the gate ledger:
 Manage workflow snapshots for comparison.
 
 ```bash
-ox snapshot save baseline-v1        # Save current state
+ox snapshot create baseline-v1      # Save current state
 ox snapshot diff baseline-v1        # Compare with snapshot
 ox snapshot list                    # List snapshots
 ```
@@ -658,7 +658,7 @@ Remove stale local state and cache entries. Event logs are retained by default.
 
 ```bash
 ox clean                    # Remove all outputs
-ox clean --cache            # Also remove cache
+ox clean --cache-only       # Remove the cache and nothing else
 ox clean --state            # Delete a corrupt state.db (it is a regenerable cache)
 ox clean --events --dry-run # Review retained NDJSON event logs
 ox clean --events --yes     # Remove retained NDJSON event logs
@@ -762,8 +762,8 @@ Every command accepts:
 | `-V`, `--version` | Print version |
 | `-h`, `--help` | Print help |
 
-Most subcommands additionally accept `--json` (structured NDJSON output) and
-`-v`/`-vv` (increase verbosity).
+Most subcommands additionally accept `--json` (structured output). `ox run`
+accepts `-v`/`-vv` (increase verbosity).
 
 ## Next Steps
 

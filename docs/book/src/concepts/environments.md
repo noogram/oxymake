@@ -213,7 +213,6 @@ that all rules share the same environment.
 |----------|---------------------|
 | Local | Resolved on this machine, by the wrapper around the command |
 | SLURM | Prepared on the submitting host before the first `sbatch`; the job script enters the environment and resolves nothing |
-| K8s | Docker image used as the pod container |
 | Ray | Entered on the worker by the same wrapper, which must find the tool there; an environment that has to be built is built once per run, per node and per content, under a lock |
 
 On SLURM the environment and the project must be on a filesystem the compute
@@ -246,7 +245,11 @@ specification changes:
 - **conda**: Rebuilds when the environment file changes
 - **Docker**: never pulled by OxyMake — `docker run` uses the image the host
   has, and pulls it itself only when it has none
-- **Nix**: Rebuilds when the flake lock changes
+- **Nix**: `nix develop` is called for every job and reuses its own store. The
+  cache key does not follow the flake: a changed `flake.lock` recomputes
+  nothing, nor does a changed `flake.nix` when the reference carries an
+  attribute, as in `flake.nix#devShell` ([#112](https://github.com/noogram/oxymake/issues/112)). Recompute with
+  `ox invalidate --rule <name>`
 
 This means the first run may be slow (environment setup), but subsequent
 runs reuse the prepared environment instantly. What OxyMake itself keeps is
