@@ -290,8 +290,8 @@ object per line (NDJSON). The schema lives in
 
 These nine event names will not be removed or renamed without a minor
 bump and a `CHANGELOG.md` entry. A run ends with `run_completed`, also when it
-failed. `job_queued`, `run_failed` and `run_summary` were defined and never
-emitted; they are gone, and `ox subscribe --event-type` refuses them.
+failed. `job_queued`, `run_failed` and `run_summary` were defined and emitted
+by no command; they are gone, and `ox subscribe --event-type` refuses them.
 
 ### Stable today (required payload fields)
 

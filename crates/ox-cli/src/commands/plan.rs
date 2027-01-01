@@ -239,7 +239,13 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
                             "order": i + 1,
                             "job_id": job_id.as_str(),
                             "rule": job.rule.as_str(),
-                            "status": "pending",
+                            // `cached` only under --no-optimize: `ox run`
+                            // would not execute this job.
+                            "status": if execution.skip_jobs.contains(job_id) {
+                                "cached"
+                            } else {
+                                "pending"
+                            },
                             "inputs": inputs,
                             "outputs": outputs,
                             "depends_on": depends_on,
@@ -299,6 +305,12 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
                         .run_reasons
                         .get(job_id)
                         .map(|reason| format!(" — {reason}"))
+                        .or_else(|| {
+                            execution
+                                .skip_jobs
+                                .contains(job_id)
+                                .then(|| " — up to date".to_string())
+                        })
                         .unwrap_or_default();
                     println!(
                         "  {}. [{}] rule={} -> [{}]{}",

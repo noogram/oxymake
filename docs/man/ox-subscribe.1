@@ -16,7 +16,7 @@ Session (run) ID to subscribe to. If omitted, subscribes to the most recent acti
 Filter to specific event types (repeatable). If omitted, all events are streamed. Valid types: run_started, job_planned, job_started, job_completed, job_failed, job_skipped, job_cancelled, gate_reached, gate_approved, root_cause_detected, executor_message, job_output, run_completed
 .TP
 \fB\-\-where\fR \fI<KEY=VALUE>\fR
-Filter events by the tags of the job they name (repeatable, KEY=VALUE format, AND logic)
+Filter events by the tags of the job they name (repeatable, KEY=VALUE format, AND logic). Events without a job_id, those of a gate included, are dropped
 .TP
 \fB\-\-replay\fR
 Replay all events from session start before streaming live events. Without this flag, only new events are shown

@@ -852,6 +852,12 @@ fn register_run(
     }
 }
 
+/// The tags of a job as `state.db` keeps them: what `ox cancel --where`
+/// selects on.
+fn tags_json(job: &ox_core::model::ConcreteJob) -> String {
+    serde_json::to_string(&job.tags).unwrap_or_else(|_| "{}".into())
+}
+
 /// Record a run in which every job was a cache hit.
 ///
 /// The all-cached fast path never reaches the scheduler, so nothing else
@@ -888,8 +894,7 @@ fn record_fully_cached_run(
                     id: job_id.as_str().to_string(),
                     rule_name: job.rule.as_str().to_string(),
                     wildcards: serde_json::to_string(&job.wildcards).unwrap_or_default(),
-                    // The tags as submitted: what `ox cancel --where` selects on.
-                    tags: serde_json::to_string(&job.tags).unwrap_or_else(|_| "{}".into()),
+                    tags: tags_json(job),
                     cache_key: None,
                     run_id: Some(run_id.to_string()),
                 })
@@ -2583,8 +2588,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         id: job_id.as_str().to_string(),
                         rule_name: job.rule.as_str().to_string(),
                         wildcards: serde_json::to_string(&job.wildcards).unwrap_or_default(),
-                        // The tags as submitted: what `ox cancel --where` selects on.
-                        tags: serde_json::to_string(&job.tags).unwrap_or_else(|_| "{}".into()),
+                        tags: tags_json(job),
                         cache_key: None,
                         run_id: Some(run_id.clone()),
                     })
@@ -2600,21 +2604,30 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
         // run, a crashed peer) are reset so this run re-evaluates them;
         // rows owned by a live peer are kept for the claim protocol (ADR-012).
         let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-        let reset = db.reset_inactive_job_rows(&ids, lease_secs).and_then(|_| {
-            let to_run: Vec<String> = job_graph
-                .job_ids()
-                .into_iter()
-                .filter(|id| !scheduler_config.skip_jobs.contains(*id) && !live.contains_key(*id))
-                .map(|id| id.to_string())
-                .collect();
-            if remote_dag {
-                db.reset_rows_for_submission(&to_run, lease_secs)?;
-            } else {
-                db.forget_submissions(&to_run, lease_secs)?;
-            }
-            let live: Vec<String> = live.keys().map(JobId::to_string).collect();
-            db.mark_with_slurm(&live)
-        });
+        let reset = db
+            .reset_inactive_job_rows(&ids, lease_secs)
+            .and_then(|freed| {
+                if freed > 0 {
+                    // Registration leaves the tags of a running job alone. The
+                    // owner of these was dead: they are this run's jobs now.
+                    db.register_jobs(&records)?;
+                }
+                let to_run: Vec<String> = job_graph
+                    .job_ids()
+                    .into_iter()
+                    .filter(|id| {
+                        !scheduler_config.skip_jobs.contains(*id) && !live.contains_key(*id)
+                    })
+                    .map(|id| id.to_string())
+                    .collect();
+                if remote_dag {
+                    db.reset_rows_for_submission(&to_run, lease_secs)?;
+                } else {
+                    db.forget_submissions(&to_run, lease_secs)?;
+                }
+                let live: Vec<String> = live.keys().map(JobId::to_string).collect();
+                db.mark_with_slurm(&live)
+            });
         if let Err(e) = reset {
             eprintln!("warning: could not reset stale job rows in state.db: {e}");
         }
@@ -2671,9 +2684,16 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                     .filter(|job| job.executor.as_deref() != Some("local"))
                     .map(|job| job.id.clone())
                     .collect();
+                let tags = job_graph
+                    .job_ids()
+                    .into_iter()
+                    .filter_map(|id| job_graph.get_job(id))
+                    .map(|job| (job.id.clone(), tags_json(job)))
+                    .collect();
                 Some(Arc::new(
                     ox_state::claim::StateJobClaimer::new(db, sid.clone(), lease_secs)
-                        .with_slurm_jobs(for_slurm),
+                        .with_slurm_jobs(for_slurm)
+                        .with_tags(tags),
                 ))
             }
             Err(e) => {

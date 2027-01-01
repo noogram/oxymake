@@ -10,38 +10,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
-  filter was parsed and never read, so every running and pending
-  job was cancelled — those with SLURM included — whatever was asked for, and a
+  filter was parsed and never read, so every running and pending job was
+  cancelled — those with SLURM included — whatever was asked for, and a
   malformed filter did the same. It now selects on the tags `state.db` records
-  when a job is registered, so a job is judged on what was submitted rather
-  than on what the Oxymakefile would build today; it is repeatable, all the
-  filters must match, and it narrows `--rule` and `--session` rather than
+  for the run that executes a job, so a job is judged on what was submitted
+  rather than on what the Oxymakefile would build today; it is repeatable, all
+  the filters must match, and it narrows `--rule` and `--session` rather than
   replacing them. A filter that is not `KEY=VALUE`, or whose key is empty,
-  stops the command before any job is touched; one that matches nothing
-  cancels nothing and says so; job names and `--all` refuse it. A job
-  registered by an earlier release has no tags recorded: it is left alone
-  and named on stderr. `state.db` migrates to schema 16 on the next open.
-  What the filter selects is which jobs the command cancels: a running
-  *local* job is still stopped by signalling the `ox run` that owns it, and
-  that run stops every job it has in flight, as it does for `--rule` and for
-  job names; a job with SLURM is taken back by its own `scancel`
+  stops the command before any job is touched; one that matches nothing cancels
+  nothing and says so; job names and `--all` refuse it. A job registered by an
+  earlier release has no tags recorded: it is left alone and named on stderr.
+  `state.db` migrates to schema 16 on the next open. What the filter selects is
+  which jobs the command cancels: a running *local* job is still stopped by
+  signalling the `ox run` that owns it, and that run stops every job it has in
+  flight, as it does for `--rule` and for job names; a job with SLURM is taken
+  back by its own `scancel`
   ([#113](https://github.com/noogram/oxymake/issues/113)).
-- **`ox subscribe --where KEY=VALUE` returns the events of the matching
-  jobs.** It filtered on the tags of `job_queued`, an event no executor emits,
-  so the stream was always empty. `job_planned` now carries the tags of its
-  job — the scheduler emits one for every job of the run before any of them
-  starts — and every later event is matched through the job it names. The log
-  is read from its start to learn the tags even without `--replay`, so a job
-  planned before the subscription is recognised. A subscription under a filter
-  also ends with the run instead of waiting for an event its filters drop,
-  which `--event-type job_planned` alone was already enough to make it wait
-  for forever. A native remote DAG submission emitted no `job_planned` at
-  all, since it does not run the scheduler; it now emits one per job, which
-  is what gives a SLURM or Ray run's events their tags
+- **`ox subscribe --where KEY=VALUE` returns the events of the matching jobs.**
+  It filtered on the tags of `job_queued`, an event no executor emits, so the
+  stream was always empty. `job_planned` now carries the tags of its job — the
+  scheduler emits one for every job of the run before any of them starts — and
+  every later event is matched through the job it names. The log is read from
+  its start to learn the tags even without `--replay`, so a job planned before
+  the subscription is recognised. A subscription under a filter also ends with
+  the run instead of waiting for an event its filters drop, which `--event-type
+  job_planned` alone was already enough to make it wait for forever; on a run
+  that has already ended, `ox subscribe` returns and points to `--replay`
+  instead of waiting. Events without a `job_id`, those of a gate included, are
+  dropped by a filter, and a log written by an earlier release, which holds no
+  tags, is named on stderr. A native remote DAG submission emitted no
+  `job_planned` at all, since it does not run the scheduler; it now emits one
+  per job, which is what gives a SLURM or Ray run's events their tags
   ([#111](https://github.com/noogram/oxymake/issues/111)).
 - **`ox plan --no-optimize` lists every job of the graph**, those whose output
-  is already up to date included, as its help says. It printed the same plan as
-  `ox plan` ([#115](https://github.com/noogram/oxymake/issues/115)).
+  is already up to date included, as its help says; those have `"status":
+  "cached"` in `--json`. It printed the same plan as `ox plan`
+  ([#115](https://github.com/noogram/oxymake/issues/115)).
 - **The documentation describes the commands and keys that exist.** The reference,
   the README, `STATUS.md` and the getting-started pages were read line by line
   against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
@@ -63,13 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ox dag --group-by` is gone.** It was accepted, with any value, and printed
   the same graph ([#115](https://github.com/noogram/oxymake/issues/115)).
   `ox status --group-by` is a different option and keeps working.
-- **The `job_queued`, `run_failed` and `run_summary` events are gone.** They
-  were defined and never emitted: a job that enters the ready queue has
-  `job_planned` then `job_started`, a failed run ends with `run_completed`, and
-  the NDJSON stream carries events only, with no summary line of its own.
-  `ox subscribe --event-type` refuses the three names and accepts every event
-  `ox run` does emit, `job_cancelled`, `root_cause_detected`,
-  `executor_message` and `job_output` included
+- **The `job_queued`, `run_failed` and `run_summary` events are gone.** No
+  command emitted them: a job that enters the ready queue has `job_planned`
+  then `job_started`, a failed run ends with `run_completed`, and the NDJSON
+  stream carries events only, with no summary line of its own. In the
+  `ox-report-json` crate, `JsonReporter::finish`, which wrote `run_summary`,
+  now writes nothing. `ox subscribe --event-type` refuses the three names and
+  accepts every event `ox run` does emit, `job_cancelled`,
+  `root_cause_detected`, `executor_message` and `job_output` included
   ([#111](https://github.com/noogram/oxymake/issues/111)).
 
 ## [0.11.0] - 2026-12-28

@@ -406,7 +406,7 @@ both cookbooks now use the key/value form, and `docs/book/src/concepts/tags.md`
 was rewritten: it had also documented `ox run --tag`, `ox run --exclude-tag`
 and `ox dag --group-by tag`, none of which select jobs (there are no such `run`
 flags, and `dag`'s `--group-by` is accepted but unused). Tags are a labelling
-and observation mechanism, surfaced in `ox plan --json` and in `job_queued`
+and observation mechanism, surfaced in `ox plan --json` and in `job_planned`
 events filterable with `ox subscribe --where KEY=VALUE`.
 
 Verifying the cookbooks end-to-end exposed four further defects in them, all

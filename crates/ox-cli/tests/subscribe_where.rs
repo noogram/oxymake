@@ -333,3 +333,53 @@ fn a_run_records_the_tags_of_each_job() {
     assert_eq!(tags["stage"], "align");
     assert_eq!(tags["sample"], "S001");
 }
+
+/// A subscription to a run that is over ends and says where its events are,
+/// instead of waiting for ever.
+#[test]
+fn a_subscription_to_a_finished_run_ends() {
+    let dir = two_stages();
+    assert!(ox(dir.path(), &["run", "--no-cache"]).status.success());
+    for args in [
+        vec!["subscribe"],
+        vec!["subscribe", "--where", "stage=align"],
+    ] {
+        let output = ox(dir.path(), &args);
+        assert!(output.status.success(), "{args:?} did not end");
+        assert!(lines(&output).is_empty(), "{args:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("--replay"), "{said}");
+    }
+}
+
+/// A log of an earlier release has no tags: the filter says it cannot judge
+/// it, so an empty stream does not read as "no job matches".
+#[test]
+fn a_log_without_tags_is_named() {
+    let dir = TempDir::new().unwrap();
+    let events = dir.path().join(".oxymake/events");
+    fs::create_dir_all(&events).unwrap();
+    fs::write(
+        events.join("run-1.ndjson"),
+        concat!(
+            r#"{"event":"job_planned","schema_version":1,"job_id":"a","rule":"a","wildcards":{},"resources":{},"dependencies":[]}"#,
+            "\n",
+            r#"{"event":"run_completed","schema_version":1,"total":1,"succeeded":1,"failed":0,"skipped":0,"cancelled":0,"duration_ms":5}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let filtered = ox(
+        dir.path(),
+        &["subscribe", "--replay", "--where", "stage=align"],
+    );
+    assert!(filtered.status.success());
+    assert!(lines(&filtered).is_empty());
+    let said = String::from_utf8_lossy(&filtered.stderr);
+    assert!(said.contains("recorded no tags"), "{said}");
+
+    let whole = ox(dir.path(), &["subscribe", "--replay"]);
+    assert_eq!(lines(&whole).len(), 2);
+    assert!(whole.stderr.is_empty());
+}

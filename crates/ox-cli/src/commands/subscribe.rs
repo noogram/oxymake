@@ -6,8 +6,9 @@
 //! `--where KEY=VALUE` selects by the tags of a job. Only `job_planned`
 //! carries them, so the log is read from its start to learn which job has
 //! which tags — even without `--replay`, where nothing of that first pass is
-//! printed. Every event that names a matching job is then kept, and events
-//! about the run itself are dropped while a filter is active.
+//! printed. Every event that carries the `job_id` of a matching job is then
+//! kept. The others — those of the run, of a gate, `root_cause_detected` and
+//! `executor_message` — are dropped while a filter is active.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -40,7 +41,8 @@ pub struct SubscribeArgs {
     pub event_types: Vec<String>,
 
     /// Filter events by the tags of the job they name (repeatable,
-    /// KEY=VALUE format, AND logic).
+    /// KEY=VALUE format, AND logic). Events without a job_id, those of a gate
+    /// included, are dropped.
     #[arg(long = "where", value_name = "KEY=VALUE", value_parser = common::parse_tag_filter)]
     pub filters: Vec<(String, String)>,
 
@@ -107,32 +109,31 @@ pub fn cmd_subscribe(args: SubscribeArgs) -> Result<()> {
     // filter needs — a job planned before this subscription is still
     // recognised — and prints those events only under `--replay`.
     let mut tags = TagIndex::default();
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut ended = false;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+    while next_line(&mut reader, &mut line)? {
+        let text = String::from_utf8_lossy(&line);
+        let event = text.trim();
+        tags.learn(event);
+        if args.replay && should_emit(event, &event_types, &args.filters, &tags) {
+            print!("{text}");
+        }
+        // The run ends the subscription whether or not the filters keep its
+        // last event, and whether or not it is replayed: waiting for the
+        // events of a run that is over would be a wait with no end.
+        if is_terminal(event) {
+            ended = true;
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        tags.learn(trimmed);
-        if args.replay {
-            if should_emit(trimmed, &event_types, &args.filters, &tags) {
-                print!("{line}");
-            }
-            // The run ends the subscription whether or not the filters keep
-            // its last event: a filter must not turn a finished run into a
-            // wait with no end.
-            if is_terminal(trimmed) {
-                ended = true;
-                break;
-            }
-        }
     }
+    let mut warned = warn_untagged(&tags, &args.filters);
     if ended {
+        if !args.replay {
+            eprintln!(
+                "this run has ended; `ox subscribe --replay` prints its events: {}",
+                log_path.display()
+            );
+        }
         return Ok(());
     }
     // Without `--replay` the reader is already where the first pass stopped,
@@ -141,9 +142,7 @@ pub fn cmd_subscribe(args: SubscribeArgs) -> Result<()> {
 
     // Tail the event log, printing matching lines.
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        if !next_line(&mut reader, &mut line)? {
             // Check for truncation (log rotation).
             if let Ok(metadata) = reader.get_ref().metadata()
                 && let Ok(pos) = reader.stream_position()
@@ -151,22 +150,21 @@ pub fn cmd_subscribe(args: SubscribeArgs) -> Result<()> {
             {
                 reader.seek(SeekFrom::Start(0))?;
                 tags = TagIndex::default();
+                line.clear();
                 continue;
             }
             thread::sleep(POLL_INTERVAL);
             continue;
         }
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        let text = String::from_utf8_lossy(&line);
+        let event = text.trim();
+        tags.learn(event);
+        warned = warned || warn_untagged(&tags, &args.filters);
+        if should_emit(event, &event_types, &args.filters, &tags) {
+            print!("{text}");
         }
-
-        tags.learn(trimmed);
-        if should_emit(trimmed, &event_types, &args.filters, &tags) {
-            print!("{line}");
-        }
-        if is_terminal(trimmed) {
+        if is_terminal(event) {
             return Ok(());
         }
     }
@@ -176,6 +174,33 @@ pub fn cmd_subscribe(args: SubscribeArgs) -> Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Read the next whole line into `line`; `false` when the log does not hold
+/// one yet.
+///
+/// A long event may reach the file in several writes. Its beginning is then
+/// kept in `line` and the next call completes it: read as an event of its own
+/// it would be lost, and with a `job_planned` the tags of that job.
+fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<bool> {
+    if line.ends_with(b"\n") {
+        line.clear();
+    }
+    reader.read_until(b'\n', line)?;
+    Ok(line.ends_with(b"\n"))
+}
+
+/// Say that a filter cannot judge a log without tags: its empty output would
+/// otherwise read as "no job matches". Returns whether it was said.
+fn warn_untagged(tags: &TagIndex, filters: &[(String, String)]) -> bool {
+    let warn = tags.untagged && !filters.is_empty();
+    if warn {
+        eprintln!(
+            "warning: jobs of this run were planned by an earlier ox, which recorded no tags; \
+             --where cannot judge them and drops their events"
+        );
+    }
+    warn
+}
+
 /// The tags of each job the log has planned so far.
 ///
 /// `job_planned` is the one event that carries them, and the scheduler emits
@@ -184,6 +209,8 @@ pub fn cmd_subscribe(args: SubscribeArgs) -> Result<()> {
 #[derive(Default)]
 struct TagIndex {
     by_job: HashMap<String, BTreeMap<String, String>>,
+    /// A `job_planned` without `tags` was read: an earlier release wrote it.
+    untagged: bool,
 }
 
 impl TagIndex {
@@ -199,14 +226,14 @@ impl TagIndex {
         let Some(job_id) = value.get("job_id").and_then(|j| j.as_str()) else {
             return;
         };
-        let mut tags = BTreeMap::new();
-        if let Some(object) = value.get("tags").and_then(|t| t.as_object()) {
-            for (key, value) in object {
-                if let Some(value) = value.as_str() {
-                    tags.insert(key.clone(), value.to_string());
-                }
-            }
-        }
+        let Some(object) = value.get("tags").and_then(|t| t.as_object()) else {
+            self.untagged = true;
+            return;
+        };
+        let tags = object
+            .iter()
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+            .collect();
         self.by_job.insert(job_id.to_string(), tags);
     }
 
@@ -341,6 +368,21 @@ mod tests {
             tags.learn(line);
         }
         tags
+    }
+
+    /// A line that reaches the file in two writes is read once, whole.
+    #[test]
+    fn a_line_written_in_two_parts_is_read_whole() {
+        let (head, tail) = PLANNED.split_at(40);
+        let mut line = Vec::new();
+        assert!(!next_line(&mut head.as_bytes(), &mut line).unwrap());
+        let rest = format!("{tail}\nnext\n");
+        let mut rest = rest.as_bytes();
+        assert!(next_line(&mut rest, &mut line).unwrap());
+        assert_eq!(String::from_utf8_lossy(&line), format!("{PLANNED}\n"));
+        assert!(next_line(&mut rest, &mut line).unwrap());
+        assert_eq!(line, b"next\n");
+        assert!(!next_line(&mut rest, &mut line).unwrap());
     }
 
     const PLANNED: &str = r#"{"event":"job_planned","job_id":"align_S001","rule":"align","wildcards":{"sample":"S001"},"resources":{},"dependencies":[],"tags":{"sample":"S001","stage":"align"}}"#;

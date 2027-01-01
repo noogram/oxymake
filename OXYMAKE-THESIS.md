@@ -358,9 +358,10 @@ Finish`), optional timeout, optional executor override, and log config. The
 `ConcreteJob` is the resolved instance: same fields with wildcards bound to
 values. `OutputRef = File(PathBuf) | Virtual { id, check } | InMemory {
 type_hint }`. `MaterializePolicy = Always | Auto | Never | Final`. The
-`Event` enum covers the full lifecycle: `RunStarted, JobQueued, JobStarted,
-JobCompleted, JobFailed, JobSkipped, GateReached, GateApproved, RunCompleted,
-RunFailed`.
+`Event` enum covers the full lifecycle: `RunStarted, JobPlanned, JobStarted,
+JobCompleted, JobFailed, JobSkipped, JobCancelled, GateReached, GateApproved,
+RunCompleted`, and the diagnostics `RootCauseDetected, ExecutorMessage,
+JobOutput`.
 
 ### 5.4 Executor Trait
 

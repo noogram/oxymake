@@ -91,6 +91,19 @@ fn no_optimize_lists_the_jobs_that_are_up_to_date() {
     // The cache pass still runs, so the listing does not claim the cache was
     // turned off: what it adds is the jobs that pass leaves out.
     assert!(!said.contains("cache disabled"), "{said}");
+    assert!(said.contains("up to date"), "{said}");
+
+    // And a script can tell them from the jobs `ox run` would execute.
+    fs::remove_file(dir.path().join("out/A.txt")).unwrap();
+    let mixed = ox(dir.path(), &["plan", "--no-optimize", "--json"]);
+    let value: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    let status = |id: &str| {
+        let jobs = value["jobs"].as_array().unwrap();
+        let job = jobs.iter().find(|job| job["job_id"] == id).unwrap();
+        job["status"].as_str().unwrap().to_string()
+    };
+    assert_eq!(status("make-A"), "pending");
+    assert_eq!(status("make-B"), "cached");
 }
 
 /// An option that did nothing is not accepted any more: `ox dag --group-by`
