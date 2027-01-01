@@ -21,8 +21,8 @@
 //! - **Rule ambiguity detection**: Multiple rules producing the same output
 //!   pattern are flagged as errors (unless resolved by `ruleorder`).
 //! - **Structural validation**: Missing dependencies, orphan rules, etc.
-//! - **Pipeline visualization**: `ox dag --group-by stage` renders the
-//!   RuleGraph, showing the abstract pipeline structure.
+//! - **Pipeline visualization**: `ox dag` renders the RuleGraph, showing the
+//!   abstract pipeline structure.
 //!
 //! # Graph structure
 //!
@@ -133,7 +133,7 @@ pub enum RuleEdge {
 /// - Cycle detection
 /// - Rule ambiguity detection (multiple rules producing same pattern)
 /// - Structural validation
-/// - Pipeline-level visualization (`ox dag --group-by stage`)
+/// - Pipeline-level visualization (`ox dag`)
 ///
 /// # Example
 ///

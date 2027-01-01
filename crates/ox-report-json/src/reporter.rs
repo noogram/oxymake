@@ -158,29 +158,6 @@ impl Drop for AtomicEventFile {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Serializable summary wrapper
-// ---------------------------------------------------------------------------
-
-/// A serializable mirror of [`RunSummary`].
-///
-/// [`RunSummary`] lives in `ox-core` and deliberately does *not* derive
-/// `Serialize` — serialization is a presentation concern. This wrapper adds the
-/// `type` discriminator field so consumers can distinguish the summary line from
-/// regular event lines in the NDJSON stream.
-#[derive(Serialize)]
-struct SummaryEvent {
-    /// Discriminator field — always `"run_summary"`.
-    #[serde(rename = "event")]
-    event_type: &'static str,
-    total_jobs: usize,
-    succeeded: usize,
-    failed: usize,
-    skipped: usize,
-    cancelled: usize,
-    duration_ms: u64,
-}
-
 /// The versioned outer contract shared by events and the synthesized summary.
 /// Payload fields remain additive and are flattened so existing consumers keep
 /// seeing the event shape they already parse.
@@ -239,20 +216,6 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
         month as u32,
         day as u32,
     )
-}
-
-impl From<&RunSummary> for SummaryEvent {
-    fn from(s: &RunSummary) -> Self {
-        Self {
-            event_type: "run_summary",
-            total_jobs: s.total_jobs,
-            succeeded: s.succeeded,
-            failed: s.failed,
-            skipped: s.skipped,
-            cancelled: s.cancelled,
-            duration_ms: s.duration_ms,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,31 +371,18 @@ impl<W: Write + Send + 'static> Reporter for JsonReporter<W> {
         })
     }
 
-    /// Emit a final summary event and flush the writer.
+    /// The NDJSON stream carries events only.
     ///
-    /// The summary is serialized as a JSON object with `"event": "run_summary"`
-    /// so consumers can distinguish it from regular events.
+    /// The run's own numbers are in `run_completed`, which the scheduler
+    /// emits; a second summary line would restate it in another shape, so
+    /// this writes nothing and only flushes what is buffered.
     fn finish<'a>(
         &'a self,
-        summary: &'a RunSummary,
+        _summary: &'a RunSummary,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let envelope = SummaryEvent::from(summary);
-            let json = match serde_json::to_string(&Envelope {
-                schema_version: 1,
-                ts: utc_timestamp(),
-                payload: envelope,
-            }) {
-                Ok(j) => j,
-                Err(e) => {
-                    eprintln!("ox-report-json: summary serialization failed: {e}");
-                    return;
-                }
-            };
-            // One write per line, so lines from two appending writers
-            // cannot interleave.
             let mut w = self.writer.lock().unwrap();
-            w.write_all(format!("{json}\n").as_bytes()).ok();
+            w.flush().ok();
         })
     }
 }
@@ -658,21 +608,26 @@ mod tests {
         }
     }
 
+    /// `job_planned` is the one event that carries the tags of its job, and
+    /// `ox subscribe --where` reads them from there (#111).
     #[tokio::test]
-    async fn job_queued_serializes() {
+    async fn job_planned_serializes_its_tags() {
         let r = JsonReporter::new(Vec::new());
         let mut tags = BTreeMap::new();
         tags.insert("sample".into(), "S001".into());
-        let event = Event::JobQueued {
+        let event = Event::JobPlanned {
             job_id: JobId("align_S001".into()),
             rule: RuleName("align".into()),
+            wildcards: BTreeMap::from([("sample".into(), "S001".into())]),
+            resources: BTreeMap::new(),
+            dependencies: Vec::new(),
             tags,
         };
         r.on_event(&event).await;
 
         let out = output_string(r);
         let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-        assert_eq!(v["event"], "job_queued");
+        assert_eq!(v["event"], "job_planned");
         assert_eq!(v["job_id"], "align_S001");
         assert_eq!(v["tags"]["sample"], "S001");
     }
@@ -838,20 +793,6 @@ mod tests {
         assert_eq!(v["failed"], 1);
     }
 
-    #[tokio::test]
-    async fn run_failed_serializes() {
-        let r = JsonReporter::new(Vec::new());
-        let event = Event::RunFailed {
-            error_message: "DAG cycle detected".into(),
-        };
-        r.on_event(&event).await;
-
-        let out = output_string(r);
-        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-        assert_eq!(v["event"], "run_failed");
-        assert_eq!(v["error_message"], "DAG cycle detected");
-    }
-
     // -- Multi-event stream test -------------------------------------------
 
     #[tokio::test]
@@ -898,10 +839,20 @@ mod tests {
 
     // -- Summary test ------------------------------------------------------
 
+    /// The stream carries events only: `finish` adds no line of its own, so
+    /// every line of `--json` parses as an event (#111).
     #[tokio::test]
-    async fn finish_emits_summary() {
+    async fn finish_writes_no_line() {
         let r = JsonReporter::new(Vec::new());
-
+        r.on_event(&Event::RunCompleted {
+            total: 1,
+            succeeded: 1,
+            failed: 0,
+            skipped: 0,
+            cancelled: 0,
+            duration_ms: 5,
+        })
+        .await;
         let summary = RunSummary {
             total_jobs: 100,
             succeeded: 98,
@@ -912,15 +863,9 @@ mod tests {
         };
         r.finish(&summary).await;
 
-        let out = output_string(r);
-        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-        assert_eq!(v["event"], "run_summary");
-        assert_eq!(v["total_jobs"], 100);
-        assert_eq!(v["succeeded"], 98);
-        assert_eq!(v["failed"], 1);
-        assert_eq!(v["skipped"], 1);
-        assert_eq!(v["cancelled"], 0);
-        assert_eq!(v["duration_ms"], 60_000);
+        let lines = parse_lines(&output_string(r));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["event"], "run_completed");
     }
 
     // -- Serialization failure tests ----------------------------------------

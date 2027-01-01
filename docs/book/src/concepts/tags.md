@@ -68,9 +68,16 @@ run, `b` with it. This is the local interruption described under
 `scancel`, so there the selection is exact; a job that has not started is
 simply never started.
 
-`ox subscribe --where` also accepts `KEY=VALUE`, and returns nothing: it
-filters on the tags of the `job_queued` event, which no executor emits
-([#111](https://github.com/noogram/oxymake/issues/111)).
+**Following jobs by tag.** `ox subscribe --where KEY=VALUE` streams the events
+of the jobs that carry every tag given:
+
+```bash
+ox subscribe --replay --where stage=align
+```
+
+The tags travel in `job_planned`, which the scheduler emits for every job of
+the run before any of them starts; each later event is matched through the job
+it names. Events about the run itself carry no job, so a filter drops them.
 
 ## What Tags Do Not Do
 

@@ -22,7 +22,8 @@ pub struct PlanArgs {
     #[arg(long, default_value = "optimized")]
     pub level: String,
 
-    /// Skip optimization passes
+    /// Skip optimization passes: list every job of the graph, those whose
+    /// output is already up to date included
     #[arg(long)]
     pub no_optimize: bool,
 
@@ -179,14 +180,20 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
         cache_store.as_mut(),
         None,
     );
-    let job_count = job_graph
-        .job_count()
-        .saturating_sub(execution.skip_jobs.len());
+    // `--no-optimize` lists every job of the graph: the cache pass still runs,
+    // so each job keeps the reason it would run for, but the jobs that pass
+    // leaves out are listed too (#115).
+    let left_out: std::collections::HashSet<ox_core::model::JobId> = if args.no_optimize {
+        std::collections::HashSet::new()
+    } else {
+        execution.skip_jobs.clone()
+    };
+    let job_count = job_graph.job_count().saturating_sub(left_out.len());
 
     if args.json {
         let jobs: Vec<serde_json::Value> = if let Ok(topo) = job_graph.topological_order() {
             topo.iter()
-                .filter(|job_id| !execution.skip_jobs.contains(*job_id))
+                .filter(|job_id| !left_out.contains(*job_id))
                 .enumerate()
                 .filter_map(|(i, job_id)| {
                     job_graph.get_job(job_id).map(|job| {
@@ -273,7 +280,7 @@ pub fn cmd_plan(args: PlanArgs, theme: &ox_render::Theme) -> Result<()> {
         if let Ok(topo) = job_graph.topological_order() {
             for (i, job_id) in topo
                 .iter()
-                .filter(|job_id| !execution.skip_jobs.contains(*job_id))
+                .filter(|job_id| !left_out.contains(*job_id))
                 .enumerate()
             {
                 if let Some(job) = job_graph.get_job(job_id) {

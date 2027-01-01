@@ -92,9 +92,9 @@ ox run --json
 
 ```json
 {"event":"run_started","schema_version":1,"ts":"2026-10-08T12:00:00Z","run_id":"run-550e8400-e29b-41d4-a716-446655440000","workflow_path":"Oxymakefile.toml","total_jobs":3,"to_run":3,"cached":0}
-{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-bob","rule":"stats","wildcards":{"student":"bob"},"resources":{},"dependencies":[]}
-{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-alice","rule":"stats","wildcards":{"student":"alice"},"resources":{},"dependencies":[]}
-{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"summary","rule":"summary","wildcards":{},"resources":{},"dependencies":["stats-alice","stats-bob"]}
+{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-bob","rule":"stats","wildcards":{"student":"bob"},"resources":{},"dependencies":[],"tags":{"student":"bob"}}
+{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-alice","rule":"stats","wildcards":{"student":"alice"},"resources":{},"dependencies":[],"tags":{"student":"alice"}}
+{"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"summary","rule":"summary","wildcards":{},"resources":{},"dependencies":["stats-alice","stats-bob"],"tags":{}}
 {"event":"job_started","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-bob","executor":"local","reason":"cache_miss"}
 {"event":"job_completed","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-bob","duration_ms":209,"outputs":["results/bob_stats.json"],"peak_memory_bytes":12091392,"cpu_time_ms":41,"node":null}
 {"event":"job_started","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"stats-alice","executor":"local","reason":"cache_miss"}
@@ -120,7 +120,9 @@ system CPU time (`cpu_time_ms`) and, for Ray tasks, the host it ran on
 and `job_completed` also name where the job ran: `endpoint` (the local host
 name, or the Ray dashboard address) and `submission_id` (the Ray submission
 ID; `null` for local jobs). Every planned job gets its `job_planned` line
-right after `run_started`, before any job starts or is skipped. A job that
+right after `run_started`, before any job starts or is skipped; it is the one
+event that carries the job's `tags` (explicit and wildcard-derived alike),
+which is what `ox subscribe --where` matches on. A job that
 does not execute gets a `job_skipped` line whose `reason` is `cached` when the
 cache answered for it, or `not selected` when `--until` or `--omit-from`
 excluded it; `run_started.cached` counts only the first kind.
@@ -196,7 +198,6 @@ Other formats:
 ```bash
 ox dag --format mermaid       # Mermaid graph syntax
 ox dag --format dot           # Graphviz DOT (same as default)
-ox dag --group-by rule        # Collapse nodes by field
 ox dag --json                 # Structured JSON
 ```
 

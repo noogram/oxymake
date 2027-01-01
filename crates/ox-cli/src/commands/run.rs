@@ -2303,6 +2303,7 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 wildcards: job.wildcards.clone(),
                 resources: job.resources.clone(),
                 dependencies: job_graph.upstream(job_id).into_iter().cloned().collect(),
+                tags: job.tags.clone(),
             });
         }
         for job_id in topo_order.into_iter().filter(|id| skip_jobs.contains(*id)) {
@@ -3062,6 +3063,23 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                 to_run,
                 cached: cached_count,
             });
+            // And with it the planning, in the scheduler's order: these are
+            // the only events that carry a job's tags, so without them
+            // `ox subscribe --where` has nothing to match a remote run's
+            // events against (#111).
+            for job_id in job_graph.topological_order().unwrap_or_default() {
+                let Some(job) = job_graph.get_job(job_id) else {
+                    continue;
+                };
+                event_bus.emit(Event::JobPlanned {
+                    job_id: job_id.clone(),
+                    rule: job.rule.clone(),
+                    wildcards: job.wildcards.clone(),
+                    resources: job.resources.clone(),
+                    dependencies: job_graph.upstream(job_id).into_iter().cloned().collect(),
+                    tags: job.tags.clone(),
+                });
+            }
         }
         let sched_result = match args.executor.as_str() {
             "local" => {

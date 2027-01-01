@@ -456,4 +456,29 @@ shell = "cat in.txt > b.txt"
     let statuses = fake.statuses();
     assert_eq!(statuses["a"], "cancelled", "{statuses:?}");
     assert_eq!(statuses["b"], "pending", "{statuses:?}");
+
+    // A native SLURM submission does not run the scheduler, so it emits its
+    // own planning: without it a remote run's events carry no tags at all and
+    // `ox subscribe --where` could match nothing (#111).
+    let mut planned: Vec<(String, String)> = Vec::new();
+    for entry in fs::read_dir(fake.at(".oxymake/events")).unwrap() {
+        let log = fs::read_to_string(entry.unwrap().path()).unwrap();
+        for line in log.lines().filter(|line| !line.trim().is_empty()) {
+            let event: Value = serde_json::from_str(line).unwrap();
+            if event["event"] == "job_planned" {
+                planned.push((
+                    event["job_id"].as_str().unwrap().to_string(),
+                    event["tags"]["stage"].as_str().unwrap_or("").to_string(),
+                ));
+            }
+        }
+    }
+    planned.sort();
+    assert_eq!(
+        planned,
+        vec![
+            ("a".to_string(), "align".to_string()),
+            ("b".to_string(), "qc".to_string()),
+        ]
+    );
 }

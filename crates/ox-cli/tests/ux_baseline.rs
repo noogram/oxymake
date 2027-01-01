@@ -521,7 +521,7 @@ input = ["a.txt"]
         .collect();
 
     assert!(
-        event_types.contains(&"job_started") || event_types.contains(&"job_queued"),
+        event_types.contains(&"job_started") || event_types.contains(&"job_planned"),
         "Expected a job lifecycle event, got types: {event_types:?}"
     );
     assert!(

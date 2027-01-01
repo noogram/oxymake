@@ -284,7 +284,7 @@ invalidate consumers transitively. Missing recorded hashes, non-cacheable rules,
 ```bash
 ox plan                     # Show what would run (optimized)
 ox plan --json              # Structured plan output
-ox plan --no-optimize       # Show the raw plan (skip optimization passes)
+ox plan --no-optimize       # Every job of the graph, up-to-date ones included
 ox plan --level rules       # Show the RuleGraph instead of the JobGraph
 ox plan --set work=scratch  # Show what `ox run --set work=scratch` would run
 ```
@@ -313,7 +313,6 @@ Visualize the dependency graph.
 ```bash
 ox dag                      # Graphviz DOT output (`--format text`, the default, and `dot` are the same)
 ox dag --format mermaid     # Mermaid graph syntax
-ox dag --group-by rule      # Collapse nodes by field
 ox dag --json               # Structured JSON
 ```
 
@@ -756,6 +755,30 @@ has it. Any other name is an output path, resolved by asking the workflow for
 that target. The dependents come from the edges `state.db` recorded when the
 graph was submitted, so the cascade follows what is out there rather than what
 the workflow would build today.
+
+### `ox subscribe`
+
+Stream the NDJSON events of a run as `ox run` writes them to
+`.oxymake/events/<run-id>.ndjson`.
+
+```bash
+ox subscribe                          # New events of the most recent run
+ox subscribe --replay                 # From the start of the run
+ox subscribe --event-type job_failed  # One kind of event (repeatable)
+ox subscribe --where stage=align      # The events of the jobs carrying a tag
+ox subscribe --session-id run-…       # A run other than the most recent
+```
+
+`--where KEY=VALUE` is repeatable and keeps the events of the jobs that carry
+all the tags given. The tags travel in `job_planned`, emitted for every job of
+the run before any of them starts; later events are matched through the job
+they name, and events about the run itself are dropped while a filter is
+active. The log is read from its start to learn the tags even without
+`--replay`, so a job planned before the subscription is still recognised.
+
+The subscription ends with the run's `run_completed`, whatever the filters
+keep. An unknown `--event-type`, or a `--where` that is not `KEY=VALUE`, stops
+the command.
 
 ### `ox top`
 

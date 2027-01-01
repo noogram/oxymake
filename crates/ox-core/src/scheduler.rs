@@ -671,6 +671,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
             wildcards: job.wildcards.clone(),
             resources: job.resources.clone(),
             dependencies: graph.upstream(job_id).into_iter().cloned().collect(),
+            tags: job.tags.clone(),
         });
     }
 

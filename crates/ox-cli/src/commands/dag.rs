@@ -13,10 +13,6 @@ use super::common;
 
 #[derive(clap::Args)]
 pub struct DagArgs {
-    /// Group by field(s), comma-separated
-    #[arg(long)]
-    pub group_by: Option<String>,
-
     /// Output format: text, dot, mermaid
     #[arg(long, default_value = "text")]
     pub format: String,

@@ -70,8 +70,9 @@ with the reason it was selected.
 - Which jobs are already cached? (re-run after a build to see fewer jobs)
 
 **Inspect it:** `ox plan` (optimized, the default), `ox plan --no-optimize`
-(skip the optimization passes), or `ox plan --level rules` to view the
-RuleGraph instead of the JobGraph.
+(skip the optimization passes, so every job of the graph is listed, those
+already up to date included), or `ox plan --level rules` to view the RuleGraph
+instead of the JobGraph.
 
 ## ExecGraph — The Live Execution
 

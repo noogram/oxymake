@@ -26,23 +26,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that run stops every job it has in flight, as it does for `--rule` and for
   job names; a job with SLURM is taken back by its own `scancel`
   ([#113](https://github.com/noogram/oxymake/issues/113)).
+- **`ox subscribe --where KEY=VALUE` returns the events of the matching
+  jobs.** It filtered on the tags of `job_queued`, an event no executor emits,
+  so the stream was always empty. `job_planned` now carries the tags of its
+  job — the scheduler emits one for every job of the run before any of them
+  starts — and every later event is matched through the job it names. The log
+  is read from its start to learn the tags even without `--replay`, so a job
+  planned before the subscription is recognised. A subscription under a filter
+  also ends with the run instead of waiting for an event its filters drop,
+  which `--event-type job_planned` alone was already enough to make it wait
+  for forever. A native remote DAG submission emitted no `job_planned` at
+  all, since it does not run the scheduler; it now emits one per job, which
+  is what gives a SLURM or Ray run's events their tags
+  ([#111](https://github.com/noogram/oxymake/issues/111)).
+- **`ox plan --no-optimize` lists every job of the graph**, those whose output
+  is already up to date included, as its help says. It printed the same plan as
+  `ox plan` ([#115](https://github.com/noogram/oxymake/issues/115)).
 - **The documentation describes the commands and keys that exist.** The reference,
   the README, `STATUS.md` and the getting-started pages were read line by line
   against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
   string; `{{` is not an escape and `{rule}` is not a placeholder; `ox run` has
   neither `--config` nor `--where`; a failed job emits `job_failed`; a run ends
-  with `run_completed`, and `job_queued`, `run_failed` and `run_summary` are never
-  emitted; rule `env` and named resource classes are accepted under schema 2;
+  with `run_completed`; rule `env` and named resource classes are accepted under
+  schema 2;
   `ox translate` and `ox export` also handle WDL. In the concept pages:
   `materialize` is only usable with `always`, so rules exchange files on every
   executor ([#105](https://github.com/noogram/oxymake/issues/105),
   [#106](https://github.com/noogram/oxymake/issues/106)); there is no
   `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
-  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; `ox subscribe
-  --where` returns nothing
-  ([#111](https://github.com/noogram/oxymake/issues/111)) and a changed Nix flake
-  does not invalidate the cache
+  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; a changed Nix
+  flake does not invalidate the cache
   ([#112](https://github.com/noogram/oxymake/issues/112)).
+
+### Removed
+
+- **`ox dag --group-by` is gone.** It was accepted, with any value, and printed
+  the same graph ([#115](https://github.com/noogram/oxymake/issues/115)).
+  `ox status --group-by` is a different option and keeps working.
+- **The `job_queued`, `run_failed` and `run_summary` events are gone.** They
+  were defined and never emitted: a job that enters the ready queue has
+  `job_planned` then `job_started`, a failed run ends with `run_completed`, and
+  the NDJSON stream carries events only, with no summary line of its own.
+  `ox subscribe --event-type` refuses the three names and accepts every event
+  `ox run` does emit, `job_cancelled`, `root_cause_detected`,
+  `executor_message` and `job_output` included
+  ([#111](https://github.com/noogram/oxymake/issues/111)).
 
 ## [0.11.0] - 2026-12-28
 
