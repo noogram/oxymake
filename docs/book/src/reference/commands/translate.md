@@ -1,10 +1,10 @@
 # ox translate
 
-Translate a Snakefile into OxyMake TOML.
+Translate a Snakemake or WDL workflow into OxyMake TOML.
 
-The `ox translate` command parses a Snakemake `Snakefile` and emits an
-equivalent `Oxymakefile.toml`. Use it to migrate existing Snakemake workflows
-to OxyMake without rewriting rules by hand.
+The `ox translate` command parses a Snakemake `Snakefile` or a `.wdl` file and
+emits an equivalent `Oxymakefile.toml`. Use it to migrate existing workflows to
+OxyMake without rewriting rules by hand.
 
 ## Usage
 
@@ -33,23 +33,24 @@ written; only the exit code changes.
 
 | Argument | Description |
 |----------|-------------|
-| `<SNAKEFILE>` | Path to the Snakefile to translate |
+| `<INPUT>` | Path to the workflow to translate: a Snakefile or a `.wdl` file |
 
 ## Options
 
 | Flag | Description |
 |------|-------------|
 | `-o, --output <OUTPUT>` | Write the translated TOML to this path instead of the default `<INPUT>.translated.toml`. The escalation file lands at `<OUTPUT>.escalations.toml`. |
+| `--from <snakemake\|wdl>` | Source format. Detected from the file extension when omitted. |
+| `--lossy` | Continue past the constructs that have no equivalent (`checkpoint`, `module`, `pepfile`, `localrules`, `ruleorder`, `onsuccess`, `onerror`, `onstart`). Without it, one of them stops the translation: exit status `1`, no file written. |
 
 ## Translation Notes
 
 The translator handles the most common Snakemake patterns:
 
-- `rule` blocks → `[[rule]]` sections
-- `input` / `output` → `inputs` / `outputs`
+- `rule NAME` blocks → `[rule.NAME]` tables
+- `input`, `output` and `shell` keep their names
 - `expand()` calls → OxyMake wildcard `{sample}` syntax
-- `params` → `[rule.params]`
-- `shell` → `command`
+- `params` → the `params` table of the rule
 
 Complex Python logic inside Snakefiles (e.g., `run:` blocks, conditional
 inputs, `lambda` wildcards) may require manual adjustment after translation.

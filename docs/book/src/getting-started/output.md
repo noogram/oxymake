@@ -66,14 +66,14 @@ ox plan
 ```
 Plan: 3 rules, 3 jobs, 2 source files
 Targets: results/summary.json
-  1. [stats-bob] rule=stats -> [results/bob_stats.json]
-  2. [stats-alice] rule=stats -> [results/alice_stats.json]
-  3. [summary] rule=summary -> [results/summary.json]
+  1. [stats-bob] rule=stats -> [results/bob_stats.json] — no cache entry
+  2. [stats-alice] rule=stats -> [results/alice_stats.json] — no cache entry
+  3. [summary] rule=summary -> [results/summary.json] — upstream rebuilt
 ```
 
 The header reports the totals (`N rules, N jobs, N source files`), followed by
 the requested targets and the concrete jobs, each shown as
-`[job-id] rule=<rule> -> [outputs]`.
+`[job-id] rule=<rule> -> [outputs] — <reason>`.
 
 The plan is an upper bound of what `ox run` executes with the same tree and
 cache settings. A planned `upstream rebuilt` job may be skipped at runtime if
@@ -242,8 +242,9 @@ Completed: 0 succeeded, 1 failed, 0 skipped, 0 cancelled (0.0s)
 ```
 
 `ox logs --failed` prints the full captured output of each failed job. In
-`--json` mode, the failure is reported as a `job_completed` event with a
-non-success status, so automated tooling can recover programmatically.
+`--json` mode, the failure is reported as a `job_failed` event, which carries
+`error_message` and `exit_code`; the last event, `run_completed`, has
+`status: "failed"`.
 
 ## Verbosity Levels
 

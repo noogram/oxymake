@@ -1,73 +1,65 @@
 # Expression Language
 
-OxyMake includes a minimal expression language for conditional guards and
-dynamic values in workflow definitions. The language is deliberately limited:
-pure functions, no loops, no side effects.
+An Oxymakefile has two small languages: conditions, which decide whether a job
+exists, and `{placeholders}`, which are replaced in commands and paths. Neither
+has loops or side effects.
 
-## Guard Expressions
+## Conditions (`when`)
 
-The `when` field on a rule accepts a boolean expression:
+The `when` field of a rule is a table with an `op` key:
 
 ```toml
+[config]
+selected_seeds = ["1", "3"]
+
 [rule.expensive_model]
 output = ["results/{seed}_{model}.txt"]
-shell = "train --seed {seed} --model {model}"
-when = "seed in @selected_seeds"
+shell = "train --seed {seed} --model {model} > {output}"
+when = { op = "in", field = "seed", values = ["@selected_seeds"] }
 ```
 
-If the guard evaluates to `false`, the job is not created in the DAG.
+It is evaluated for each combination of wildcards when the graph is planned. If
+it is false the job does not exist; a target that only this job could produce is
+then an error.
 
-## Supported Operators
+| `op` | Other keys | True when |
+|------|------------|-----------|
+| `eq`, `not_eq` | `field`, `value` | the wildcard `field` equals, or does not equal, `value` |
+| `in`, `not_in` | `field`, `values` | the wildcard is, or is not, in the list |
+| `regex` | `field`, `pattern` | the wildcard matches the regular expression |
+| `config_eq` | `key`, `value` | the `[config]` value `key` equals `value` |
+| `env_set` | `var` | the environment variable is set and not empty |
+| `env_eq` | `var`, `value` | the environment variable equals `value` |
+| `file_exists` | `path` | the file exists |
+| `and`, `or` | `conditions` | all, or at least one, of the conditions are true |
+| `not` | `condition` | the condition is false |
 
-### Membership
+`field` is the bare name of a wildcard. Every value is a string: write
+`values = ["1", "3"]`, not `[1, 3]`. In `in` and `not_in`, `"@name"` stands for
+the strings of the `[config]` list `name`. There is no ordering comparison
+(`<`, `>=`).
+
+Conditions nest:
 
 ```toml
-when = "sample in @high_priority_samples"   # Check if wildcard is in a config list
-when = "model in ['linear', 'ridge']"       # Check against inline list
+when = { op = "and", conditions = [
+  { op = "in", field = "sample", values = ["@fast_samples"] },
+  { op = "not", condition = { op = "eq", field = "model", value = "linear" } },
+] }
 ```
 
-### Comparison
+## Placeholders
 
-```toml
-when = "wildcards.threshold >= 0.5"
-when = "wildcards.replicate != 'control'"
-```
-
-### Logical
-
-```toml
-when = "sample in @fast_samples and model == 'linear'"
-when = "not (sample in @excluded)"
-```
-
-## Variable References
-
-### Wildcards
-
-Access wildcard values with bare names or the `wildcards.` prefix:
-
-```toml
-shell = "process {sample}"                   # Bare wildcard in commands
-when = "wildcards.sample in @selected"       # Explicit prefix in guards
-```
-
-### Config References
-
-Reference config arrays with `@`:
-
-```toml
-when = "sample in @priority_samples"         # @name refers to config.name
-```
-
-### Built-in Variables
-
-| Variable | Description |
-|----------|-------------|
-| `{input}` | Resolved input path(s) |
-| `{output}` | Resolved output path(s) |
-| `{wildcards.NAME}` | Resolved wildcard value |
-| `{params.NAME}` | Rule parameter value |
-| `{rule}` | Rule name |
+| Placeholder | Replaced by |
+|-------------|-------------|
+| `{input}`, `{output}` | the paths, separated by spaces |
+| `{input[N]}`, `{output[N]}` | the path number N, from 0 |
+| `{input.NAME}`, `{output.NAME}` | the path with that name |
+| `{NAME}`, `{wildcards.NAME}` | the value of a wildcard |
+| `{params.NAME}` | a parameter of the rule |
+| `{config.NAME}` | a `[config]` value |
+| `{resources.NAME}`, `{threads}` | a declared resource |
+| `{log}` | the `stdout` path of the rule's `log` table |
 
 ## String Interpolation
 
@@ -85,22 +77,24 @@ shell = "python process.py --input {input} --output {output} --sample {wildcards
 > `shell` without validating them for the shell context. See
 > [SECURITY.md](https://github.com/noogram/oxymake/blob/main/SECURITY.md#shell-interpolation-is-a-datacode-boundary).
 
-Double braces `{{` and `}}` produce literal braces (useful in Python code):
+Any other text in braces is left as it is, so Python dictionaries are written
+with single braces. Double braces are not an escape: `{{` stays `{{`.
 
 ```toml
 run = """
-result = {{"key": "value"}}
+result = {"key": "value"}
 """
 ```
 
 ## Design Philosophy
 
-The expression language is intentionally not Turing-complete. Complex
+These languages are intentionally not Turing-complete. Complex
 configuration logic should happen outside the Oxymakefile:
 
 ```bash
-python gen_config.py > config.toml     # Generate config externally
-ox run --config config.toml            # Use generated config
+ox run --set "cutoff=$(python choose_cutoff.py)"   # One [config] value
+python gen_workflow.py > Oxymakefile.gen.toml      # Or a whole workflow
+ox run -f Oxymakefile.gen.toml
 ```
 
 This preserves static parseability: any tool can read an Oxymakefile without

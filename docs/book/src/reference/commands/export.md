@@ -13,6 +13,7 @@ ox export <FORMAT> [OPTIONS]
 | Format | Description |
 |--------|-------------|
 | `snakemake` | Export to Snakemake format (Snakefile + config.yaml) |
+| `wdl` | Export to WDL 1.0 |
 
 ## Options
 
@@ -36,15 +37,18 @@ ox export snakemake -f pipelines/Oxymakefile.toml -o Snakefile
 
 ## Bidirectional Translation
 
-OxyMake supports bidirectional Snakemake translation:
+OxyMake translates Snakemake and WDL workflows in both directions:
 
-- **Import**: `ox translate Snakefile` converts Snakemake to OxyMake TOML
-- **Export**: `ox export snakemake` converts OxyMake TOML back to Snakemake
+- **Import**: `ox translate Snakefile` or `ox translate workflow.wdl`
+- **Export**: `ox export snakemake` or `ox export wdl`
 
-This enables zero-friction migration in both directions.
+Review what comes out before using it. The WDL export in particular is a draft:
+`{input[N]}` is left as it is, `{output}`, `{params}` and `{config}` names become
+`~{…}` expressions to adapt, and the calls of the generated workflow are not
+linked to each other.
 
 ## See Also
 
-- [ox translate](./translate.md) -- import from Snakemake
+- [ox translate](./translate.md) -- import from Snakemake or WDL
 - [ox cache-export](./cache-export.md) -- describe cached outputs for another machine
 - [Oxymakefile Format](../format.md) -- the OxyMake workflow format
