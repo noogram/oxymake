@@ -363,8 +363,6 @@ Before any executor sees the graph, OxyMake runs optimization passes:
 | Pass | Effect |
 |------|--------|
 | **Cache pruning** | Marks up-to-date jobs as "skip" |
-| **Task fusion** | Merges sequential `call`-mode jobs into one |
-| **Materialization elimination** | Removes unnecessary disk I/O |
 | **Critical path analysis** | Annotates the longest chain for priority |
 
 Only the **uncached subgraph** is submitted to SLURM. `ox plan` and
@@ -523,7 +521,7 @@ max_concurrent = 10   # --array=0,1,2,…%10
 #SBATCH --partition=gpu
 #SBATCH --account=my-lab
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
+#SBATCH --mem=8192M
 #SBATCH --gpus=1
 #SBATCH --time=01:06:00
 
@@ -665,7 +663,7 @@ flowchart LR
 |---------|--------------------|----|
 | **DAG construction** | Parses Oxymakefile, resolves wildcards | -- |
 | **Cache checking** | Content-addressable (blake3) | -- |
-| **Optimization** | Cache pruning, task fusion, critical path | -- |
+| **Optimization** | Cache pruning, critical path | -- |
 | **Job packaging** | Generates sbatch scripts, dependency chains | -- |
 | **Task placement** | -- | Which node, backfill scheduling |
 | **Resource allocation** | -- | CPU, memory, GPU, GRES scheduling |
@@ -925,9 +923,9 @@ the only source of its final state.
 **What is parsed.** `sacct --parsable2 --noheader -o
 JobID,State,ExitCode,MaxRSS,Elapsed,NodeList,Start,End,TotalCPU,AllocTRES`, with
 `SLURM_TIME_FORMAT=%s` so that times come back as epoch seconds whatever the
-site's time zone. Array tasks (`12_3`) and heterogeneous components (`12+0`) are
-not jobs OxyMake tracks, so their rows are ignored and cannot hide another
-job's state. A step row (`12.batch`, `12.0`) carries no state of its own but
+site's time zone. The row of an array task (`12_3`) gives the state of the job
+that task runs. Heterogeneous components (`12+0`) are not jobs OxyMake tracks, so
+their rows are ignored and cannot hide another job's state. A step row (`12.batch`, `12.0`) carries no state of its own but
 contributes its `MaxRSS`, and the largest across a job's steps becomes the
 job's peak. `CANCELLED
 by <uid>` is read as `CANCELLED`, a truncated `COMPLETED+` as `COMPLETED`.
@@ -1058,7 +1056,7 @@ Not `uv sync`, which uninstalls what an extra put in the environment, and not
 it again under the jobs still using it. A `conda` file is prepared this way
 for a local run too — several jobs updating one environment at the same time
 destroy it — but not for an executor that builds the environment on its own
-workers: Ray and Kubernetes are given the file.
+workers: Ray is given the file.
 
 Two rules prepare one environment once when they declare the same environment
 *and* the same variables a tool of it may read: `PATH`, `HOME`, and names
@@ -1349,7 +1347,7 @@ Before the run, `ox plan` and `ox run --dry-run` give the worst case of every
 rule that resumes — every attempt taken, each using its whole time limit:
 
 ```text
-  1. [train-s01] rule=train -> [results/s01.ckpt]
+  1. [train-s01] rule=train -> [results/s01.ckpt] — no cache entry
      resume: up to 10 × 20:00:00, 200 h per job (1600 GPU h)
 ```
 
@@ -1645,15 +1643,15 @@ What is missing rather than easy to get wrong is listed under
 | **Target** | HPC clusters (static allocation) | Cloud/elastic clusters |
 | **Submission** | `sbatch` (CLI) or `slurmrestd` (REST) | Ray Jobs API (HTTP) |
 | **Scheduling** | Fair-share + backfill + QOS | First-come + autoscaler |
-| **GPU support** | GRES (`--gres=gpu:2`) | First-class (`num_gpus=0.5`) |
-| **Data passing** | Shared filesystem only | Object store (zero-copy) |
+| **GPU support** | `--gpus=2`, or a type through `--gres` | First-class (`num_gpus=0.5`) |
+| **Data passing** | Shared filesystem | Shared filesystem |
 | **Latency** | 1–5s per submission | ~100ms per submission |
 | **Multi-user** | Fair-share, preemption, QOS | Single-tenant by default |
 | **Best for** | Batch HPC, multi-user clusters, GPU scheduling | ML pipelines, interactive, cloud-native |
 
 **Rule of thumb**: use SLURM when you have a shared HPC cluster with existing
-SLURM infrastructure. Use Ray when you need elastic scaling, fast job
-turnaround, or in-memory data passing between tasks.
+SLURM infrastructure. Use Ray when you need elastic scaling or fast job
+turnaround.
 
 Compared with Snakemake, which also submits to SLURM: Snakemake manages the DAG
 from a long-running process and submits jobs one at a time as dependencies

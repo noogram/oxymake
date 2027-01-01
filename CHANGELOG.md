@@ -16,7 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neither `--config` nor `--where`; a failed job emits `job_failed`; a run ends
   with `run_completed`, and `job_queued`, `run_failed` and `run_summary` are never
   emitted; rule `env` and named resource classes are accepted under schema 2;
-  `ox translate` and `ox export` also handle WDL.
+  `ox translate` and `ox export` also handle WDL. In the concept pages:
+  `materialize` is only usable with `always`, so rules exchange files on every
+  executor ([#105](https://github.com/noogram/oxymake/issues/105),
+  [#106](https://github.com/noogram/oxymake/issues/106)); there is no
+  `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
+  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; `ox subscribe
+  --where` returns nothing
+  ([#111](https://github.com/noogram/oxymake/issues/111)) and `ox cancel --where`
+  cancels every job ([#113](https://github.com/noogram/oxymake/issues/113)); a changed Nix flake
+  does not invalidate the cache
+  ([#112](https://github.com/noogram/oxymake/issues/112)).
 
 ## [0.11.0] - 2026-12-28
 

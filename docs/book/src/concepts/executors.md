@@ -6,12 +6,14 @@ with zero changes -- just switch the `--executor` flag.
 
 ## Available Executors
 
-| Executor | Flag | Backend | GPU | Memory Passing |
-|----------|------|---------|-----|----------------|
-| Local | `--executor local` (default) | Tokio thread pool | OS-level | Same-process |
-| SLURM | `--executor slurm` | `sbatch` / `sacct` | GRES | Shared filesystem |
-| Ray | `--executor ray` | Ray Jobs API | First-class | Object store (zero-copy) |
-| Kubernetes | `--executor k8s` | kube-rs (planned) | Device plugin | -- |
+| Executor | Flag | Backend | GPU |
+|----------|------|---------|-----|
+| Local | `--executor local` (default) | Subprocesses of `ox` | OS-level |
+| SLURM | `--executor slurm` | `sbatch` / `sacct` | `--gpus`, `--gres` |
+| Ray | `--executor ray` | Ray Jobs API | `num_gpus`, fractions included |
+
+Jobs exchange data through files, on a filesystem every node can read for SLURM
+and Ray. A Kubernetes executor is designed but does not exist yet.
 
 ## Local Executor
 
@@ -70,17 +72,15 @@ Features:
 - Work longer than one allocation: with `resume`, a rule says how many
   executions its job may use
 - Environments prepared before the first submission, for nodes with no network
-- GPU scheduling via GRES
-- Resource mapping: `cpu`, `mem`, `gpu` map to SLURM `--cpus-per-task`,
-  `--mem`, `--gres=gpu:N`
+- Resource mapping: `cpu`, `mem`, `gpu` and `gres` map to SLURM
+  `--cpus-per-task`, `--mem`, `--gpus` and `--gres`
 
 [OxyMake × SLURM](slurm-integration.md) describes all of it.
 
 ## Ray Executor
 
 Submits jobs to a Ray cluster via the Ray Jobs API. Ray provides elastic
-distributed execution with a shared object store for fast intermediate data
-passing.
+distributed execution.
 
 ### Setup
 
@@ -126,18 +126,11 @@ Memory is normalized to whole bytes and included in the live-node feasibility
 check. It is logical scheduling admission, not a hard RSS limit; the per-job
 Jobs API and array paths do not reserve memory.
 
-### Memory Passing
+### Data between rules
 
-When two consecutive `call`-mode rules run on the Ray executor, data passes
-through Ray's object store without disk writes. OxyMake's materialization
-policies map to Ray behavior:
-
-| Policy | Ray Behavior |
-|--------|--------------|
-| `always` | Write to shared FS + object store |
-| `auto` | Object store only (materialized if downstream needs file) |
-| `never` | Object store only, evicted after consumers finish |
-| `final` | Object store, written to shared FS only for DAG leaves |
+Rules exchange files on the shared filesystem. Keep `materialize = "always"`,
+the default: with another value the output is not written on Ray, and the rule
+that reads it fails ([#105](https://github.com/noogram/oxymake/issues/105)).
 
 ### Execution Modes
 
@@ -146,7 +139,7 @@ The Ray executor supports all four execution modes:
 - **shell** -- commands run as Ray job entrypoints
 - **run** -- inline scripts submitted as Ray jobs
 - **script** -- external scripts submitted as Ray jobs
-- **call** -- Python functions with object store integration
+- **call** -- Python functions, called by a generated wrapper
 
 ## Choosing an Executor
 
@@ -155,8 +148,6 @@ The Ray executor supports all four execution modes:
 | Development / CI | Local |
 | HPC cluster (static allocation) | SLURM |
 | Cloud / elastic GPU clusters | Ray |
-| ML pipelines with in-memory passing | Ray |
-| Kubernetes-native environments | K8s (planned) |
 
 ## Mixed-Executor DAGs
 

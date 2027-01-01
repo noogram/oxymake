@@ -145,25 +145,27 @@ special_samples = ["X1", "X2"]
 [rule.extra_analysis]
 input = ["results/{sample}.txt"]
 output = ["extra/{sample}_analysis.html"]
-when = "sample in @special_samples"
+when = { op = "in", field = "sample", values = ["@special_samples"] }
 ```
 
 This rule exists only for samples X1 and X2. Other samples don't get
 the extra analysis — no phantom nodes in the graph, no skipped jobs.
 
-Guards support: `in @list`, `not in @list`, `== 'value'`, `!= 'value'`,
-`=~ 'regex'`.
+The operators are `eq`, `not_eq`, `in`, `not_in`, `regex`, `config_eq` and
+`env_set`: see [Expression Language](../reference/expressions.md). A mistake in a
+condition, such as a list that does not exist, is not reported
+([#107](https://github.com/noogram/oxymake/issues/107)).
 
 ## The Four Execution Modes
 
-| Mode | Keyword | Who manages I/O | In-memory possible |
-|------|---------|-----------------|-------------------|
-| Shell | `shell = "..."` | You | No |
-| Inline script | `run = "..."` | You | No |
-| External script | `script = "path"` | You | No |
-| Pure function | `call = "mod:fn"` | OxyMake | Yes |
+| Mode | Keyword | Who manages I/O |
+|------|---------|-----------------|
+| Shell | `shell = "..."` | You |
+| Inline script | `run = "..."` | You |
+| External script | `script = "path"` | You |
+| Pure function | `call = "mod:fn"` | OxyMake |
 
 Start with `shell` or `run` for quick prototyping. Migrate to `call`
-when your function stabilizes and you want OxyMake to optimize I/O.
+when your function stabilizes and you want OxyMake to read and write its files.
 
 See [Execution Modes](./execution-modes.md) for details.

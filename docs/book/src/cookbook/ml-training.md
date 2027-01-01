@@ -10,7 +10,7 @@ covering:
 - **Hyperparameter sweeps**: wildcard-driven grid search across learning
   rates, architectures, and regularization parameters
 - **GPU resource management**: declaring GPU requirements per rule for
-  SLURM/Kubernetes scheduling
+  SLURM or Ray scheduling
 - **Model evaluation**: automated metric collection and comparison
-- **In-memory passing**: using `call` mode with Arrow IPC to pass DataFrames
-  between feature computation and training without disk I/O
+- **Pure functions**: using `call` mode so that OxyMake reads and writes the
+  DataFrames

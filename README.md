@@ -230,8 +230,8 @@ ox run --executor slurm
 ox run --executor ray
 ```
 
-The Ray executor submits jobs via the Ray Jobs API, supports GPU scheduling,
-and uses Ray's object store for in-memory data passing between `call`-mode rules.
+The Ray executor submits jobs via the Ray Jobs API and supports GPU scheduling.
+As with SLURM, rules exchange files on a shared filesystem.
 
 The Ray dashboard is expected at `http://127.0.0.1:8265`. Name another one on
 the command line:
@@ -278,7 +278,7 @@ df.to_parquet("{output}")
 # External script
 script = "scripts/process.py"
 
-# Pure function (enables in-memory passing)
+# Pure function (OxyMake reads its inputs and writes its outputs)
 call = "pipeline.features:compute"
 lang = "python"
 ```
@@ -295,10 +295,6 @@ when = { op = "in", field = "sample", values = ["@special_samples"] }
 ```toml
 [rule.features]
 tags = { stage = "features", domain = "genomics" }
-
-# Follow or cancel the jobs that carry a tag:
-# ox subscribe --where stage=features
-# ox cancel --where stage=features
 ```
 
 ### Named profiles

@@ -116,22 +116,21 @@ commands that form a complete algebra of workflow control:
 ### Cancel
 
 ```bash
-ox cancel --where cohort=human    # Stop human jobs
 ox cancel --rule call             # Stop all variant calls
 ox cancel --session 2             # Stop everything session 2 is doing
 ox cancel                         # Stop everything
 ```
 
-Canceled jobs have their partial outputs deleted and their status reset
-to `pending`. The next `ox run` will re-execute them.
+Canceled jobs have their partial outputs deleted and are recorded as
+`cancelled`. The next `ox run` re-executes them.
 
 ### Invalidate
 
 ```bash
 ox invalidate --rule call                  # Delete variant-call outputs + cache entries
 ox invalidate --rule call --cascade        # + all downstream outputs
-ox invalidate --since "2026-03-22"         # Everything computed after this date
-ox invalidate --run 3                      # Everything from run #3
+ox invalidate --output results/calls.vcf   # One output
+ox invalidate --all --dry-run              # Everything; show it without deleting
 ```
 
 The `--cascade` flag is important: invalidating a feature rule without

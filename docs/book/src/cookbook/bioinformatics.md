@@ -161,14 +161,14 @@ ox plan
 ```
 Plan: 7 rules, 22 jobs, 0 source files
 Targets: results/cohort_report.txt
-  1. [simulate_reads-NA12892] rule=simulate_reads -> [fastq/NA12892_R1.fastq, fastq/NA12892_R2.fastq]
-  2. [align-NA12892] rule=align -> [aligned/NA12892.bam]
-  3. [call_variants-chr3-NA12892] rule=call_variants -> [vcf/NA12892_chr3.vcf]
-  4. [call_variants-chr2-NA12892] rule=call_variants -> [vcf/NA12892_chr2.vcf]
-  5. [call_variants-chr1-NA12892] rule=call_variants -> [vcf/NA12892_chr1.vcf]
-  6. [merge_vcf-NA12892] rule=merge_vcf -> [vcf/NA12892_merged.vcf]
+  1. [simulate_reads-NA12892] rule=simulate_reads -> [fastq/NA12892_R1.fastq, fastq/NA12892_R2.fastq] — no cache entry
+  2. [align-NA12892] rule=align -> [aligned/NA12892.bam] — upstream rebuilt
+  3. [call_variants-chr3-NA12892] rule=call_variants -> [vcf/NA12892_chr3.vcf] — upstream rebuilt
+  4. [call_variants-chr2-NA12892] rule=call_variants -> [vcf/NA12892_chr2.vcf] — upstream rebuilt
+  5. [call_variants-chr1-NA12892] rule=call_variants -> [vcf/NA12892_chr1.vcf] — upstream rebuilt
+  6. [merge_vcf-NA12892] rule=merge_vcf -> [vcf/NA12892_merged.vcf] — upstream rebuilt
   ...
-  22. [cohort_report] rule=cohort_report -> [results/cohort_report.txt]
+  22. [cohort_report] rule=cohort_report -> [results/cohort_report.txt] — upstream rebuilt
 ```
 
 ```bash
