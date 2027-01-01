@@ -13,7 +13,9 @@ Cancel running jobs
 Cancel ALL running and pending jobs
 .TP
 \fB\-\-where\fR \fI<KEY=VALUE>\fR
-Filter by tag (KEY=VALUE)
+Filter by tag (KEY=VALUE, repeatable; a job must carry all of them)
+
+Selects among the running and pending jobs `state.db` holds, and combines with \-\-rule and \-\-session. Not with job names or \-\-all, which select jobs of their own.
 .TP
 \fB\-\-rule\fR \fI<RULE>\fR
 Cancel only jobs for this rule

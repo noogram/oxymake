@@ -888,6 +888,8 @@ fn record_fully_cached_run(
                     id: job_id.as_str().to_string(),
                     rule_name: job.rule.as_str().to_string(),
                     wildcards: serde_json::to_string(&job.wildcards).unwrap_or_default(),
+                    // The tags as submitted: what `ox cancel --where` selects on.
+                    tags: serde_json::to_string(&job.tags).unwrap_or_else(|_| "{}".into()),
                     cache_key: None,
                     run_id: Some(run_id.to_string()),
                 })
@@ -2580,6 +2582,8 @@ pub fn cmd_run(mut args: RunArgs, theme: &ox_render::Theme) -> Result<()> {
                         id: job_id.as_str().to_string(),
                         rule_name: job.rule.as_str().to_string(),
                         wildcards: serde_json::to_string(&job.wildcards).unwrap_or_default(),
+                        // The tags as submitted: what `ox cancel --where` selects on.
+                        tags: serde_json::to_string(&job.tags).unwrap_or_else(|_| "{}".into()),
                         cache_key: None,
                         run_id: Some(run_id.clone()),
                     })

@@ -103,6 +103,29 @@ pub fn parse_override(argument: &str) -> std::result::Result<String, String> {
     }
 }
 
+/// Parse a `--where KEY=VALUE` tag filter, for `ox cancel` and `ox subscribe`.
+///
+/// Used as a clap `value_parser`, so a filter the user got wrong stops the
+/// command before it opens `state.db` or touches a job. Both commands take
+/// the same form, and parse it here so they cannot drift apart.
+pub fn parse_tag_filter(argument: &str) -> std::result::Result<(String, String), String> {
+    match argument.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => {
+            Ok((key.trim().to_owned(), value.to_owned()))
+        }
+        _ => Err("expected KEY=VALUE".to_owned()),
+    }
+}
+
+/// How a set of `--where` filters reads back to the user.
+pub fn describe_tag_filters(filters: &[(String, String)]) -> String {
+    filters
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Apply `--set KEY=VALUE` overrides to a resolver [`Config`].
 ///
 /// Each override is expected in `KEY=VALUE` form.  A comma-separated value

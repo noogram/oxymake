@@ -29,6 +29,7 @@ fn make_jobs(ids: &[&str], run_id: Option<&str>) -> Vec<JobRecord> {
             id: (*id).to_string(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: run_id.map(|s| s.to_string()),
         })

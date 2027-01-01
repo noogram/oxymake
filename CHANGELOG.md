@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
+  filter was parsed and never read, so every running and pending
+  job was cancelled — those with SLURM included — whatever was asked for, and a
+  malformed filter did the same. It now selects on the tags `state.db` records
+  when a job is registered, so a job is judged on what was submitted rather
+  than on what the Oxymakefile would build today; it is repeatable, all the
+  filters must match, and it narrows `--rule` and `--session` rather than
+  replacing them. A filter that is not `KEY=VALUE`, or whose key is empty,
+  stops the command before any job is touched; one that matches nothing
+  cancels nothing and says so; job names and `--all` refuse it. A job
+  registered by an earlier release has no tags recorded: it is left alone
+  and named on stderr. `state.db` migrates to schema 16 on the next open.
+  What the filter selects is which jobs the command cancels: a running
+  *local* job is still stopped by signalling the `ox run` that owns it, and
+  that run stops every job it has in flight, as it does for `--rule` and for
+  job names; a job with SLURM is taken back by its own `scancel`
+  ([#113](https://github.com/noogram/oxymake/issues/113)).
 - **The documentation describes the commands and keys that exist.** The reference,
   the README, `STATUS.md` and the getting-started pages were read line by line
   against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
@@ -23,8 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
   executor and no task fusion; `gpu` becomes `--gpus` on SLURM; `ox subscribe
   --where` returns nothing
-  ([#111](https://github.com/noogram/oxymake/issues/111)) and `ox cancel --where`
-  cancels every job ([#113](https://github.com/noogram/oxymake/issues/113)); a changed Nix flake
+  ([#111](https://github.com/noogram/oxymake/issues/111)) and a changed Nix flake
   does not invalidate the cache
   ([#112](https://github.com/noogram/oxymake/issues/112)).
 

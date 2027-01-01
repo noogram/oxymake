@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use crate::error::StateError;
 
 /// The latest schema version.  Bump this when adding a migration.
-const LATEST_VERSION: u32 = 15;
+const LATEST_VERSION: u32 = 16;
 
 /// Run all pending migrations, bringing the database up to
 /// `LATEST_VERSION`.
@@ -91,6 +91,7 @@ fn migrate_locked(conn: &Connection) -> Result<(), StateError> {
             12 => migrate_v12_to_v13(conn)?,
             13 => migrate_v13_to_v14(conn)?,
             14 => migrate_v14_to_v15(conn)?,
+            15 => migrate_v15_to_v16(conn)?,
             _ => {
                 return Err(StateError::Migration {
                     from: v,
@@ -650,6 +651,31 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<(), StateError> {
     Ok(())
 }
 
+/// Migration from version 15 to version 16.
+///
+/// Records the tags of each job, so `ox cancel --where KEY=VALUE` can select
+/// by tag without loading the workflow — what is out there is what was
+/// submitted, not what the Oxymakefile would build today.
+///
+/// The column is nullable on purpose: `NULL` marks a row written before this
+/// migration, whose tags nothing recorded. An empty object `{}` means the job
+/// has no tags. A selection by tag must tell the two apart.
+fn migrate_v15_to_v16(conn: &Connection) -> Result<(), StateError> {
+    conn.execute_batch(
+        "SAVEPOINT migration_step;
+         ALTER TABLE jobs ADD COLUMN tags TEXT;
+         DELETE FROM schema_version;
+         INSERT INTO schema_version (version) VALUES (16);
+         RELEASE migration_step;",
+    )
+    .map_err(|e| StateError::Migration {
+        from: 15,
+        to: 16,
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +750,43 @@ mod tests {
             .unwrap();
         assert_eq!(alloc_ms, Some(7000));
         assert_eq!(executions, None);
+    }
+
+    /// A job row written before the tags column keeps its fields and gets no
+    /// tags: `NULL` is how a selection by tag knows it cannot judge that row.
+    #[test]
+    fn v16_leaves_the_tags_of_an_older_job_row_unknown() {
+        let conn = v9_database();
+        for step in [
+            migrate_v9_to_v10,
+            migrate_v10_to_v11,
+            migrate_v11_to_v12,
+            migrate_v12_to_v13,
+            migrate_v13_to_v14,
+            migrate_v14_to_v15,
+        ] {
+            step(&conn).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO jobs (id, rule_name, status) VALUES ('j1', 'r', 'running');",
+        )
+        .unwrap();
+        migrate_v15_to_v16(&conn).unwrap();
+        let version: u32 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 16);
+        let (rule, tags): (String, Option<String>) = conn
+            .query_row(
+                "SELECT rule_name, tags FROM jobs WHERE id = 'j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rule, "r");
+        assert_eq!(tags, None);
     }
 
     #[test]

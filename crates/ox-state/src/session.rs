@@ -379,6 +379,7 @@ mod tests {
             id: "job-x".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -396,6 +397,7 @@ mod tests {
             id: "job-y".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -413,6 +415,7 @@ mod tests {
             id: "job-z".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -455,6 +458,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];

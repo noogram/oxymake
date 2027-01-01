@@ -712,6 +712,7 @@ mod tests {
             id: job.into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -1075,6 +1076,7 @@ mod tests {
             id: "local".into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -1242,6 +1244,7 @@ mod tests {
                 id: id.into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             }])
@@ -1305,6 +1308,7 @@ mod tests {
                     id: id.clone(),
                     rule_name: "r".into(),
                     wildcards: "{}".into(),
+                    tags: "{}".into(),
                     cache_key: None,
                     run_id: None,
                 })
@@ -1360,6 +1364,7 @@ mod tests {
                 id: id.into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             }])
@@ -1440,6 +1445,7 @@ mod tests {
             id: "mine".into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
@@ -1472,6 +1478,7 @@ mod tests {
             id: "j".into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }])
