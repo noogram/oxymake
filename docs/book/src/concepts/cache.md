@@ -266,18 +266,9 @@ row for the key, and a concurrent run may publish the entry again.
 
 ## Cache and Materialization
 
-The cache interacts with the materialization policy:
-
-| Policy | Written to disk? | Cached? |
-|--------|-----------------|---------|
-| `always` (default) | Yes | Yes |
-| `auto` | Only if needed | Yes, when materialized |
-| `never` | No (memory only) | No |
-| `final` | Only if DAG leaf | Yes, when materialized |
-
-Outputs with `materialize = "never"` are kept in memory and never enter the
-cache. This is a deliberate trade-off: you get speed at the cost of
-reproducibility. The next `ox run` will recompute them.
+Every output of a local run is written to disk and cached, whatever its
+`materialize` value. On Ray, only an `always` output, the default, is written.
+See [Materialization Policy](./materialization.md).
 
 ## Managing the Cache
 

@@ -10,12 +10,12 @@ the same workflow -- you pick the right one for each rule.
 shell       Opaque, files only, maximum flexibility
 run         Inline script, files only, author manages I/O
 script      External script, files only, author manages I/O
-call        Pure function, files OR memory, OxyMake manages I/O
+call        Pure function, OxyMake reads and writes the files
 ```
 
-As you move from `shell` to `call`, OxyMake gains more optimization power
-(in-memory data passing, task fusion, automatic serialization) -- but you
-give up direct control over I/O.
+As you move from `shell` to `call`, OxyMake takes over more of the work
+(reading, writing and choosing the file format) -- and you give up direct
+control over I/O.
 
 ## Mode 1: `shell` -- Command Line
 
@@ -88,13 +88,13 @@ shell = "python {input.script} {input.table} {output}"
 
 ## Mode 4: `call` -- Pure Function
 
-The key innovation. Your function receives **objects**, not file paths, and
+Your function receives **objects**, not file paths, and
 returns objects. OxyMake handles all I/O outside the function.
 
 ```toml
 [rule.compute_features]
 input = [{ path = "data/{sample}.parquet", format = "parquet" }]
-output = [{ path = "features/{sample}.parquet", format = "parquet", materialize = "auto" }]
+output = [{ path = "features/{sample}.parquet", format = "parquet" }]
 call = "pipeline.features:compute_features"
 lang = "python"
 ```
@@ -115,13 +115,9 @@ The function never reads or writes files. OxyMake:
 
 1. Reads the input file using the `parquet` codec, producing a DataFrame
 2. Calls `compute_features(df)` and receives the result
-3. Writes the result to disk using the `parquet` codec (if materialization
-   policy requires it)
+3. Writes the result to disk using the `parquet` codec
 
-In **memory mode** (when both upstream and downstream are `call` rules on
-the local executor), step 1 receives the DataFrame directly from the
-upstream job and step 3 passes it directly to the downstream job -- zero
-disk I/O.
+The next rule reads that file, whether it is a `call` rule or not.
 
 ### Named Arguments
 
@@ -167,7 +163,7 @@ both observations absent rather than reporting a delta or sample as job usage.
 | Wrapping an existing CLI tool | `shell` |
 | Quick one-off analysis | `run` |
 | Reusable script, too long for inline | `script` |
-| Pure data transformation, wants optimization | `call` |
+| Pure data transformation | `call` |
 | Prototyping (will refactor later) | `run` then migrate to `call` |
 
 ## The Migration Path
@@ -181,15 +177,14 @@ The natural evolution of a rule:
 
 Each step is backward-compatible -- the outputs are the same files.
 The cache key changes (because the rule source changes), so the first
-run after migration will recompute, but subsequent runs benefit from
-the optimization.
+run after migration will recompute.
 
 ## Interaction with Executors
 
 | Mode | Local | Ray | SLURM |
 |------|-------|-----|-------|
 | `shell`, `run`, `script` | Subprocess | Subprocess of a task | Job script |
-| `call` | Python process, objects in memory or through files | Python task, objects in memory or through files | Refused |
+| `call` | Python process, data through files | Python subprocess of a task, data through files | Refused |
 
 A SLURM job cannot run a `call` rule: `ox run` names the rule and stops before
 it submits anything. Write the rule with `script` or `run`, or give it

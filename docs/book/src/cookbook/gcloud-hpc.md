@@ -131,14 +131,12 @@ Add a `[profile.gcloud]` section to your `Oxymakefile.toml`:
 executor = "slurm"
 partition = "batch"
 account = "default"
-jobs = 100                      # SLURM handles scheduling; allow many concurrent
 keep_going = true               # Don't abort the full DAG on a single failure
 
 [profile.gcloud-gpu]
 executor = "slurm"
 partition = "gpu"
 account = "default"
-jobs = 20
 ```
 
 Run with the profile:
@@ -156,10 +154,13 @@ Profile fields map to SLURM flags:
 | `partition` | `--partition` | Target partition (`batch`, `gpu`) |
 | `account` | `--account` | Billing/fairshare account |
 | `qos` | `--qos` | Quality of service tier |
-| `jobs` | -- | OxyMake concurrency (not SLURM's) |
 
 CLI flags always override profile values: `ox run --profile gcloud --partition gpu`
 overrides the partition from `batch` to `gpu`.
+
+`jobs` does not limit what a SLURM run submits: the whole graph goes to the
+queue at once, and SLURM decides how many jobs run. To run fewer at a time, use a
+partition or a QoS with a lower limit.
 
 
 ## Step 3: Prepare the Cluster
@@ -173,9 +174,8 @@ gcloud compute ssh oxymake-slurm-login0 --zone us-central1-a
 On the login node:
 
 ```bash
-# Install OxyMake (from prebuilt binary or cargo)
-curl -fsSL https://oxymake.noogram.dev/install.sh | sh
-# or: cargo install oxymake
+# Install OxyMake: a tarball from https://github.com/noogram/oxymake/releases, or
+cargo install --git https://github.com/noogram/oxymake ox-cli
 
 # Clone your workflow into the shared filesystem
 cd /mnt/shared

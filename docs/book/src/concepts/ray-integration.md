@@ -62,8 +62,6 @@ Before any executor sees the graph, OxyMake runs optimization passes:
 | Pass | Effect |
 |------|--------|
 | **Cache pruning** | Marks up-to-date jobs as "skip" |
-| **Task fusion** | Merges sequential `call`-mode jobs into one |
-| **Materialization elimination** | Removes unnecessary disk I/O |
 | **Critical path analysis** | Annotates the longest chain for priority |
 
 These passes run internally. `ox plan` reports the jobs that remain after
@@ -168,8 +166,8 @@ header.
 
 Custom names with surrounding whitespace are rejected. Names colliding with
 Ray built-ins or reserved prefixes are also rejected; see the
-[resource reference](../reference/format.md#resources). `time_min` is a SLURM
-key, not a Ray time limit.
+[resource reference](../reference/format.md#resources). Neither `time`, which
+is a SLURM key, nor `time_min` sets a limit on Ray: use the rule's `timeout`.
 
 For native DAG submission, `mem`, `memory`, `mem_mb` and `mem_gb` are normalized
 to whole bytes and passed as Ray task `memory` reservations. The pre-submission
@@ -419,130 +417,37 @@ workflow, and recomputing a key from the current Oxymakefile could attach the
 outputs to a rule edited since submission. A run submitted without `--follow`
 therefore re-executes its completed units on the next `ox run`.
 
-## Call Mode and the Ray Object Store
+## `call` rules on Ray
 
-This is where OxyMake and Ray truly complement each other. In `call` mode,
-OxyMake manages I/O outside the function — and on the Ray executor, that
-I/O goes through Ray's distributed object store instead of disk.
-
-### Data Flow: Shell vs Call vs Ray-Call
-
-```mermaid
-flowchart TB
-    subgraph "Shell Mode (any executor)"
-        S1["Job A"] -->|"write file<br/>results/A.csv"| SD[("Disk")]
-        SD -->|"read file<br/>results/A.csv"| S2["Job B"]
-    end
-
-    subgraph "Call Mode (local executor)"
-        C1["Job A<br/><i>compute_features(df)</i>"] -->|"Arrow IPC<br/>in-process"| C2["Job B<br/><i>train_model(features)</i>"]
-    end
-
-    subgraph "Call Mode (Ray executor)"
-        R1["Job A<br/><i>@ray.remote</i>"] -->|"ray.put()<br/>→ object store"| RO[("Ray Object<br/>Store")]
-        RO -->|"ray.get()<br/>zero-copy"| R2["Job B<br/><i>@ray.remote</i>"]
-    end
-
-    style SD fill:#fcc,stroke:#333
-    style RO fill:#cfc,stroke:#333
-```
-
-| Mode | Data between stages | Disk I/O | Best for |
-|------|-------------------|----------|----------|
-| **Shell** (any executor) | Files on disk | Always | CLI tools, legacy scripts |
-| **Call** (local executor) | Arrow IPC, in-process | Optional (materialization policy) | Single-node data pipelines |
-| **Call** (Ray executor) | `ray.put()`/`ray.get()`, object store | Optional (materialization policy) | Distributed data pipelines |
-
-### How Ray Call Mode Works
-
-When a `call`-mode job runs on the Ray executor, OxyMake generates a wrapper
-script (via `call_mode.rs`) that integrates with the object store:
-
-```mermaid
-sequenceDiagram
-    participant D as Driver Script
-    participant OS as Ray Object Store
-    participant W as Worker (call-mode task)
-    participant FS as Shared Filesystem
-
-    D->>OS: ray.put(input_data)
-    Note over D: ObjectRef stored
-
-    D->>W: run_call.remote(job_id, module, func, input_ref)
-    W->>OS: ray.get(input_ref)
-    Note over W: Zero-copy if same node
-
-    W->>W: result = func(input_data)
-
-    W->>OS: ray.put(result)
-    Note over W: ObjectRef returned
-
-    alt materialize = "always" or "final" (leaf)
-        W->>FS: write result to disk
-    end
-
-    D->>D: Pass ObjectRef to downstream tasks
-```
-
-### Materialization Policies on Ray
-
-OxyMake's materialization policies map directly to Ray behavior:
-
-| Policy | Object Store | Disk Write | Use Case |
-|--------|-------------|------------|----------|
-| `always` | Yes | Yes | Debugging, external tools need files |
-| `auto` | Yes | Only if downstream needs a file | Default — let OxyMake decide |
-| `never` | Yes (evicted after consumers finish) | No | Pure intermediates, save disk |
-| `final` | Yes | Only for DAG leaves | Pipeline outputs to disk, intermediates in memory |
-
-**Example rule with materialization:**
+For a `call` rule, OxyMake generates a Python wrapper that runs as a subprocess
+of the Ray task. The wrapper reads the declared inputs with their codecs, calls
+the function, and writes the declared outputs. Like the other modes, `call`
+rules exchange files: the project must be on a filesystem every Ray node can
+read and write.
 
 ```toml
 [rule.compute_features]
 input = [{ path = "data/{sample}.parquet", format = "parquet" }]
-output = [{ path = "features/{sample}.parquet", format = "parquet", materialize = "auto" }]
+output = [{ path = "features/{sample}.parquet", format = "parquet" }]
 call = "pipeline.features:compute_features"
 lang = "python"
 resources = { cpu = 4, mem_gb = 8 }
 ```
 
-With `materialize = "auto"` on the Ray executor, the features DataFrame
-lives in the Ray object store. If the next rule is also `call`-mode on Ray,
-data passes through the object store with zero disk I/O. If a downstream
-rule is `shell`-mode and needs a file path, OxyMake automatically
-materializes to disk.
+The wrapper also puts the result in the object store, but nothing hands the
+reference to the next rule. Keep `materialize = "always"`, the default. With
+`auto`, `never` or `final` the file is not written: a rule that reads it fails
+with `FileNotFoundError`, and if no rule reads it the job is reported as
+completed without its output ([#105](https://github.com/noogram/oxymake/issues/105)).
 
 
-## The Bridge (ADR-008)
+## The executor interface (ADR-008)
 
-The `ExecutorBridge` trait formalizes the separation between OxyMake's
-scheduler and remote executors. It defines three communication directions:
-
-```mermaid
-flowchart LR
-    subgraph "OxyMake (Rust)"
-        S["Scheduler<br/><i>DAG owner, cache, gates</i>"]
-        ST["ox status"]
-    end
-
-    subgraph "ExecutorBridge"
-        direction TB
-        SUB["SUBMIT<br/><i>submit_dag()</i><br/><i>map_resources()</i>"]
-        MON["MONITOR<br/><i>poll_dag_status()</i><br/><i>fetch_logs()</i><br/><i>sync_results()</i><br/><i>reconnect()</i>"]
-        CTL["CONTROL<br/><i>cancel_job()</i><br/><i>cancel_all()</i>"]
-    end
-
-    subgraph "Ray Cluster"
-        R["Ray Jobs API<br/><i>Driver + tasks</i>"]
-    end
-
-    S -->|"uncached subgraph"| SUB
-    SUB -->|"driver.py"| R
-    R -->|"status, logs"| MON
-    MON -->|"DagStatus"| ST
-    S -->|"cancel"| CTL
-    CTL -->|"ray job stop"| R
-```
+Ray is driven through the `Executor` trait of `ox-core`, like SLURM.
+`submit_dag()` sends the whole uncached graph as one Ray job, the *driver*, which
+starts one task per OxyMake job. `ox status` and `--follow` ask Ray for the state
+of the driver and read the record each task writes; `ox cancel` stops the driver,
+and with it every task of the run.
 
 ### Separation of Concerns
 
@@ -550,12 +455,11 @@ flowchart LR
 |---------|--------------------|----|
 | **DAG construction** | Parses Oxymakefile, resolves wildcards | -- |
 | **Cache checking** | Content-addressable (blake3) | -- |
-| **Optimization** | Cache pruning, task fusion, critical path | -- |
+| **Optimization** | Cache pruning, critical path | -- |
 | **Submission order** | Topological; highest rule `priority` first among ready jobs, then insertion order | Execution order and placement depend on Ray resources |
 | **Task placement** | -- | Which node, which GPU |
 | **Resource allocation** | -- | CPU, memory, GPU scheduling |
 | **Autoscaling** | -- | Scale workers up/down |
-| **Object store** | -- | Zero-copy data passing |
 | **Fault tolerance** | Retry strategy (OxyMake-managed) | Worker failure detection |
 
 ### Submission order and priority
@@ -585,30 +489,23 @@ with this backend.
 
 ### State Synchronization
 
-After submission, OxyMake stays connected via the bridge:
+1. **Submit**: `submit_dag()` writes the driver script and `meta.json` under
+   `.oxymake/runs/{run_id}/`, then submits the driver to the Ray Jobs API.
+2. **Observe**: `ox status`, or `ox run --follow`, reads `meta.json`, asks Ray for
+   the driver and copies each task's result (exit code, duration, peak memory)
+   into the state database.
+3. **Come back later**: everything needed is in `meta.json`. No `ox` process has to
+   stay alive while the run progresses.
 
-1. **Submit**: `submit_dag()` generates the driver script, submits to Ray
-   Jobs API, writes `meta.json` to `.oxymake/runs/{run_id}/`
-2. **Poll**: `poll_dag_status()` queries Ray for per-task status, returns
-   `DagStatus` with job-level completion info
-3. **Sync**: `sync_results()` writes job results (exit codes, durations,
-   peak memory) back to OxyMake's state database
-4. **Reconnect**: After an OxyMake crash, `reconnect()` reads `meta.json`
-   and reconstructs a handle to the still-running Ray job
-
-The `meta.json` contract:
+`meta.json` once the driver is submitted:
 
 ```json
 {
   "executor": "ray",
-  "version": 1,
-  "submitted_at": "2025-04-01T12:00:00Z",
-  "connection": {
-    "ray_address": "http://127.0.0.1:8265",
-    "ray_job_id": "raysubmit_abc123"
-  },
+  "ray_address": "http://127.0.0.1:8265",
+  "ray_job_id": "raysubmit_abc123",
   "run_id": "run-550e8400-e29b-41d4-a716-446655440000",
-  "total_jobs": 847,
+  "total_jobs": 103429,
   "active_jobs": 847,
   "skipped_jobs": 102582
 }
@@ -645,7 +542,6 @@ OxyMake and Ray solve orthogonal problems:
 | Dimension | OxyMake | Ray |
 |-----------|---------|-----|
 | **Core question** | What to run? | Where to run it? |
-| **Key innovation** | Content-addressable cache | Distributed object store |
 | **Configuration** | Declarative TOML | Python API / YAML |
 | **DAG model** | Three-level (Rule → Job → Exec) | Flat task graph |
 | **Cache** | blake3 content hashing | None (execution-only) |
@@ -655,10 +551,7 @@ OxyMake and Ray solve orthogonal problems:
 ### Why Not Snakemake + Ray or Airflow + Ray?
 
 **Snakemake + Ray:** Snakemake's file-based cache uses timestamps, not content
-hashes. It has no materialization policies, no call mode, and its Python DSL
-prevents static analysis. Adding Ray to Snakemake gives you distributed
-execution but not the optimization pipeline (task fusion, materialization
-elimination) that makes the combination powerful.
+hashes, it has no call mode, and its Python DSL prevents static analysis.
 
 **Airflow + Ray:** Airflow is an orchestrator that owns the DAG schedule.
 Adding Ray as an executor gives you distributed compute, but Airflow's DAG
@@ -666,9 +559,8 @@ model is runtime-defined Python, not declarative TOML. You cannot inspect or
 optimize an Airflow DAG before execution.
 
 **OxyMake + Ray:** OxyMake's declarative format enables static analysis and
-optimization passes *before* execution. Ray provides elastic compute and
-zero-copy data passing *during* execution. Neither system steps on the
-other's responsibilities.
+cache pruning *before* execution. Ray provides elastic compute *during*
+execution.
 
 ```mermaid
 flowchart LR
@@ -677,7 +569,7 @@ flowchart LR
         A1["Parse Oxymakefile.toml"]
         A2["Resolve wildcards"]
         A3["Check content-addressable cache"]
-        A4["Optimize: fuse, prune, eliminate"]
+        A4["Prune what is cached"]
         A5["Generate driver script"]
         A1 --> A2 --> A3 --> A4 --> A5
     end
@@ -686,14 +578,13 @@ flowchart LR
         direction TB
         B1["Receive driver script"]
         B2["Schedule tasks on workers"]
-        B3["Manage object store"]
-        B4["Autoscale cluster"]
-        B5["Report task status"]
-        B1 --> B2 --> B3 --> B4 --> B5
+        B3["Autoscale cluster"]
+        B4["Report task status"]
+        B1 --> B2 --> B3 --> B4
     end
 
     A5 -->|"Ray Jobs API"| B1
-    B5 -->|"poll_dag_status()"| A5
+    B4 -->|"status of the driver"| A5
 
     style A5 fill:#ff9,stroke:#333
     style B1 fill:#9ff,stroke:#333
@@ -786,8 +677,9 @@ Unchanged preexisting outputs are kept and named in the failure diagnostic
 a content rewrite that restores every identity field. `clean_outputs =
 "never"` preserves all final files. With `never`, successful files are verified
 and left in place without staging. Per-task records report finalization errors
-as failures even when the command exited zero. Call-mode files that the wrapper materializes also participate; outputs
-kept only in the object store have no file finalization.
+as failures even when the command exited zero. Call-mode files that the wrapper writes also participate; an
+output whose `materialize` is not `always` is neither written nor checked
+([#105](https://github.com/noogram/oxymake/issues/105)).
 
 This is post-execution finalization: a hard kill, preempted worker node or
 stopped head during writing cannot run cleanup and can leave a partial final

@@ -149,7 +149,8 @@ waits 1 s each time. Ray starts the next attempt at once. The `attempts` of
 variables. The names are intentionally distinct and have no third alias.
 
 `materialize` belongs to an output descriptor, not directly to the rule. Its
-values are `always`, `auto`, `never`, and `final`:
+values are `always` (the default), `auto`, `never`, and `final`. Only `always`
+is usable today: see [Materialization Policy](../concepts/materialization.md):
 
 <!-- schema2-materialize-example-start -->
 ```toml
@@ -301,7 +302,7 @@ tasks. Ray also verifies outputs after success, then stages/commits them unless
 the policy is `never`. Commands still write to their final paths. A hard kill
 can leave partial final files because no cleanup runs (see
 [Ray output finalization](../concepts/ray-integration.md#output-finalization)).
-Ray call-mode applies finalization only to files its wrapper materializes;
+Ray call-mode applies finalization only to files its wrapper writes;
 object-store-only outputs and Slurm retain their existing behavior. Explicit `ox clean`
 and output lifecycle policies such as `temp` are separate mechanisms.
 
@@ -357,11 +358,12 @@ lang = "python"
 script = "scripts/analyze.py"
 ```
 
-**call** -- Pure function reference. Supports in-memory Arrow IPC passing.
+**call** -- Pure function reference. OxyMake reads the inputs and writes the
+outputs in the declared formats.
 ```toml
 [rule.features]
 input = [{ path = "data/{sample}.parquet", format = "parquet" }]
-output = [{ path = "features/{sample}.parquet", format = "parquet", materialize = "auto" }]
+output = [{ path = "features/{sample}.parquet", format = "parquet" }]
 call = "pipeline.features:compute_features"
 ```
 

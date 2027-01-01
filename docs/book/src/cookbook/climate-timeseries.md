@@ -157,10 +157,6 @@ echo "======================================" > {output}
 echo "  Climate Network Pipeline — Summary"    >> {output}
 echo "======================================" >> {output}
 echo ""                                        >> {output}
-echo "Network: {station}"                      >> {output}
-echo "Windows: {window}"                        >> {output}
-echo "Metrics: {metric}"                        >> {output}
-echo ""                                         >> {output}
 for f in {input}; do
   index=$(basename "$f" _score.csv)
   lines=$(tail -n +2 "$f" | wc -l | tr -d ' ')
@@ -192,13 +188,13 @@ ox plan
 ```
 Plan: 7 rules, 40 jobs, 0 source files
 Targets: reports/network_summary.txt
-  1. [mock_readings-PDX] rule=mock_readings -> [data/readings/PDX.csv]
-  2. [features-PDX-60] rule=features -> [data/features/PDX_60d.csv]
-  3. [features-PDX-20] rule=features -> [data/features/PDX_20d.csv]
+  1. [mock_readings-PDX] rule=mock_readings -> [data/readings/PDX.csv] — no cache entry
+  2. [features-PDX-60] rule=features -> [data/features/PDX_60d.csv] — upstream rebuilt
+  3. [features-PDX-20] rule=features -> [data/features/PDX_20d.csv] — upstream rebuilt
   ...
-  38. [composite-trend] rule=composite -> [data/composite/trend_index.csv]
-  39. [score-trend] rule=score -> [data/score/trend_score.csv]
-  40. [report] rule=report -> [reports/network_summary.txt]
+  38. [composite-trend] rule=composite -> [data/composite/trend_index.csv] — upstream rebuilt
+  39. [score-trend] rule=score -> [data/score/trend_score.csv] — upstream rebuilt
+  40. [report] rule=report -> [reports/network_summary.txt] — upstream rebuilt
 ```
 
 The DAG fans out across stations and windows, then converges through indices
@@ -270,10 +266,18 @@ ox snapshot diff baseline v2
 ```
 
 ```
-Workflow hash changed (config modified)
-Added:    15 jobs (features/*_120d, indices/*_seasonal, ...)
-Changed:  2 jobs (composite, report — new inputs)
-Unchanged: 40 jobs
+Diff: baseline (40 jobs) vs v2 (52 jobs)
+
+  Workflow hash: 7ad2e611ec1015f1 -> 489e7693d0e34ba5
+
+  0 changed, 12 added, 0 removed, 40 unchanged
+
+       JOB                          baseline       v2             OUTPUTS
+  --------------------------------------------------------------------
+  +    composite-seasonal           -              completed
+  +    features-AUS-120             -              completed
+  ...
+  +    score-seasonal               -              completed
 ```
 
 This tells you exactly what changed between analysis iterations without
@@ -296,9 +300,12 @@ ox history
 ```
 
 ```
-RUN          STARTED              DURATION   OK  FAIL  SKIP  NOTE
-run-550e8400-e29b-41d4-a716-446655440000   2025-01-15 09:12     12.3s     42    0     0   Baseline: 5 stations, 4 windows
-run-6ba7b810-9dad-41d1-80b4-00c04fd430c8   2025-01-15 09:45      4.1s     15    0    40   Added seasonal metric, 120d window
+RUN                           STARTED   DURATION     OK   FAIL   SKIP  NOTE
+--------------------------------------------------------------------------------
+run-6ba7b810-9dad-41d1-80b4-00c04fd430c8  2027-01-01 21:01:23         0s     27      0     25  Added seasonal metric, 120d window
+  slowest: indices (202ms), features (118ms), report (85ms)
+run-550e8400-e29b-41d4-a716-446655440000  2027-01-01 21:00:56        21s     40      0      0  Baseline: 5 stations, 4 windows
+  slowest: mock_readings (54s), features (1s), composite (282ms)
 ```
 
 Drill into a specific run:
