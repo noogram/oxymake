@@ -140,7 +140,9 @@ shell = "if [ -e attempted ]; then echo second > {output}; else touch attempted;
 ///
 /// `PYTHONPATH` names the project because the wrapper is written beside the
 /// driver, under `.oxymake/runs/`, so the module next to the Oxymakefile is
-/// not on the worker's `sys.path` on its own.
+/// not on the worker's `sys.path` on its own. Both outputs sit in a directory
+/// that does not exist when the run starts: the driver creates the parent
+/// directory of every declared output (#118).
 #[test]
 #[ignore = "needs a live Ray; run by the `ray` workflow"]
 fn a_never_output_of_a_call_rule_reaches_the_next_rule() {
@@ -148,14 +150,14 @@ fn a_never_output_of_a_call_rule_reaches_the_next_rule() {
         "never-call",
         r#"ox_version = "0.1"
 [rule.one]
-output = [{ path = "mid.json", materialize = "never" }]
+output = [{ path = "made/two/mid.json", materialize = "never" }]
 env = { PYTHONPATH = "." }
 call = "m:one"
 lang = "python"
 
 [rule.two]
-input = ["mid.json"]
-output = ["final.json"]
+input = ["made/two/mid.json"]
+output = ["made/two/final.json"]
 env = { PYTHONPATH = "." }
 call = "m:two"
 lang = "python"
@@ -173,7 +175,7 @@ def two(mid):
     )
     .unwrap();
 
-    let output = ox_run(&dir, &["final.json"]);
+    let output = ox_run(&dir, &["made/two/final.json"]);
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -183,6 +185,6 @@ def two(mid):
     let read = |name: &str| -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
     };
-    assert_eq!(read("mid.json")["answer"], 42);
-    assert_eq!(read("final.json")["doubled"], 84);
+    assert_eq!(read("made/two/mid.json")["answer"], 42);
+    assert_eq!(read("made/two/final.json")["doubled"], 84);
 }

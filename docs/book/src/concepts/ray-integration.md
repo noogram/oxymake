@@ -674,7 +674,14 @@ a user the image does not know it would be `/`, which nothing can write to.
 ### Output finalization
 
 Shell, script and inline `run` tasks write directly to their declared final
-paths. Before execution, Ray clears `.oxytmp` staging files for every cleanup
+paths. Before execution, the driver creates the parent directory of every
+declared output on the worker, as the local executor does in
+`prepare_workspace`, and on each attempt. A directory it cannot create fails the task with
+`OutputDirectoryFailed: <directory>`, recorded like any other failure; up to
+0.11.0 nothing created it and the command itself failed
+([#118](https://github.com/noogram/oxymake/issues/118)). The SLURM executor
+creates them in its job script. Ray then clears `.oxytmp` staging files for
+every cleanup
 policy and removes existing declared outputs when `clean_outputs = "always"`
 (the default), matching local execution. With `on-failure` or `never`, existing
 outputs remain available to the command. After a zero exit, Ray verifies every

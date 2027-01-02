@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `import`s is not read — declare it as an input of the rule when it must
   invalidate outputs. **The keys of Nix rules change once with this release**;
   the keys of every other rule are unchanged (#112)
+- **On Ray, the DAG driver creates the parent directory of every declared
+  output on the worker.** A rule whose output was in a directory that did not exist yet
+  failed — `No such file or directory` for a `shell` rule, `FileNotFoundError`
+  in the wrapper for a `call` rule — where the local executor creates it in
+  `prepare_workspace`. The driver now creates it before the command and on
+  each attempt; a directory it cannot create fails the job, is recorded like
+  any other failure, and the error names the directory
+  (`OutputDirectoryFailed`). The SLURM executor already did this in its job
+  script (#118)
 - **On Ray, every declared output of a `call` rule is written and checked,
   whatever `materialize` says.** With `auto`, `never` or `final` the wrapper
   put the result in Ray's object store and wrote no file, and no code ever read
