@@ -28,9 +28,11 @@ pub fn export_snakemake(oxymakefile: &Path) -> anyhow::Result<String> {
     Ok(generate_snakefile(&ir))
 }
 
-/// Export an OxyMake workflow to WDL format.
+/// Export an OxyMake workflow to WDL 1.0.
 ///
-/// Parses the Oxymakefile at the given path and returns a WDL string.
+/// Returns valid WDL that means the same workflow, or the list of what it
+/// cannot express. There is no draft to adapt by hand: when the list is not
+/// empty the caller writes nothing (#109).
 pub fn export_wdl(oxymakefile: &Path) -> anyhow::Result<String> {
     let content = std::fs::read_to_string(oxymakefile)
         .map_err(|e| anyhow::anyhow!("failed to read {}: {}", oxymakefile.display(), e))?;
@@ -38,8 +40,16 @@ pub fn export_wdl(oxymakefile: &Path) -> anyhow::Result<String> {
     let workflow = ox_format::parse::parse_workflow(&content, oxymakefile)
         .map_err(|e| anyhow::anyhow!("failed to parse {}: {}", oxymakefile.display(), e))?;
 
-    let ir = workflow_to_ir(&workflow);
-    Ok(generate_wdl(&ir))
+    generate_wdl(&workflow).map_err(|refusals| {
+        let mut message = format!(
+            "{} cannot be exported to WDL 1.0; nothing was written",
+            oxymakefile.display()
+        );
+        for refusal in &refusals {
+            message.push_str(&format!("\n  {refusal}"));
+        }
+        anyhow::anyhow!(message)
+    })
 }
 
 /// Convert an ox-format `Workflow` to the translation IR.

@@ -26,7 +26,7 @@ pub struct ExportArgs {
 pub enum ExportFormat {
     /// Export to Snakemake format
     Snakemake,
-    /// Export to WDL (Workflow Description Language) format
+    /// Export to WDL 1.0, or refuse and name every rule it cannot express
     Wdl,
 }
 
@@ -80,27 +80,22 @@ fn export_to_snakemake(oxymakefile_path: String, output: Option<String>) -> Resu
 
 fn export_to_wdl(oxymakefile_path: String, output: Option<String>) -> Result<()> {
     let path = PathBuf::from(&oxymakefile_path);
-    let wdl_content =
-        export_wdl(&path).with_context(|| format!("failed to export {}", path.display()))?;
-
-    // Get diagnostics
-    let workflow = super::common::load_workflow(&path)?;
-    let ir = workflow_to_ir(&workflow);
+    // A refusal names every rule it concerns and is the whole message: the
+    // command writes nothing, on stdout or with `-o` (#109). The translation
+    // diagnostics are not printed here — they speak of Snakemake.
+    // The load prints the warnings of the file, as every command does.
+    super::common::load_workflow(&path)?;
+    let wdl_content = export_wdl(&path)?;
 
     match &output {
         Some(out_path) => {
             std::fs::write(out_path, &wdl_content)
                 .with_context(|| format!("failed to write {out_path}"))?;
-            eprintln!("wrote {} ({} rule(s))", out_path, ir.rules.len());
+            eprintln!("wrote {out_path}");
         }
         None => {
             std::io::stdout().write_all(wdl_content.as_bytes())?;
         }
-    }
-
-    // Print diagnostics to stderr
-    for diag in &ir.diagnostics {
-        eprintln!("{:?}: {}", diag.level, diag.message);
     }
 
     Ok(())
