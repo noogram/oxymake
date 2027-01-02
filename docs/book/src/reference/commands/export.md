@@ -61,6 +61,8 @@ What it expresses:
   `${VAR}`, `{{…}}`, `awk '{…}'`, `~{` and `>>>` keep their shell meaning;
 - a `mkdir -p` for each output directory, because a WDL task runs in a
   directory of its own;
+- a link for an input the command names by its path (`cat a.txt`), because the
+  engine puts the file elsewhere;
 - each call wired to the calls that produce its inputs; an input nobody
   produces becomes one `File` input of the workflow, passed to each call that
   reads it;
@@ -74,6 +76,10 @@ What it expresses:
 An `include` needs nothing special: the rules of an included file are already
 part of the workflow when the export reads it, so they are written as tasks of
 the same WDL document, with a comment naming the file.
+
+A file the command reads without declaring it as an input, such as a script of
+the project, is not in the directory of a WDL task, and the export cannot see
+it: declare it.
 
 What it refuses, naming the rule: a wildcard in a path, a `run`, `script` or
 `call` rule, a `when` guard, a `uv`, `conda` or `nix` environment, declared

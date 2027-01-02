@@ -213,3 +213,17 @@ fn a_conditional_default_stays_one_declaration() {
     assert_eq!(rule.outputs.len(), 1, "one output: {:?}", rule.outputs);
     assert_eq!(rule.outputs[0].name.as_deref(), Some("o"));
 }
+
+/// A section that is only written in a comment does not hide the real one.
+#[test]
+fn a_section_written_in_a_comment_is_not_read() {
+    let wdl = "version 1.0\ntask t {\n  # output { File old = \"old.txt\" }, it's gone\n  \
+               command { touch a }\n  output { File o = \"a\" }\n}\n";
+    let ir = parse_wdl(wdl).expect("parse");
+    let outputs: Vec<&str> = ir.rules[0]
+        .outputs
+        .iter()
+        .map(|port| port.pattern.as_str())
+        .collect();
+    assert_eq!(outputs, ["a"]);
+}

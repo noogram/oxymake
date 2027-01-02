@@ -273,6 +273,12 @@ fn split_sections(body: &Block, owner: &str, diagnostics: &mut Vec<Diagnostic>) 
             col = skip_quoted(line, col);
             continue;
         }
+        if ch == '#' {
+            // A comment holds no section: `# output { … }` is not one.
+            li += 1;
+            col = 0;
+            continue;
+        }
         if let Some(caps) = opener.captures(rest) {
             let keyword = caps[1].to_string();
             let delim = caps.get(2).expect("delimiter group");

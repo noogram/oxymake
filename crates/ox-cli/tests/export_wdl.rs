@@ -213,3 +213,22 @@ fn the_snakemake_export_is_unchanged() {
     assert!(snake.contains("\"a.txt\""), "{snake}");
     assert!(snake.contains("cat {input} > {output}"), "{snake}");
 }
+
+/// The warnings of the file reach the user as they do for `ox run`: on
+/// stderr, once, and never in the document on stdout.
+#[test]
+fn the_warnings_of_the_file_are_printed_beside_the_export() {
+    let dir = project(
+        "[rule.a]\noutput = [{ path = \"a.txt\", materialize = \"never\" }]\n\
+         shell = \"echo a > {output}\"\n",
+    );
+    let out = ox()
+        .current_dir(dir.path())
+        .args(["export", "wdl"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert_eq!(stderr.matches("saves no disk write").count(), 1, "{stderr}");
+    assert!(!stdout.contains("materialize"), "{stdout}");
+}

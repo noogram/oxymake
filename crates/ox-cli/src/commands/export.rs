@@ -83,6 +83,8 @@ fn export_to_wdl(oxymakefile_path: String, output: Option<String>) -> Result<()>
     // A refusal names every rule it concerns and is the whole message: the
     // command writes nothing, on stdout or with `-o` (#109). The translation
     // diagnostics are not printed here — they speak of Snakemake.
+    // The load prints the warnings of the file, as every command does.
+    super::common::load_workflow(&path)?;
     let wdl_content = export_wdl(&path)?;
 
     match &output {

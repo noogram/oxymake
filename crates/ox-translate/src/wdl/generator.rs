@@ -11,7 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ox_core::model::{EnvSpec, ExecutionBlock, OutputLifecycle, ResourceValue, Rule};
+use ox_core::model::{
+    EnvSpec, ErrorStrategy, ExecutionBlock, OutputLifecycle, ResourceValue, Rule,
+};
 use ox_core::resource::{CanonicalResource, canonicalize_resource_key};
 use ox_format::parse::{ConfigValue, Workflow};
 use regex::Regex;
@@ -426,6 +428,9 @@ fn runtime_lines(
             "{retries} retries are not declared: WDL 1.0 leaves retry to the engine"
         ));
     }
+    if rule.error_strategy == ErrorStrategy::Ignore {
+        notes.push("a failure of this rule is not ignored: it fails the workflow".to_string());
+    }
     if let Some(executor) = &rule.executor {
         notes.push(format!("executor '{executor}' is chosen by the WDL engine"));
     }
@@ -668,10 +673,29 @@ fn command_body(
         text = text.replace(&sentinel(i), &format!("~{{{}}}", decl.ident));
     }
 
+    // A command may name a declared input by its path instead of `{input}`.
+    // The engine puts the file elsewhere, so it is linked under that path.
+    let mut linked: Vec<&Decl> = Vec::new();
+    for decl in inputs.iter().filter(|decl| mentions(&text, &decl.path)) {
+        if decl.path.starts_with('/') || decl.path.split('/').any(|part| part == "..") {
+            refusals.push(WdlRefusal {
+                rule: Some(rule.name.to_string()),
+                reason: format!(
+                    "the command names the input '{}' by a path outside the task directory; \
+                     write {{input}} instead",
+                    decl.path
+                ),
+            });
+        } else if !linked.iter().any(|other| other.path == decl.path) {
+            linked.push(decl);
+        }
+    }
+
     // A WDL task runs in a directory of its own: a nested output needs its
-    // parent to exist before the command writes there.
+    // parent to exist before the command writes there, and so does a link.
     let mut dirs: Vec<&str> = outputs
         .iter()
+        .chain(linked.iter().copied())
         .filter_map(|decl| decl.path.rsplit_once('/').map(|(dir, _)| dir))
         .collect();
     dirs.sort_unstable();
@@ -680,8 +704,28 @@ fn command_body(
     for dir in dirs {
         body.push_str(&format!("mkdir -p {dir}\n"));
     }
+    for decl in linked {
+        body.push_str(&format!("ln -s ~{{{}}} {}\n", decl.ident, decl.path));
+    }
     body.push_str(&text);
     Some(body)
+}
+
+/// Whether `text` names `path` itself, not a longer path that contains it.
+fn mentions(text: &str, path: &str) -> bool {
+    let in_a_path = |c: char| c.is_alphanumeric() || "._-/".contains(c);
+    text.match_indices(path).any(|(at, _)| {
+        let before = &text[..at];
+        let before = before.strip_suffix("./").unwrap_or(before);
+        let mut after = text[at + path.len()..].chars();
+        let ends = match after.next() {
+            // The full stop that ends a sentence, or an extension.
+            Some('.') => !after.next().is_some_and(in_a_path),
+            Some(c) => !in_a_path(c),
+            None => true,
+        };
+        ends && !before.ends_with(in_a_path)
+    })
 }
 
 fn substitute_config(
@@ -962,6 +1006,49 @@ shell = "wc -l {input} > {output}"
         ))
         .expect("expressible");
         assert!(wdl.contains("mkdir -p out"), "{wdl}");
+    }
+
+    /// `cat a.txt` works in a run, where the file is in the project. A WDL
+    /// engine puts an input elsewhere: without the link the task finds nothing.
+    #[test]
+    fn an_input_the_command_names_by_its_path_is_linked_there() {
+        let wdl = generate_wdl(&workflow(
+            "[rule.a]\ninput = [\"in/a.txt\", \"in/b.txt\"]\noutput = [\"c.txt\"]\n\
+             shell = \"cat ./in/a.txt {input[1]} in/a.txt > {output}\"\n",
+        ))
+        .expect("expressible");
+        assert_eq!(wdl.matches("ln -s ~{input_0} in/a.txt").count(), 1, "{wdl}");
+        assert!(wdl.contains("mkdir -p in\n"), "{wdl}");
+        assert!(!wdl.contains("ln -s ~{input_1}"), "{wdl}");
+
+        let refused = refusals(
+            "[rule.a]\ninput = [\"/data/a.txt\"]\noutput = [\"c.txt\"]\n\
+             shell = \"cat /data/a.txt > {output}\"\n",
+        );
+        assert!(refused[0].contains("rule 'a'"), "{refused:?}");
+        assert!(refused[0].contains("/data/a.txt"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_longer_path_is_not_a_mention_of_a_shorter_one() {
+        for named in [
+            "cat a.txt",
+            "cat ./a.txt",
+            "cat 'a.txt'; x",
+            "a.txt",
+            "see a.txt.",
+        ] {
+            assert!(mentions(named, "a.txt"), "{named}");
+        }
+        for other in [
+            "cat out/a.txt",
+            "cat data.txt",
+            "cat a.txt.gz",
+            "cat a.txt/b",
+            "",
+        ] {
+            assert!(!mentions(other, "a.txt"), "{other}");
+        }
     }
 
     #[test]
