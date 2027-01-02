@@ -260,6 +260,127 @@ fn rejected_gate_cancels_the_guarded_job() {
     );
 }
 
+/// The workflow of issue #125: `a` -> `b` (held by the gate) -> `c`.
+const CHAIN_OXYMAKEFILE: &str = r#"format_version = "2"
+ox_version = ">=0.7.0"
+
+[gate.ok]
+after = ["a"]
+before = ["b"]
+message = "go?"
+
+[rule.a]
+output = ["a.txt"]
+shell = "echo a > a.txt"
+
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat a.txt > b.txt"
+
+[rule.c]
+input = ["b.txt"]
+output = ["c.txt"]
+shell = "cat b.txt > c.txt"
+"#;
+
+/// `ox status --json --units` in `dir`, as rule name -> state.
+fn unit_states(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let out = Command::new(ox_bin())
+        .args(["status", "--json", "--units"])
+        .current_dir(dir)
+        .output()
+        .expect("run ox status");
+    assert!(
+        out.status.success(),
+        "ox status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("ox status --json prints one document");
+    json["units"]
+        .as_array()
+        .expect("ox status --units lists the units")
+        .iter()
+        .map(|u| {
+            (
+                u["rule"].as_str().unwrap_or_default().to_string(),
+                u["state"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A rejected gate cancels the job it holds *and* what depends on that job,
+/// and the run ends on its own with code 1 (#125).
+///
+/// Before the fix `c` stayed pending: it never became ready, the scheduler
+/// kept polling the rejected gate, and `ox run` only ended when interrupted.
+/// `wait_for_exit` is the time limit that turns that hang into a failure.
+#[test]
+fn rejected_gate_cancels_the_dependents_of_the_held_job() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("Oxymakefile.toml"), CHAIN_OXYMAKEFILE).unwrap();
+
+    let mut run = KillOnDrop(
+        Command::new(ox_bin())
+            .args(["run", "c.txt"])
+            .current_dir(dir)
+            .stdout(Stdio::from(fs::File::create(dir.join("run.out")).unwrap()))
+            .stderr(Stdio::from(fs::File::create(dir.join("run.err")).unwrap()))
+            .spawn()
+            .expect("spawn ox run"),
+    );
+    wait_for_gate(dir, &mut run.0, "ok", "pending");
+
+    let reject = Command::new(ox_bin())
+        .args(["gate", "reject", "ok", "--reason", "not ready"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        reject.status.success(),
+        "reject failed: {}",
+        String::from_utf8_lossy(&reject.stderr)
+    );
+
+    let exit = wait_for_exit(dir, &mut run.0);
+    assert_eq!(
+        exit.code(),
+        Some(1),
+        "the target was not made: {}",
+        fs::read_to_string(dir.join("run.err")).unwrap_or_default()
+    );
+    assert!(
+        !dir.join("b.txt").exists(),
+        "the held rule ran despite the rejection"
+    );
+    assert!(
+        !dir.join("c.txt").exists(),
+        "a rule downstream of the held one ran despite the rejection"
+    );
+
+    // `ox status` must report the held job and its dependent as cancelled —
+    // what happened — not leave the dependent pending for ever.
+    let states = unit_states(dir);
+    assert_eq!(
+        states.get("a").map(String::as_str),
+        Some("completed"),
+        "the job before the gate ran: {states:?}"
+    );
+    assert_eq!(
+        states.get("b").map(String::as_str),
+        Some("cancelled"),
+        "the held job is cancelled: {states:?}"
+    );
+    assert_eq!(
+        states.get("c").map(String::as_str),
+        Some("cancelled"),
+        "the dependent of the held job is cancelled: {states:?}"
+    );
+}
+
 /// A two-output rule guarded by a gate. Each execution writes its own shell
 /// PID into both outputs; the write order is flipped by PID parity so that
 /// two *concurrent* executions would interleave and leave a mixed set

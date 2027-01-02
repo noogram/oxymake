@@ -4,10 +4,10 @@
 //! its `before` until the gate is approved. When `ox run` reaches such a
 //! rule it registers the gate as pending in `.oxymake/state.db`, prints the
 //! gate message and waits; `ox gate approve <name>` lets the run continue,
-//! `ox gate reject <name>` cancels the guarded jobs. Gates are addressed by
-//! their name (the `[gate.<name>]` key); the numeric id shown by `ox gate
-//! list` is accepted too and disambiguates when several runs wait on the
-//! same gate.
+//! `ox gate reject <name>` cancels the guarded jobs and what depends on
+//! them. Gates are addressed by their name (the `[gate.<name>]` key); the
+//! numeric id shown by `ox gate list` is accepted too and disambiguates when
+//! several runs wait on the same gate.
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;

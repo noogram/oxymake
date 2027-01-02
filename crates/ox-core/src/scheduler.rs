@@ -325,7 +325,8 @@ pub enum JobLifecycle {
     Failed(String),
     /// Skipped (cached, guard-excluded, or pre-marked).
     Skipped,
-    /// Cancelled because an upstream job failed.
+    /// Cancelled: it will not run — an upstream job failed, a gate holding it
+    /// or one of its upstreams was rejected, or the job was cancelled.
     Cancelled,
 }
 
@@ -733,6 +734,7 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                 event_bus,
                 Some(ctx.run_id.as_str()),
                 &mut gates_seen,
+                executor.as_ref(),
             )
             .await;
             for (idx, job_id) in ready.iter().enumerate() {
@@ -831,7 +833,15 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                                     reason: "cancelled by the user before it started".into(),
                                 });
                                 let executor = executor.as_ref();
-                                cancel_downstream(job_id, &state, graph, event_bus, executor).await;
+                                cancel_downstream(
+                                    job_id,
+                                    CancelCause::UpstreamFailed,
+                                    &state,
+                                    graph,
+                                    event_bus,
+                                    executor,
+                                )
+                                .await;
                                 skipped_this_iter = true;
                             }
                             continue;
@@ -2533,7 +2543,15 @@ async fn poll_peer_waits<E: Executor + ?Sized>(
                     job_id: job_id.clone(),
                     reason: format!("cancelled by peer session {owner}"),
                 });
-                cancel_downstream(&job_id, state, graph, event_bus, executor).await;
+                cancel_downstream(
+                    &job_id,
+                    CancelCause::UpstreamFailed,
+                    state,
+                    graph,
+                    event_bus,
+                    executor,
+                )
+                .await;
                 progressed = true;
             }
         }
@@ -2559,13 +2577,18 @@ async fn poll_peer_waits<E: Executor + ?Sized>(
 /// on every poll and the guarded job stays blocked (fail closed: a gate
 /// whose record could not be written must not open). `gates_seen` carries
 /// that memory across polls.
-async fn find_ready_jobs(
+///
+/// A rejected gate cancels the job it holds and, through `cancel_downstream`,
+/// everything that depends on it: a dependent left `Pending` never enters the
+/// ready frontier and the run waits for it forever (#125).
+async fn find_ready_jobs<E: Executor + ?Sized>(
     state: &Arc<Mutex<Frontier>>,
     graph: &JobGraph,
     gate_checker: &Option<Arc<dyn GateCheck>>,
     event_bus: &EventBus,
     run_id: Option<&str>,
     gates_seen: &mut GatesSeen,
+    executor: &E,
 ) -> Vec<JobId> {
     // Drain the ready frontier and flip ungated jobs to Ready in a SINGLE
     // lock acquisition (H6: the previous drain/flip split-lock left a window
@@ -2679,9 +2702,22 @@ async fn find_ready_jobs(
                 s.set_status(job_id.clone(), JobLifecycle::Cancelled);
                 drop(s);
                 event_bus.emit(Event::JobCancelled {
-                    job_id,
+                    job_id: job_id.clone(),
                     reason: "gate rejected".into(),
                 });
+                // The held job will never produce its outputs, so nothing
+                // downstream of it can run. Without this the dependents stay
+                // Pending, never become ready, and the loop waits for them
+                // until the run is interrupted (#125).
+                cancel_downstream(
+                    &job_id,
+                    CancelCause::UpstreamGateRejected,
+                    state,
+                    graph,
+                    event_bus,
+                    executor,
+                )
+                .await;
             } else if all_approved {
                 for gate_id in &gates {
                     event_bus.emit(Event::GateApproved {
@@ -2799,7 +2835,15 @@ async fn handle_completion<E: Executor + ?Sized>(
                 .clone()
                 .unwrap_or_else(|| "cancelled by the executor".into()),
         });
-        cancel_downstream(&msg.job_id, state, graph, event_bus, executor).await;
+        cancel_downstream(
+            &msg.job_id,
+            CancelCause::UpstreamFailed,
+            state,
+            graph,
+            event_bus,
+            executor,
+        )
+        .await;
         return false;
     }
 
@@ -3049,7 +3093,15 @@ async fn handle_completion<E: Executor + ?Sized>(
                         });
                     }
 
-                    cancel_downstream(&msg.job_id, state, graph, event_bus, executor).await;
+                    cancel_downstream(
+                        &msg.job_id,
+                        CancelCause::UpstreamFailed,
+                        state,
+                        graph,
+                        event_bus,
+                        executor,
+                    )
+                    .await;
                 }
             }
             ErrorStrategy::Terminate | ErrorStrategy::Finish => {
@@ -3115,14 +3167,36 @@ async fn handle_completion<E: Executor + ?Sized>(
                     });
                 }
 
-                cancel_downstream(&msg.job_id, state, graph, event_bus, executor).await;
+                cancel_downstream(
+                    &msg.job_id,
+                    CancelCause::UpstreamFailed,
+                    state,
+                    graph,
+                    event_bus,
+                    executor,
+                )
+                .await;
             }
         }
         false
     }
 }
 
-/// Recursively cancel all downstream jobs of a failed job.
+/// Why the jobs downstream of `upstream_id` are being cancelled.
+///
+/// The reason recorded on a dependent must say what actually happened to the
+/// job it waited for: a job held by a rejected gate never ran, so reporting it
+/// as failed would be false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelCause {
+    /// The upstream job ran and failed.
+    UpstreamFailed,
+    /// The upstream job never ran: a gate holding it was rejected.
+    UpstreamGateRejected,
+}
+
+/// Recursively cancel all downstream jobs of a job that will not produce its
+/// outputs — it failed, it was cancelled, or a gate holding it was rejected.
 ///
 /// Handles three states for downstream jobs:
 ///
@@ -3141,18 +3215,25 @@ async fn handle_completion<E: Executor + ?Sized>(
 #[tracing::instrument(
     name = "scheduler.cancel_downstream",
     skip(state, graph, event_bus, executor),
-    fields(failed_id = %failed_id),
+    fields(upstream_id = %upstream_id, cause = ?cause),
 )]
 async fn cancel_downstream<E: Executor + ?Sized>(
-    failed_id: &JobId,
+    upstream_id: &JobId,
+    cause: CancelCause,
     state: &Arc<Mutex<Frontier>>,
     graph: &JobGraph,
     event_bus: &EventBus,
     executor: &E,
 ) {
-    let mut to_cancel: Vec<JobId> = graph.downstream(failed_id).into_iter().cloned().collect();
+    let reason = match cause {
+        CancelCause::UpstreamFailed => format!("upstream job {upstream_id} failed"),
+        CancelCause::UpstreamGateRejected => {
+            format!("upstream job {upstream_id} was cancelled: its gate was rejected")
+        }
+    };
+    let mut to_cancel: Vec<JobId> = graph.downstream(upstream_id).into_iter().cloned().collect();
     let mut visited = HashSet::new();
-    visited.insert(failed_id.clone());
+    visited.insert(upstream_id.clone());
 
     while let Some(id) = to_cancel.pop() {
         if !visited.insert(id.clone()) {
@@ -3168,13 +3249,13 @@ async fn cancel_downstream<E: Executor + ?Sized>(
                     drop(s);
                     event_bus.emit(Event::JobCancelled {
                         job_id: id.clone(),
-                        reason: format!("upstream job {} failed", failed_id),
+                        reason: reason.clone(),
                     });
                     debug!(
                         target: "ox.scheduler",
                         counter = "scheduler.job.cancelled_pending",
                         job_id = %id,
-                        upstream = %failed_id,
+                        upstream = %upstream_id,
                         "cancel_pending"
                     );
                     let further = graph.downstream(&id);
@@ -3189,7 +3270,7 @@ async fn cancel_downstream<E: Executor + ?Sized>(
                     drop(s);
                     event_bus.emit(Event::JobCancelled {
                         job_id: id.clone(),
-                        reason: format!("upstream job {} failed", failed_id),
+                        reason: reason.clone(),
                     });
                     if let Err(e) = executor.cancel(&id).await {
                         warn!(
@@ -3203,7 +3284,7 @@ async fn cancel_downstream<E: Executor + ?Sized>(
                         target: "ox.scheduler",
                         counter = "scheduler.job.cancelled_running",
                         job_id = %id,
-                        upstream = %failed_id,
+                        upstream = %upstream_id,
                         "cancel_running"
                     );
                     // Still propagate to transitive downstream: a cancelled
@@ -4003,7 +4084,15 @@ mod tests {
         let bus = EventBus::new();
         let mut sub = bus.subscribe();
 
-        cancel_downstream(&JobId::from("A"), &state, &graph, &bus, executor.as_ref()).await;
+        cancel_downstream(
+            &JobId::from("A"),
+            CancelCause::UpstreamFailed,
+            &state,
+            &graph,
+            &bus,
+            executor.as_ref(),
+        )
+        .await;
 
         // (1) B must now be Cancelled in the schedule state.
         let s = state.lock().await;
@@ -4027,11 +4116,21 @@ mod tests {
             "executor.cancel must be invoked for Running downstream, got: {cancelled:?}"
         );
 
-        // (4) JobCancelled event must have been emitted for B.
+        // (4) JobCancelled event must have been emitted for B, and its
+        // reason must name what happened upstream.
         let mut saw_b_cancelled = false;
         while let Ok(ev) = sub.try_recv() {
-            if matches!(ev, Event::JobCancelled { ref job_id, .. } if job_id.as_str() == "B") {
+            if let Event::JobCancelled {
+                ref job_id,
+                ref reason,
+            } = ev
+                && job_id.as_str() == "B"
+            {
                 saw_b_cancelled = true;
+                assert_eq!(
+                    reason, "upstream job A failed",
+                    "a job cancelled after an upstream failure says so"
+                );
             }
         }
         assert!(saw_b_cancelled, "Event::JobCancelled for B must be emitted");
@@ -4939,6 +5038,129 @@ mod tests {
         }
         assert_eq!(reached, 1, "GateReached is emitted once, not once per poll");
         assert_eq!(approved, 1);
+    }
+
+    /// A gate checker that holds a gate for `pending_for` checks and then
+    /// rejects it.
+    #[derive(Debug, Default)]
+    struct RejectingGateChecker {
+        checks: AtomicUsize,
+        pending_for: usize,
+    }
+
+    impl GateCheck for RejectingGateChecker {
+        fn check_gate<'a>(
+            &'a self,
+            _gate_id: &'a GateId,
+        ) -> Pin<Box<dyn Future<Output = GateStatus> + Send + 'a>> {
+            Box::pin(async move {
+                let call = self.checks.fetch_add(1, Ordering::SeqCst);
+                if call < self.pending_for {
+                    GateStatus::Pending
+                } else {
+                    GateStatus::Rejected
+                }
+            })
+        }
+
+        fn register_gate<'a>(
+            &'a self,
+            _gate_id: &'a GateId,
+            _run_id: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A rejected gate cancels the job it holds and everything that depends on
+    /// that job; the run then ends on its own and the jobs outside the gate
+    /// still run (#125).
+    ///
+    /// Before the fix only the held job was cancelled: its dependents stayed
+    /// `Pending`, never entered the ready frontier, and the scheduler polled
+    /// the rejected gate until the run was interrupted. The run is wrapped in
+    /// a timeout so that a regression fails this test instead of hanging it.
+    #[tokio::test(start_paused = true)]
+    async fn rejected_gate_cancels_the_held_job_and_its_dependents() {
+        // a -> b (held by the gate) -> c -> d, and a -> e -> f outside it.
+        let jobs = vec![
+            make_job("a", "ra", vec![], vec!["a.txt"]),
+            make_job("b", "rb", vec!["a.txt"], vec!["b.txt"]),
+            make_job("c", "rc", vec!["b.txt"], vec!["c.txt"]),
+            make_job("d", "rd", vec!["c.txt"], vec!["d.txt"]),
+            make_job("e", "re", vec!["a.txt"], vec!["e.txt"]),
+            make_job("f", "rf", vec!["e.txt"], vec!["f.txt"]),
+        ];
+        let mut graph = JobGraph::build(jobs).unwrap();
+        let gate_id = GateId::from("approval");
+        graph.add_gate(&gate_id, &JobId::from("b"));
+
+        let checker = Arc::new(RejectingGateChecker {
+            pending_for: 1,
+            ..Default::default()
+        });
+        let executor = Arc::new(MockExecutor::new());
+        let config = SchedulerConfig::default();
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let ctx = default_ctx();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_scheduler_with_cache(
+                &graph,
+                executor.clone(),
+                &config,
+                &bus,
+                &ctx,
+                None,
+                Some(checker.clone() as Arc<dyn GateCheck>),
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the run must end by itself once the gate is rejected")
+        .unwrap();
+
+        assert_eq!(result.cancelled, 3, "b, c and d are cancelled");
+        assert_eq!(result.succeeded, 3, "a, e and f do not depend on the gate");
+        assert_eq!(result.failed, 0, "nothing failed: a gate was rejected");
+        assert_eq!(
+            executor.call_count.load(Ordering::SeqCst),
+            3,
+            "b, c and d were never dispatched"
+        );
+
+        let mut cancelled: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::JobCancelled { job_id, reason } = event {
+                cancelled
+                    .entry(job_id.as_str().to_string())
+                    .or_default()
+                    .push(reason);
+            }
+        }
+        assert_eq!(
+            cancelled.keys().cloned().collect::<Vec<_>>(),
+            vec!["b".to_string(), "c".to_string(), "d".to_string()],
+            "exactly the held job and its dependents are cancelled"
+        );
+        assert_eq!(
+            cancelled["b"],
+            vec!["gate rejected".to_string()],
+            "one JobCancelled for the held job"
+        );
+        // A dependent did not fail: it never ran because the gate was
+        // rejected, and the recorded reason must say that.
+        for dependent in ["c", "d"] {
+            assert_eq!(
+                cancelled[dependent],
+                vec!["upstream job b was cancelled: its gate was rejected".to_string()],
+                "one JobCancelled for {dependent}, with a reason that is true"
+            );
+        }
     }
 
     /// A gate checker that never approves — the run can only end by
@@ -6114,10 +6336,19 @@ mod tests {
             ResourceBudget::new(BTreeMap::new()),
         )));
         let bus = EventBus::new();
+        let frj_executor = Arc::new(MockExecutor::new());
 
         // Initially both are Pending; A has no upstream so it should be ready.
-        let ready =
-            find_ready_jobs(&state, &graph, &None, &bus, None, &mut GatesSeen::default()).await;
+        let ready = find_ready_jobs(
+            &state,
+            &graph,
+            &None,
+            &bus,
+            None,
+            &mut GatesSeen::default(),
+            frj_executor.as_ref(),
+        )
+        .await;
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].as_str(), "A");
 
@@ -6127,14 +6358,30 @@ mod tests {
             s.set_status(JobId::from("A"), JobLifecycle::Succeeded);
             s.promote_downstream(&JobId::from("A"), &graph);
         }
-        let ready =
-            find_ready_jobs(&state, &graph, &None, &bus, None, &mut GatesSeen::default()).await;
+        let ready = find_ready_jobs(
+            &state,
+            &graph,
+            &None,
+            &bus,
+            None,
+            &mut GatesSeen::default(),
+            frj_executor.as_ref(),
+        )
+        .await;
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].as_str(), "B");
 
         // No more pending jobs — should return empty.
-        let ready =
-            find_ready_jobs(&state, &graph, &None, &bus, None, &mut GatesSeen::default()).await;
+        let ready = find_ready_jobs(
+            &state,
+            &graph,
+            &None,
+            &bus,
+            None,
+            &mut GatesSeen::default(),
+            frj_executor.as_ref(),
+        )
+        .await;
         assert!(ready.is_empty());
     }
 
@@ -8682,6 +8929,7 @@ mod tests {
             &bus,
             None,
             &mut GatesSeen::default(),
+            Arc::new(MockExecutor::new()).as_ref(),
         )
         .await;
         assert!(
