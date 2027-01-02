@@ -86,8 +86,12 @@ ox run --no-cache               # Ignore the cache, re-run everything
 number of concurrently running jobs. `--resource-budget` limits the declared
 local resources those admitted jobs may hold; it does not change the job count, so a
 rule with no resource declaration still uses one `-j` slot but reserves no
-resource tokens. `--memory-budget` is separate again: it controls how much
-completed output OxyMake keeps in memory, not whether a job may start.
+resource tokens. `--memory-budget` is separate again: it bounds completed
+output data held in memory, never whether a job may start. Only an executor
+that produced an output in process can hand its bytes over in memory, and none
+of the executors of `ox` does: every declared output is written to disk and
+read back from there. So the option caps nothing and a run reports a peak of
+zero.
 
 A resource budget belongs to one `ox run` process. Two concurrent runs each
 receive their configured capacity; OxyMake makes no host-wide capacity or

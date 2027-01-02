@@ -31,8 +31,9 @@ Opt into resource admission with `--resource-budget`, for example
 CPUs then run sequentially even with `-j 3`; two half-GPU jobs may run
 together. An empty budget leaves dispatch bounded by `-j` alone.
 
-`-j` caps concurrent jobs, `--resource-budget` caps declared resources held by
-those jobs, and `--memory-budget` separately caps in-memory outputs. A budget
+`-j` caps concurrent jobs and `--resource-budget` caps declared resources held
+by those jobs. `--memory-budget` counts outputs an executor hands over in
+memory, and no executor of `ox` does that, so it caps nothing here. A budget
 is per `ox run`; concurrent processes each get their own capacity, with no
 host-wide coordination or capacity promise.
 
@@ -48,9 +49,9 @@ a budget.
 
 Each scheduler run owns its budget. Concurrent runs each receive their own
 capacity; claims and output locks do not coordinate resource budgets. These
-reservations do not constrain actual CPU use or RSS. `--memory-budget` remains
-the separate budget for in-memory output materialization. No fairness or
-preemption policy is promised.
+reservations do not constrain actual CPU use or RSS, and `--memory-budget`
+bounds something else again: output bytes held in memory, of which an `ox` run
+has none. No fairness or preemption policy is promised.
 
 Fatal executor errors and task panics retain the existing cancel/abort path:
 the scheduler requests executor cancellation and aborts its remaining Tokio
