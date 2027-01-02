@@ -289,9 +289,9 @@ object per line (NDJSON). The schema lives in
 - `run_completed`
 
 These nine event names will not be removed or renamed without a minor
-bump and a `CHANGELOG.md` entry. `job_queued`, `run_failed` and `run_summary`
-are defined in the schema and reserved; `ox run` does not emit them. A run ends
-with `run_completed`, also when it failed.
+bump and a `CHANGELOG.md` entry. A run ends with `run_completed`, also when it
+failed. `job_queued`, `run_failed` and `run_summary` were defined and emitted
+by no command; they are gone, and `ox subscribe --event-type` refuses them.
 
 ### Stable today (required payload fields)
 
@@ -305,8 +305,11 @@ with `run_completed`, also when it failed.
   rewritten. IDs do not encode chronology; use `started_at` or event `ts`.
   UUIDv4 provides practical collision resistance, not an impossibility claim.
 - `job_planned` records each candidate's id, rule, wildcards, declared
-  resources, and immediate dependency job ids. Candidates are an upper bound:
-  a terminal run may leave one not run when an upstream is byte-identical.
+  resources, immediate dependency job ids, and `tags` (explicit and
+  wildcard-derived alike). Candidates are an upper bound: a terminal run may
+  leave one not run when an upstream is byte-identical. `tags` is the only
+  place the stream carries them, and what `ox subscribe --where` matches on;
+  it is absent from logs written by an earlier release.
 - `job_*` events always carry `"job_id"` (string).
 - `run_completed` always carries `total`, `succeeded`, `failed`, `skipped`,
   and `duration_ms`. It also carries terminal `status`

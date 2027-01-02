@@ -2055,14 +2055,12 @@ pub enum Event {
         resources: BTreeMap<String, ResourceValue>,
         /// Immediate upstream candidate job IDs.
         dependencies: Vec<JobId>,
-    },
-    /// Emitted when a job enters the ready queue.
-    JobQueued {
-        /// The job that was queued.
-        job_id: JobId,
-        /// The rule that generated this job.
-        rule: RuleName,
-        /// Tags on this job (for filtering and reporting).
+        /// Tags of the job, explicit and wildcard-derived alike.
+        ///
+        /// The only event that carries them: `ox subscribe --where` reads
+        /// them here and then keeps every event naming that job. Absent
+        /// from event logs written by an earlier release.
+        #[serde(default)]
         tags: BTreeMap<String, String>,
     },
     /// Emitted when a job begins execution.
@@ -2172,11 +2170,6 @@ pub enum Event {
         /// Total wall-clock duration in milliseconds.
         duration_ms: u64,
     },
-    /// Emitted when the run fails due to an unrecoverable error.
-    RunFailed {
-        /// Human-readable error message.
-        error_message: String,
-    },
     /// Emitted when the scheduler detects a common root cause across
     /// multiple consecutive failures (fail-fast heuristic).
     ///
@@ -2239,9 +2232,6 @@ impl fmt::Display for Event {
                 f,
                 "run started: {total_jobs} jobs ({to_run} to run, {cached} cached)"
             ),
-            Self::JobQueued { job_id, rule, .. } => {
-                write!(f, "queued {job_id} (rule: {rule})")
-            }
             Self::JobPlanned { job_id, rule, .. } => {
                 write!(f, "planned {job_id} (rule: {rule})")
             }
@@ -2298,9 +2288,6 @@ impl fmt::Display for Event {
                     f,
                     "run completed: {succeeded}/{total} succeeded, {failed} failed, {skipped} skipped, {cancelled} cancelled ({duration_ms}ms)"
                 )
-            }
-            Self::RunFailed { error_message } => {
-                write!(f, "run FAILED: {error_message}")
             }
             Self::RootCauseDetected {
                 root_cause,
@@ -3147,12 +3134,15 @@ mod tests {
             "run started: 10 jobs (7 to run, 3 cached)"
         );
 
-        let queued = Event::JobQueued {
+        let planned = Event::JobPlanned {
             job_id: JobId::from("j1"),
             rule: RuleName::from("r1"),
-            tags: BTreeMap::new(),
+            wildcards: BTreeMap::new(),
+            resources: BTreeMap::new(),
+            dependencies: Vec::new(),
+            tags: BTreeMap::from([("stage".into(), "align".into())]),
         };
-        assert_eq!(queued.to_string(), "queued j1 (rule: r1)");
+        assert_eq!(planned.to_string(), "planned j1 (rule: r1)");
 
         let started = Event::JobStarted {
             job_id: JobId::from("j1"),
@@ -3236,11 +3226,6 @@ mod tests {
             "run completed: 7/10 succeeded, 1 failed, 1 skipped, 1 cancelled (5000ms)"
         );
 
-        let run_failed = Event::RunFailed {
-            error_message: "DAG cycle detected".into(),
-        };
-        assert_eq!(run_failed.to_string(), "run FAILED: DAG cycle detected");
-
         let root_cause = Event::RootCauseDetected {
             root_cause: "FileNotFoundError: /data/input.csv".into(),
             failure_count: 5,
@@ -3262,9 +3247,12 @@ mod tests {
                 to_run: 7,
                 cached: 3,
             },
-            Event::JobQueued {
+            Event::JobPlanned {
                 job_id: JobId::from("j1"),
                 rule: RuleName::from("r1"),
+                wildcards: BTreeMap::from([("sample".into(), "A".into())]),
+                resources: BTreeMap::new(),
+                dependencies: vec![JobId::from("j0")],
                 tags: BTreeMap::from([("k".into(), "v".into())]),
             },
             Event::JobStarted {
@@ -3320,9 +3308,6 @@ mod tests {
                 skipped: 1,
                 cancelled: 0,
                 duration_ms: 5000,
-            },
-            Event::RunFailed {
-                error_message: "boom".into(),
             },
             Event::RootCauseDetected {
                 root_cause: "FileNotFoundError: /data/input.csv".into(),

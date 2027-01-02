@@ -56,7 +56,7 @@
 //! // Register jobs.
 //! let jobs = vec![
 //!     JobRecord { id: "align-A".into(), rule_name: "align".into(),
-//!                 wildcards: r#"{"sample":"A"}"#.into(), cache_key: None, run_id: None },
+//!                 wildcards: r#"{"sample":"A"}"#.into(), tags: "{}".into(), cache_key: None, run_id: None },
 //! ];
 //! db.register_jobs(&jobs).unwrap();
 //!

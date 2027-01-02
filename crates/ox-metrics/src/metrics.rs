@@ -210,6 +210,7 @@ mod tests {
                 id: format!("j{i}"),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             })

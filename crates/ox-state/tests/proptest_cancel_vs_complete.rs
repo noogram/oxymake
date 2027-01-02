@@ -109,6 +109,7 @@ fn fresh_db() -> (TempDir, PathBuf, StateDb, String) {
             id: format!("j{i}"),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some("run-prop".into()),
         })

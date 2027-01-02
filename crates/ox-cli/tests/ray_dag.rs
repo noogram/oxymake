@@ -154,6 +154,7 @@ fn recorded_run(dir: &std::path::Path, address: &str) {
         id: "a".into(),
         rule_name: "a".into(),
         wildcards: "{}".into(),
+        tags: "{}".into(),
         cache_key: None,
         run_id: Some("run-1".into()),
     }])

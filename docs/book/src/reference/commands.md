@@ -284,7 +284,7 @@ invalidate consumers transitively. Missing recorded hashes, non-cacheable rules,
 ```bash
 ox plan                     # Show what would run (optimized)
 ox plan --json              # Structured plan output
-ox plan --no-optimize       # Show the raw plan (skip optimization passes)
+ox plan --no-optimize       # Every job of the graph, up-to-date ones included ("status": "cached" in JSON)
 ox plan --level rules       # Show the RuleGraph instead of the JobGraph
 ox plan --set work=scratch  # Show what `ox run --set work=scratch` would run
 ```
@@ -313,7 +313,6 @@ Visualize the dependency graph.
 ```bash
 ox dag                      # Graphviz DOT output (`--format text`, the default, and `dot` are the same)
 ox dag --format mermaid     # Mermaid graph syntax
-ox dag --group-by rule      # Collapse nodes by field
 ox dag --json               # Structured JSON
 ```
 
@@ -690,7 +689,27 @@ Cancel running jobs.
 ```bash
 ox cancel                   # Cancel all running jobs
 ox cancel stats-alice       # Cancel a specific job
+ox cancel --rule stats      # Cancel the jobs of one rule
+ox cancel --where stage=align   # Cancel the jobs that carry a tag
 ```
+
+`--where KEY=VALUE` is repeatable and selects the running and pending jobs
+that carry **all** the tags given, on the tags `state.db` recorded for the run
+that executes them. It narrows `--rule` and `--session` rather than replacing
+them, and is refused with job names and with `--all`, which select jobs of
+their own. A filter that is not `KEY=VALUE`, or whose key is empty, stops the
+command before any job is touched; a filter that matches nothing cancels
+nothing and says so. A job registered by an earlier release has no tags
+recorded: `--where` leaves it alone and names it on stderr. One Ray driver
+owns its whole DAG, so selecting any of its jobs stops the driver and cancels
+that job's active siblings with it, whatever their tags. See [Tags and
+Filtering](../concepts/tags.md).
+
+`--where` selects which jobs the command cancels, not how far the signal
+reaches: a *running local* job is stopped by signalling the `ox run` that
+owns it, and that run stops every job it has in flight, as described below.
+A job with SLURM is taken back by its own `scancel`, and one that has not
+started is never started, so for those the selection is exact.
 
 `ox cancel` marks the jobs cancelled in `.oxymake/state.db` and sends
 `SIGTERM` to the owning `ox run`, which handles it on the same graceful path
@@ -736,6 +755,32 @@ has it. Any other name is an output path, resolved by asking the workflow for
 that target. The dependents come from the edges `state.db` recorded when the
 graph was submitted, so the cascade follows what is out there rather than what
 the workflow would build today.
+
+### `ox subscribe`
+
+Stream the NDJSON events of a run as `ox run` writes them to
+`.oxymake/events/<run-id>.ndjson`.
+
+```bash
+ox subscribe                          # New events of the most recent run
+ox subscribe --replay                 # From the start of the run
+ox subscribe --event-type job_failed  # One kind of event (repeatable)
+ox subscribe --where stage=align      # The events of the jobs carrying a tag
+ox subscribe --session-id run-…       # A run other than the most recent
+```
+
+`--where KEY=VALUE` is repeatable and keeps the events of the jobs that carry
+all the tags given. The tags travel in `job_planned`, emitted for every job of
+the run before any of them starts; later events are matched through the job
+their `job_id` names, and events without one — those of the run or of a gate,
+`root_cause_detected`, `executor_message` — are dropped while a filter is
+active. The log is read from its start to learn the tags even without
+`--replay`, so a job planned before the subscription is still recognised.
+
+The subscription ends with the run's `run_completed`, whatever the filters
+keep; on a run that has already ended it returns at once and points to
+`--replay`. An unknown `--event-type`, or a `--where` that is not `KEY=VALUE`,
+stops the command.
 
 ### `ox top`
 

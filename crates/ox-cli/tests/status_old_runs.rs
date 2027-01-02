@@ -50,6 +50,7 @@ fn jobs(run: &str, ids: &[&str]) -> Vec<JobRecord> {
             id: (*id).into(),
             rule_name: (*id).into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some(run.into()),
         })
@@ -111,9 +112,11 @@ fn legacy_v12_units_expose_unknown_observations() {
     drop(db);
     let path = project.path().join(".oxymake/state.db");
     let conn = rusqlite::Connection::open(&path).unwrap();
-    // Reconstruct the v12 schema: undo what v15, then v14, then v13, added.
+    // Reconstruct the v12 schema: undo what v16, then v15, then v14, then
+    // v13, added.
     conn.execute_batch(
         "DELETE FROM jobs;
+        ALTER TABLE jobs DROP COLUMN tags;
         ALTER TABLE job_history DROP COLUMN executions;
         ALTER TABLE job_history DROP COLUMN alloc_cpus;
         ALTER TABLE job_history DROP COLUMN alloc_gpus;

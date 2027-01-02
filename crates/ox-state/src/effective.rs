@@ -489,7 +489,7 @@ impl StateDb {
     /// let db = StateDb::open(tmp.path()).unwrap();
     /// let sid = db.create_session(1, "host", None).unwrap();
     /// db.register_jobs(&[JobRecord {
-    ///     id: "j".into(), rule_name: "r".into(), wildcards: "{}".into(),
+    ///     id: "j".into(), rule_name: "r".into(), wildcards: "{}".into(), tags: "{}".into(),
     ///     cache_key: None, run_id: None,
     /// }]).unwrap();
     /// db.claim_job("j", &sid).unwrap();
@@ -666,6 +666,7 @@ mod tests {
                         id: (*id).into(),
                         rule_name: (*id).into(),
                         wildcards: "{}".into(),
+                        tags: "{}".into(),
                         cache_key: None,
                         run_id: Some(run.into()),
                     })
@@ -943,6 +944,7 @@ mod tests {
                 id: "substrate_tests".into(),
                 rule_name: "substrate_tests".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -950,6 +952,7 @@ mod tests {
                 id: "repro_spheres".into(),
                 rule_name: "repro_spheres".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },

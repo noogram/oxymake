@@ -31,22 +31,21 @@
 //! a candidate not run without making it pending or failed.
 //!
 //! ```json
-//! {"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"align_S001","rule":"align","wildcards":{"sample":"S001"},"resources":{"cpu":4},"dependencies":["download_S001"]}
+//! {"event":"job_planned","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"align_S001","rule":"align","wildcards":{"sample":"S001"},"resources":{"cpu":4},"dependencies":["download_S001"],"tags":{"sample":"S001","stage":"align"}}
 //! ```
 //!
-//! ## `job_queued`
+//! | Field          | Type              | Description                          |
+//! |---------------|-------------------|--------------------------------------|
+//! | `job_id`       | `string`          | Unique job identifier                |
+//! | `rule`         | `string`          | Rule that generated this candidate   |
+//! | `wildcards`    | `object<str,str>` | Resolved wildcard values             |
+//! | `resources`    | `object`          | Resource declarations of the job     |
+//! | `dependencies` | `array<string>`   | Immediate upstream candidates        |
+//! | `tags`         | `object<str,str>` | Tags, explicit and wildcard-derived  |
 //!
-//! Emitted when a job enters the ready queue.
-//!
-//! ```json
-//! {"event":"job_queued","schema_version":1,"ts":"2026-10-08T12:00:00Z","job_id":"align_S001","rule":"align","tags":{"sample":"S001"}}
-//! ```
-//!
-//! | Field    | Type              | Description                       |
-//! |---------|-------------------|-----------------------------------|
-//! | `job_id` | `string`          | Unique job identifier             |
-//! | `rule`   | `string`          | Rule that generated this job      |
-//! | `tags`   | `object<str,str>` | Key-value tags for filtering      |
+//! `tags` is the only place the stream carries them; `ox subscribe --where`
+//! reads them here and then keeps every event naming that job. It is absent
+//! from logs written by an earlier release.
 //!
 //! ## `job_started`
 //!
@@ -167,36 +166,9 @@
 //! (`job_skipped` with reason `cached`). A run that executed nothing because
 //! the remaining jobs were excluded by `--until` / `--omit-from` is `success`.
 //!
-//! ## `run_failed`
-//!
-//! Emitted when the run fails due to an unrecoverable error.
-//!
-//! ```json
-//! {"event":"run_failed","schema_version":1,"ts":"2026-10-08T12:00:00Z","error_message":"DAG cycle detected"}
-//! ```
-//!
-//! | Field           | Type     | Description                     |
-//! |----------------|----------|---------------------------------|
-//! | `error_message` | `string` | Human-readable error            |
-//!
-//! ## `run_summary` (finish event)
-//!
-//! Emitted as the final line when `Reporter::finish` is called. This is
-//! *not* an `Event` variant — it is synthesized by the reporter to give
-//! consumers a single object summarizing the entire run.
-//!
-//! ```json
-//! {"event":"run_summary","schema_version":1,"ts":"2026-10-08T12:00:00Z","total_jobs":100,"succeeded":98,"failed":1,"skipped":1,"cancelled":0,"duration_ms":60000}
-//! ```
-//!
-//! | Field         | Type  | Description                        |
-//! |--------------|-------|------------------------------------|
-//! | `total_jobs`  | `u64` | Total jobs in the DAG              |
-//! | `succeeded`   | `u64` | Jobs that succeeded                |
-//! | `failed`      | `u64` | Jobs that failed                   |
-//! | `skipped`     | `u64` | Jobs that were skipped             |
-//! | `cancelled`   | `u64` | Jobs that were cancelled (gate rejected, interrupted) |
-//! | `duration_ms` | `u64` | Total wall-clock duration in ms    |
+//! A run that failed ends with `run_completed` too, with its `failed` count
+//! above zero: there is no separate terminal event, and the stream carries no
+//! summary line of its own.
 //!
 //! # Forward compatibility
 //!

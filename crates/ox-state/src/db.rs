@@ -39,6 +39,7 @@
 //! assert_eq!(version, 2);
 //! ```
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -64,7 +65,7 @@ use crate::session::SessionInfo;
 /// let rec = JobRecord {
 ///     id: "align-sample_A".into(),
 ///     rule_name: "align".into(),
-///     wildcards: "{}".into(),
+///     wildcards: "{}".into(), tags: "{}".into(),
 ///     cache_key: None,
 ///     run_id: None,
 /// };
@@ -77,6 +78,11 @@ pub struct JobRecord {
     pub rule_name: String,
     /// JSON-encoded wildcard bindings.
     pub wildcards: String,
+    /// JSON-encoded tags of the job, explicit and wildcard-derived alike.
+    ///
+    /// What `ox cancel --where` selects on: the tags as submitted, which is
+    /// what is out there, not what the workflow would build today.
+    pub tags: String,
     /// Optional cache key for skip decisions.
     pub cache_key: Option<String>,
     /// Optional run ID — associates this job with a specific `ox run`.
@@ -630,7 +636,7 @@ pub struct GateRecord {
 /// let db = StateDb::open(tmp.path()).unwrap();
 ///
 /// // Database is at the current schema version after open.
-/// assert_eq!(db.schema_version().unwrap(), 15);
+/// assert_eq!(db.schema_version().unwrap(), 16);
 ///
 /// db.close().unwrap();
 /// ```
@@ -852,15 +858,21 @@ impl StateDb {
 
     /// Register a batch of jobs with status `pending`.
     ///
-    /// Existing jobs retain their state and identity fields; only `run_id`
-    /// is updated so re-running after a crash does not duplicate entries.
+    /// Existing jobs retain their state and identity fields; `run_id` is
+    /// updated so re-running after a crash does not duplicate entries. So are
+    /// the `tags`, except on a `running` row: that job carries the tags of the
+    /// run that started it, which a second run registering the same job must
+    /// not rewrite. The run that claims a job next records its own
+    /// ([`StateJobClaimer::with_tags`](crate::claim::StateJobClaimer::with_tags)).
     pub fn register_jobs(&self, jobs: &[JobRecord]) -> Result<(), StateError> {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO jobs (id, rule_name, wildcards, status, cache_key, run_id)
-                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET run_id = excluded.run_id",
+                "INSERT INTO jobs (id, rule_name, wildcards, status, cache_key, run_id, tags)
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET run_id = excluded.run_id,
+                     tags = CASE WHEN status = 'running' THEN tags
+                                 ELSE excluded.tags END",
             )?;
             for job in jobs {
                 stmt.execute(rusqlite::params![
@@ -869,11 +881,51 @@ impl StateDb {
                     job.wildcards,
                     job.cache_key,
                     job.run_id,
+                    job.tags,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The tags recorded for each of `ids`, as `register_jobs` wrote them.
+    ///
+    /// `None` for a row whose tags are not known: one written before the
+    /// column existed, or one holding a value that is not a JSON object of
+    /// strings. A selection by tag must not read that as "no tags": the job
+    /// may well carry the tag asked for.
+    ///
+    /// Jobs `ids` names that the table does not hold are absent from the map.
+    pub fn job_tags(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Option<BTreeMap<String, String>>>, StateError> {
+        let mut found = HashMap::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        // One statement per batch, so a long selection does not become one
+        // query per job.
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT id, tags FROM jobs WHERE id IN ({placeholders})"
+            ))?;
+            let params: Vec<&dyn rusqlite::types::ToSql> = chunk
+                .iter()
+                .map(|id| id as &dyn rusqlite::types::ToSql)
+                .collect();
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (id, tags) = row?;
+                let parsed = tags.and_then(|json| serde_json::from_str(&json).ok());
+                found.insert(id, parsed);
+            }
+        }
+        Ok(found)
     }
 
     /// Atomically claim a job for execution.
@@ -889,23 +941,25 @@ impl StateDb {
     ///
     /// Because SQLite serialises writers, only one session can win.
     pub fn claim_job(&self, job_id: &str, session_id: &str) -> Result<bool, StateError> {
-        self.claim_job_as(job_id, session_id, session_id)
+        self.claim_job_as(job_id, session_id, session_id, None)
     }
 
     /// [`claim_job`](Self::claim_job), with what `locked_by` then says: see
-    /// the [`claim`](crate::claim) module for its values.
+    /// the [`claim`](crate::claim) module for its values. `tags`, when given,
+    /// are those the job has in the claiming run, and go in with the claim.
     pub(crate) fn claim_job_as(
         &self,
         job_id: &str,
         session_id: &str,
         locked_by: &str,
+        tags: Option<&str>,
     ) -> Result<bool, StateError> {
         let now = unix_now();
         let rows = self.conn.execute(
             "UPDATE jobs SET status = 'running', session_id = ?1, locked_by = ?2,
-                             started_at = ?3
+                             started_at = ?3, tags = COALESCE(?5, tags)
              WHERE id = ?4 AND status = 'pending'",
-            rusqlite::params![session_id, locked_by, now, job_id],
+            rusqlite::params![session_id, locked_by, now, job_id, tags],
         )?;
         Ok(rows > 0)
     }
@@ -3467,6 +3521,7 @@ mod tests {
                 id: (*id).into(),
                 rule_name: (*id).into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: Some(run.into()),
             })
@@ -3561,7 +3616,7 @@ mod tests {
         let (_tmp, db) = temp_db();
         submitted_run(&db, "r1", &[("claimed", None), ("detached", None)]);
         let [dead, next] = [1, 2].map(|pid| db.create_session(pid, "h", None).unwrap());
-        assert!(db.claim_job_as("claimed", &dead, "slurm").unwrap());
+        assert!(db.claim_job_as("claimed", &dead, "slurm", None).unwrap());
         for (id, number, session) in [
             ("claimed", "41", Some(dead.as_str())),
             ("detached", "42", None),
@@ -3809,7 +3864,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_tmp, db) = temp_db();
-        assert_eq!(db.schema_version().unwrap(), 15);
+        assert_eq!(db.schema_version().unwrap(), 16);
     }
 
     /// Two sessions opening a fresh `state.db` at the same time must both
@@ -3832,7 +3887,7 @@ mod tests {
                 .collect();
             for w in workers {
                 let version = w.join().unwrap().expect("concurrent open must succeed");
-                assert_eq!(version, 15);
+                assert_eq!(version, 16);
             }
         }
     }
@@ -3873,6 +3928,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -3880,6 +3936,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: Some("abc123".into()),
                 run_id: None,
             },
@@ -3899,6 +3956,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -3906,6 +3964,55 @@ mod tests {
         db.register_jobs(&jobs).unwrap();
         db.register_jobs(&jobs).unwrap(); // should not fail
         assert_eq!(db.jobs_by_status("pending").unwrap().len(), 1);
+    }
+
+    /// The tags of a job are what `register_jobs` wrote, and registering the
+    /// job again with other tags replaces them: a selection by tag must use
+    /// the tags of the run that is out there.
+    #[test]
+    fn job_tags_are_recorded_and_replaced_on_re_registration() {
+        let (_tmp, db) = temp_db();
+        let record = |tags: &str| JobRecord {
+            id: "j1".into(),
+            rule_name: "build".into(),
+            wildcards: "{}".into(),
+            tags: tags.into(),
+            cache_key: None,
+            run_id: None,
+        };
+        db.register_jobs(&[record(r#"{"stage":"align"}"#)]).unwrap();
+        let ids = vec!["j1".to_string()];
+        let tags = db.job_tags(&ids).unwrap();
+        assert_eq!(tags["j1"].as_ref().unwrap()["stage"], "align");
+
+        db.register_jobs(&[record(r#"{"stage":"qc"}"#)]).unwrap();
+        let tags = db.job_tags(&ids).unwrap();
+        assert_eq!(tags["j1"].as_ref().unwrap()["stage"], "qc");
+    }
+
+    /// A row written before the tags column answers "not known", not "no
+    /// tags": `ox cancel --where` leaves such a job alone instead of
+    /// cancelling it on a guess.
+    #[test]
+    fn job_tags_are_unknown_for_a_row_written_before_the_column() {
+        let (_tmp, db) = temp_db();
+        db.register_jobs(&[JobRecord {
+            id: "old".into(),
+            rule_name: "build".into(),
+            wildcards: "{}".into(),
+            tags: "{}".into(),
+            cache_key: None,
+            run_id: None,
+        }])
+        .unwrap();
+        db.conn
+            .execute("UPDATE jobs SET tags = NULL WHERE id = 'old'", [])
+            .unwrap();
+        let tags = db
+            .job_tags(&["old".to_string(), "absent".to_string()])
+            .unwrap();
+        assert_eq!(tags["old"], None);
+        assert!(!tags.contains_key("absent"));
     }
 
     #[test]
@@ -3925,6 +4032,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -3947,6 +4055,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -3971,6 +4080,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "r1".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -3978,6 +4088,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "r2".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4003,6 +4114,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -4037,6 +4149,7 @@ mod tests {
                 id: format!("j{i}"),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             })
@@ -4257,6 +4370,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: r#"{"x":"1"}"#.into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: Some(run_id.into()),
             },
@@ -4264,6 +4378,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: Some(run_id.into()),
             },
@@ -4271,6 +4386,7 @@ mod tests {
                 id: "j3".into(),
                 rule_name: "zero".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: Some(run_id.into()),
             },
@@ -4278,6 +4394,7 @@ mod tests {
                 id: "j4".into(),
                 rule_name: "lint".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: Some(run_id.into()),
             },
@@ -4389,6 +4506,7 @@ mod tests {
             id: id.into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some(run_id.into()),
         };
@@ -4442,6 +4560,7 @@ mod tests {
             id: id.into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: Some(run_id.into()),
         };
@@ -4493,6 +4612,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "cached".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: Some("abc".into()),
             run_id: Some(run_id.into()),
         }];
@@ -4526,6 +4646,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -4630,6 +4751,7 @@ mod tests {
                 id: "build".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4637,6 +4759,7 @@ mod tests {
                 id: "test".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4644,6 +4767,7 @@ mod tests {
                 id: "deploy".into(),
                 rule_name: "deploy".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4705,7 +4829,7 @@ mod tests {
         let (_tmp, db) = temp_db();
         let backend: &dyn StateBackend = &db;
 
-        assert_eq!(backend.schema_version().unwrap(), 15);
+        assert_eq!(backend.schema_version().unwrap(), 16);
 
         let sid = backend.create_session(1, "localhost", None).unwrap();
 
@@ -4713,6 +4837,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "build".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -4737,6 +4862,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4744,6 +4870,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4783,6 +4910,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: Some("ck1".into()),
                 run_id: None,
             },
@@ -4790,6 +4918,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4823,6 +4952,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4830,6 +4960,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4976,6 +5107,7 @@ mod tests {
                 id: "build".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4983,6 +5115,7 @@ mod tests {
                 id: "test".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -4990,6 +5123,7 @@ mod tests {
                 id: "deploy".into(),
                 rule_name: "deploy".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5033,6 +5167,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "build".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5040,6 +5175,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "test".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5047,6 +5183,7 @@ mod tests {
                 id: "j3".into(),
                 rule_name: "deploy".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5094,6 +5231,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5101,6 +5239,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5132,6 +5271,7 @@ mod tests {
             id: "j1".into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         }];
@@ -5160,6 +5300,7 @@ mod tests {
                 id: "j1".into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5167,6 +5308,7 @@ mod tests {
                 id: "j2".into(),
                 rule_name: "r".into(),
                 wildcards: "{}".into(),
+                tags: "{}".into(),
                 cache_key: None,
                 run_id: None,
             },
@@ -5227,6 +5369,7 @@ mod tests {
             id: id.into(),
             rule_name: "r".into(),
             wildcards: "{}".into(),
+            tags: "{}".into(),
             cache_key: None,
             run_id: None,
         };
