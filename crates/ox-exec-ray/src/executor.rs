@@ -14,7 +14,6 @@ use ox_core::traits::executor::*;
 use crate::autoscaler::{AutoscalerAdvisor, aggregate_cluster_resources};
 use crate::call_mode;
 use crate::error::RayError;
-use crate::object_store;
 use crate::ray_client::{JobSubmitRequest, RayClient, RayJobStatus};
 use crate::resource_mapper;
 use crate::runtime_env;
@@ -422,7 +421,8 @@ impl Executor for RayExecutor {
             }
 
             // Object refs for InMemory inputs are passed via the job's params.
-            // The scheduler populates these from the upstream job's object manifest.
+            // No workflow file produces such an input: `ox_core::resolver`
+            // only ever builds `OutputRef::File`.
             for (i, input) in job.inputs.iter().enumerate() {
                 if let ox_core::model::OutputRef::InMemory { .. } = &input.reference {
                     let env_key = format!("OXYMAKE_OBJREF_{i}");
@@ -546,31 +546,11 @@ impl Executor for RayExecutor {
     async fn finalize_workspace(
         &self,
         workspace: Workspace,
-        result: &JobResult,
+        _result: &JobResult,
     ) -> Result<(), Self::Error> {
-        // For successful call-mode jobs, read the object manifest.
-        if result.exit_code == 0 {
-            let manifest_path = workspace.work_dir.join(object_store::MANIFEST_FILENAME);
-            if manifest_path.exists() {
-                match object_store::read_manifest(&workspace.work_dir).await {
-                    Ok(manifest) => {
-                        tracing_log(&format!(
-                            "Read object manifest with {} refs",
-                            manifest.refs.len()
-                        ));
-                        // The manifest is available for the scheduler to read
-                        // and pass object refs to downstream jobs. In a full
-                        // integration, this would be returned via a channel or
-                        // stored in the job result metadata.
-                    }
-                    Err(e) => {
-                        tracing_log(&format!("Warning: failed to read object manifest: {e}"));
-                    }
-                }
-            }
-        }
-
-        // Clean up the job staging directory.
+        // Clean up the job staging directory. A `call` rule's outputs are the
+        // declared files, which the wrapper wrote and the driver finalized;
+        // nothing of the job is left in the workspace to collect (#105).
         if let Err(e) = tokio::fs::remove_dir_all(&workspace.work_dir).await {
             tracing_log(&format!(
                 "Warning: failed to clean staging dir {}: {e}",

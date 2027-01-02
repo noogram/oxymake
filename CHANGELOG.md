@@ -7,8 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The unstable Rust module `ox_exec_ray::object_store` — `ObjectStoreStrategy`,
+  `strategy_for_policy`, `RayObjectRef`, `ObjectManifest`, `MANIFEST_FILENAME`
+  and `read_manifest`. Nothing read an object reference back, so the mapping
+  from `materialize` to an object-store strategy decided nothing (#105)
+
 ### Fixed
 
+- **On Ray, every declared output of a `call` rule is written and checked,
+  whatever `materialize` says.** With `auto`, `never` or `final` the wrapper
+  put the result in Ray's object store and wrote no file, and no code ever read
+  the reference back: the rule that read the output failed with
+  `FileNotFoundError`, and when no rule read it the job was recorded as
+  completed with exit code 0 and its declared file did not exist. The wrapper
+  now writes each declared output with its codec, and the driver stages, checks
+  and finalizes each one as it already did for `always` — a job whose declared
+  file is missing at the end fails with `OutputMissing` for all four values.
+  `ray.put()` and the `object_manifest.json` every task wrote in the project
+  directory are gone with the code that only served them; passing a value
+  through Ray's object store remains unimplemented, and an `OutputRef::InMemory`
+  *output* of a Ray `call` job is now refused instead of silently dropped (no
+  workflow file produces one). The wrapper imports `ray` only to read an
+  object-store input, so a `call` rule inside a declared environment no longer
+  needs `ray` in that environment (#105)
+- **A `materialize` value that has no effect is named.** On every executor a
+  declared output is written to disk, so `auto`, `never` and `final` saved no
+  disk write and lost no result, and nothing said so. Every command that loads
+  a workflow now warns once per rule, naming the rule, the output and the value
+  as written, under both schemas — for example, rule `one` with
+  `materialize = "never"` on output `mid.json` is told that the value has no
+  effect and the output is written to disk on every executor. A rule with
+  several such outputs names each on that one line, with its own value, and a
+  rule is named once whatever the number of jobs it expands to. The warning
+  goes to stderr, never to the
+  stdout of `--json`; `ox lint --json` returns it in `warnings` and the MCP
+  `ox_lint` tool among its `diagnostics`, with `ox_plan`, `ox_explain` and
+  `ox_dag` returning it in `warnings`. `materialize = "always"`, written out, gets none. The value
+  is still read and still accepted, and it does not enter the cache key: a
+  workflow that keeps or drops it keeps the entries it had (#106)
 - **A `when` condition that can never match is refused.** A list `"@name"` the
   configuration does not hold, an element of `values` that is not a string, a
   `field` that is no wildcard of the rule, and a `pattern` that does not

@@ -326,18 +326,24 @@ impl fmt::Display for OutputLifecycle {
     }
 }
 
-/// Controls when an output is materialized (written to disk).
+/// What an output asks of the disk.
+///
+/// Only [`Always`](Self::Always) has an effect. Every executor writes and
+/// checks a declared output whatever the value, and nothing else carries a
+/// value from one rule to the next, so the other three are accepted, recorded
+/// and reported as having no effect (#105, #106). Their documented meaning
+/// below is the intent, not the behaviour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterializePolicy {
-    /// Always write to disk and cache (default).
+    /// Write to disk and cache (default).
     #[default]
     Always,
-    /// Materialize only if a non-Call downstream consumer needs the file.
+    /// Intended: write only if a non-`call` downstream consumer needs the file.
     Auto,
-    /// Keep in memory only — lost if the process dies, not cached.
+    /// Intended: keep in memory only, never persisted and not cached.
     Never,
-    /// Materialize only if this output is a DAG leaf (final result).
+    /// Intended: write only if this output is a DAG leaf (final result).
     Final,
 }
 

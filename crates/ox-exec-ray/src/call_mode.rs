@@ -4,9 +4,13 @@
 //! 1. Retrieves `InMemory` inputs from the Ray object store via `ray.get()`
 //! 2. Reads `File` inputs from disk using auto-detected codecs
 //! 3. Imports and calls the target function
-//! 4. Based on `MaterializePolicy`, puts outputs in the object store via `ray.put()`
-//!    and/or writes them to the shared filesystem
-//! 5. Writes an object manifest JSON file for downstream job coordination
+//! 4. Writes every declared output to the shared filesystem with its codec
+//!
+//! A declared file is written whatever the output's `materialize` says: no
+//! executor can keep it off the disk, and nothing else carries the value to
+//! the next rule (#105, #106). The wrapper no longer calls `ray.put()` and
+//! writes no object manifest: no code ever read the references back, and
+//! every task wrote the same file in the user's project.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -17,7 +21,6 @@ use ox_codec_core::registry;
 use ox_core::model::{ConcreteJob, ExecutionBlock, OutputRef};
 
 use crate::error::RayError;
-use crate::object_store::{self, ObjectStoreStrategy};
 
 /// Input descriptor for the Ray call-mode wrapper.
 struct InputArg<'a> {
@@ -44,27 +47,21 @@ enum InputSource<'a> {
 
 /// Output descriptor for the Ray call-mode wrapper.
 struct OutputArg<'a> {
-    /// Output index (used for manifest keys).
-    index: usize,
-    /// Output name (used for manifest keys if present).
+    /// Output name, which names the key of a multi-output return.
     name: Option<&'a str>,
-    /// Object store strategy from MaterializePolicy.
-    strategy: ObjectStoreStrategy,
-    /// File path for disk writes (if applicable).
-    file_path: Option<&'a Path>,
-    /// Codec for file writes (if applicable).
-    codec: Option<&'static FormatCodec>,
+    /// Where the output is written.
+    file_path: &'a Path,
+    /// Codec the output is written with.
+    codec: &'static FormatCodec,
 }
 
 /// Generate a Python wrapper script for a call-mode Ray job.
 ///
 /// The generated script handles:
-/// - `ray.init()` to connect to the running Ray runtime
-/// - Reading inputs from object store (`ray.get()`) or disk
+/// - Reading inputs from disk, or from the object store (`ray.get()`), which
+///   needs `ray.init()` and is the only reason the wrapper imports `ray`
 /// - Calling the target function
-/// - Putting outputs in the object store (`ray.put()`)
-/// - Optionally writing outputs to shared FS based on MaterializePolicy
-/// - Writing an object manifest for downstream job coordination
+/// - Writing every declared output to the shared filesystem with its codec
 pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
     let (function, _lang) = match &job.execution {
         ExecutionBlock::Call { function, lang } => (function.as_str(), lang.as_str()),
@@ -87,9 +84,7 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
         }
     }
     for out in &outputs {
-        if let Some(codec) = out.codec {
-            codecs_used.push(codec);
-        }
+        codecs_used.push(out.codec);
     }
     let codec_imports = registry::collect_imports(&codecs_used);
 
@@ -105,7 +100,15 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
     writeln!(script, "import json").unwrap();
     writeln!(script, "import os").unwrap();
     writeln!(script, "import sys").unwrap();
-    writeln!(script, "import ray").unwrap();
+    // Only an object-store input needs Ray inside the wrapper; a wrapper that
+    // reads and writes files is an ordinary subprocess, and a declared
+    // environment then does not have to hold `ray` itself.
+    let from_object_store = inputs
+        .iter()
+        .any(|inp| matches!(inp.source, InputSource::ObjectStore { .. }));
+    if from_object_store {
+        writeln!(script, "import ray").unwrap();
+    }
     writeln!(script).unwrap();
 
     // Codec imports.
@@ -116,10 +119,12 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
         writeln!(script).unwrap();
     }
 
-    // Initialize Ray (connects to the existing cluster runtime).
-    writeln!(script, "# Connect to the Ray runtime").unwrap();
-    writeln!(script, "ray.init()").unwrap();
-    writeln!(script).unwrap();
+    if from_object_store {
+        // Connecting is what makes `ray.get()` possible.
+        writeln!(script, "# Connect to the Ray runtime").unwrap();
+        writeln!(script, "ray.init()").unwrap();
+        writeln!(script).unwrap();
+    }
 
     // Import the target function.
     writeln!(script, "# Import the target function").unwrap();
@@ -173,9 +178,10 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
     }
     writeln!(script).unwrap();
 
-    // Put outputs in object store and/or write to disk.
-    writeln!(script, "# Store outputs").unwrap();
-    writeln!(script, "_manifest = {{}}").unwrap();
+    // Write every declared output, whatever its `materialize` says: the
+    // driver checks the same files afterwards, and a value other than
+    // `always` asked for a saving no executor makes (#105, #106).
+    writeln!(script, "# Write outputs").unwrap();
     writeln!(script).unwrap();
 
     for (i, out) in outputs.iter().enumerate() {
@@ -184,48 +190,14 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
         } else {
             format!("_out_{i}")
         };
-
-        let manifest_key = out
-            .name
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| format!("output_{}", out.index));
-
-        if out.strategy.put_in_object_store {
-            writeln!(script, "_ref_{i} = ray.put({result_var})",).unwrap();
-            writeln!(script, "_manifest[\"{manifest_key}\"] = {{").unwrap();
-            writeln!(script, "    \"object_ref_hex\": _ref_{i}.hex(),").unwrap();
-            // Add type hint from the result.
-            writeln!(script, "    \"type_hint\": type({result_var}).__name__").unwrap();
-            writeln!(script, "}}").unwrap();
-        }
-
-        if out.strategy.write_to_shared_fs
-            && let (Some(file_path), Some(codec)) = (out.file_path, out.codec)
-        {
-            let write_stmt = codec
-                .python_write
-                .replace("{obj}", &result_var)
-                .replace("{path}", &format!("{:?}", file_path.display()));
-            writeln!(script, "{write_stmt}").unwrap();
-        }
+        let write_stmt = out
+            .codec
+            .python_write
+            .replace("{obj}", &result_var)
+            .replace("{path}", &format!("{:?}", out.file_path.display()));
+        writeln!(script, "{write_stmt}").unwrap();
         writeln!(script).unwrap();
     }
-
-    // Write the object manifest.
-    writeln!(
-        script,
-        "# Write object manifest for downstream coordination"
-    )
-    .unwrap();
-    writeln!(
-        script,
-        "_manifest_path = os.path.join(os.environ.get(\"OXYMAKE_WORKSPACE\", \".\"), \"{}\")",
-        object_store::MANIFEST_FILENAME
-    )
-    .unwrap();
-    writeln!(script, "with open(_manifest_path, \"w\") as _f:").unwrap();
-    writeln!(script, "    json.dump(_manifest, _f)").unwrap();
-    writeln!(script).unwrap();
     writeln!(
         script,
         "print(\"OxyMake: call-mode job completed successfully\")"
@@ -301,14 +273,10 @@ fn resolve_outputs(
 ) -> Result<Vec<OutputArg<'_>>, RayError> {
     let mut args = Vec::with_capacity(outputs.len());
 
-    for (i, output) in outputs.iter().enumerate() {
-        // Determine object store strategy from MaterializePolicy.
-        // Note: is_dag_leaf is not known at wrapper generation time;
-        // the scheduler resolves Final→leaf at dispatch time and sets
-        // the policy accordingly. We treat Final as non-leaf here;
-        // the scheduler overrides to Always for actual leaves.
-        let strategy = object_store::strategy_for_policy(output.materialize, false);
-
+    for output in outputs {
+        // `materialize` is not read here: every declared file is written, and
+        // the driver then checks it. An output with no path of its own is
+        // refused rather than dropped in silence, which is what #105 was.
         let (file_path, codec) = match &output.reference {
             OutputRef::File(p) => {
                 let codec =
@@ -318,9 +286,14 @@ fn resolve_outputs(
                             p.display()
                         ))
                     })?;
-                (Some(p.as_path()), Some(codec))
+                (p.as_path(), codec)
             }
-            OutputRef::InMemory { .. } => (None, None),
+            OutputRef::InMemory { type_hint } => {
+                return Err(RayError::CallModeError(format!(
+                    "an in-memory output is not supported in Ray call mode: {}",
+                    type_hint.as_deref().unwrap_or("unnamed")
+                )));
+            }
             OutputRef::Virtual { id, .. } => {
                 return Err(RayError::CallModeError(format!(
                     "virtual outputs are not supported in Ray call mode: {id}"
@@ -329,9 +302,7 @@ fn resolve_outputs(
         };
 
         args.push(OutputArg {
-            index: i,
             name: output.name.as_deref(),
-            strategy,
             file_path,
             codec,
         });
@@ -479,16 +450,18 @@ mod tests {
         );
 
         let script = generate_wrapper(&job).unwrap();
-        assert!(script.contains("import ray"));
-        assert!(script.contains("ray.init()"));
         assert!(script.contains("from pipeline.features import compute"));
         assert!(script.contains("_inp_prices"));
-        assert!(script.contains("ray.put(_result)"));
-        assert!(script.contains("object_manifest.json"));
-        // Always policy: should also write to shared FS.
         assert!(script.contains(".to_parquet("));
+        // Nothing of this wrapper touches the object store.
+        assert!(!script.contains("import ray"), "{script}");
+        assert!(!script.contains("ray.put("), "{script}");
+        assert!(!script.contains("object_manifest.json"), "{script}");
     }
 
+    /// An object-store input is the one thing that still needs Ray inside the
+    /// wrapper. No workflow file produces one: `ox_core::resolver` only ever
+    /// builds `OutputRef::File`.
     #[test]
     fn test_generate_wrapper_in_memory_input() {
         let job = call_job(
@@ -501,6 +474,32 @@ mod tests {
                 format: None,
             }],
             vec![ResolvedOutput {
+                reference: OutputRef::File(PathBuf::from("output/result.parquet")),
+                name: None,
+                lifecycle: OutputLifecycle::Temporary,
+                materialize: MaterializePolicy::Never,
+                format: None,
+            }],
+        );
+
+        let script = generate_wrapper(&job).unwrap();
+        assert!(script.contains("import ray"));
+        assert!(script.contains("ray.init()"));
+        assert!(script.contains("ray.get(ray.ObjectRef(bytes.fromhex("));
+        assert!(script.contains("OXYMAKE_OBJREF_0"));
+        // The declared file is written, `never` or not.
+        assert!(script.contains(".to_parquet("));
+        assert!(!script.contains("ray.put("), "{script}");
+    }
+
+    /// An output with no path of its own would be written nowhere and carried
+    /// nowhere: refused, not dropped in silence (#105).
+    #[test]
+    fn test_generate_wrapper_refuses_an_in_memory_output() {
+        let job = call_job(
+            "pipeline.transform:run",
+            vec![],
+            vec![ResolvedOutput {
                 reference: OutputRef::InMemory {
                     type_hint: Some("DataFrame".into()),
                 },
@@ -511,36 +510,44 @@ mod tests {
             }],
         );
 
-        let script = generate_wrapper(&job).unwrap();
-        assert!(script.contains("ray.get(ray.ObjectRef(bytes.fromhex("));
-        assert!(script.contains("OXYMAKE_OBJREF_0"));
-        assert!(script.contains("ray.put(_result)"));
-        // Never policy: should NOT write to shared FS.
-        assert!(!script.contains(".to_parquet("));
+        let message = generate_wrapper(&job).unwrap_err().to_string();
+        assert!(message.contains("in-memory output"), "{message}");
+        assert!(message.contains("DataFrame"), "{message}");
     }
 
+    /// Each of the four values writes the same file with the same codec.
     #[test]
-    fn test_generate_wrapper_auto_policy() {
-        let job = call_job(
-            "pipeline.features:compute",
-            vec![ResolvedInput {
-                reference: OutputRef::File(PathBuf::from("data/input.parquet")),
-                name: None,
-                format: None,
-            }],
-            vec![ResolvedOutput {
-                reference: OutputRef::File(PathBuf::from("output/result.parquet")),
-                name: None,
-                lifecycle: OutputLifecycle::Permanent,
-                materialize: MaterializePolicy::Auto,
-                format: None,
-            }],
-        );
+    fn test_generate_wrapper_writes_the_file_for_every_policy() {
+        for materialize in [
+            MaterializePolicy::Always,
+            MaterializePolicy::Auto,
+            MaterializePolicy::Never,
+            MaterializePolicy::Final,
+        ] {
+            let job = call_job(
+                "pipeline.features:compute",
+                vec![ResolvedInput {
+                    reference: OutputRef::File(PathBuf::from("data/input.parquet")),
+                    name: None,
+                    format: None,
+                }],
+                vec![ResolvedOutput {
+                    reference: OutputRef::File(PathBuf::from("output/result.parquet")),
+                    name: None,
+                    lifecycle: OutputLifecycle::Permanent,
+                    materialize,
+                    format: None,
+                }],
+            );
 
-        let script = generate_wrapper(&job).unwrap();
-        // Auto policy: object store only, no disk write.
-        assert!(script.contains("ray.put(_result)"));
-        assert!(!script.contains(".to_parquet("));
+            let script = generate_wrapper(&job).unwrap();
+            assert!(script.contains(".to_parquet("), "{materialize}: {script}");
+            assert!(!script.contains("ray.put("), "{materialize}: {script}");
+            assert!(
+                !script.contains("object_manifest.json"),
+                "{materialize}: {script}"
+            );
+        }
     }
 
     #[test]
@@ -573,8 +580,8 @@ mod tests {
         let script = generate_wrapper(&job).unwrap();
         assert!(script.contains("_result[\"train\"]"));
         assert!(script.contains("_result[\"test\"]"));
-        assert!(script.contains("ray.put(_out_0)"));
-        assert!(script.contains("ray.put(_out_1)"));
+        assert!(script.contains("_out_0.to_csv("), "{script}");
+        assert!(script.contains("_out_1.to_csv("), "{script}");
     }
 
     #[test]

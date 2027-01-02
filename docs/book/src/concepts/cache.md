@@ -266,8 +266,9 @@ row for the key, and a concurrent run may publish the entry again.
 
 ## Cache and Materialization
 
-Every output of a local run is written to disk and cached, whatever its
-`materialize` value. On Ray, only an `always` output, the default, is written.
+Every declared output is written to disk and cached, whatever its
+`materialize` value and whatever the executor. The value does not enter the
+cache key: a workflow that changes it, or drops it, keeps the entries it had.
 See [Materialization Policy](./materialization.md).
 
 ## Managing the Cache

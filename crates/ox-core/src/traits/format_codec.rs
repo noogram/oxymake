@@ -19,8 +19,9 @@ use std::path::Path;
 /// 2. The resulting objects are passed to the user's function
 /// 3. The function's return value is written using the codec's `write()` method
 ///
-/// In memory mode (`materialize = "never"`), the codec is bypassed
-/// entirely — objects pass directly between functions.
+/// Every declared output goes through its codec, whatever the output's
+/// `materialize` says: no executor keeps a declared file off the disk, and
+/// nothing else carries a value from one rule to the next (#105, #106).
 pub trait FormatCodec: Send + Sync {
     /// File extensions this codec handles (e.g., `["csv"]`, `["parquet", "pq"]`).
     fn extensions(&self) -> &[&str];

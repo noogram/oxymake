@@ -698,47 +698,6 @@ async fn test_finalize_workspace_with_failed_job() {
     assert!(!work_dir.exists());
 }
 
-#[tokio::test]
-async fn test_finalize_workspace_reads_object_manifest() {
-    let server = MockServer::start().await;
-    let tmp = tempfile::tempdir().unwrap();
-
-    mount_version(&server).await;
-    mount_submit(&server, "raysubmit_manifest").await;
-    mount_status(&server, "raysubmit_manifest", "SUCCEEDED", None).await;
-
-    let executor = RayExecutor::new(fast_config(&server.uri(), &tmp)).unwrap();
-    executor.init().await.unwrap();
-
-    let job = test_job("manifest-test", "echo done");
-    let ctx = test_ctx(&tmp);
-    let workspace = executor.prepare_workspace(&job, &ctx).await.unwrap();
-
-    // Write an object manifest into the workspace
-    let manifest = serde_json::json!({
-        "refs": {
-            "output_0": {
-                "object_ref_hex": "deadbeef1234",
-                "type_hint": "DataFrame"
-            }
-        }
-    });
-    std::fs::write(
-        workspace.work_dir.join("object_manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    let result = executor.execute(&job, &workspace, &ctx).await.unwrap();
-    assert_eq!(result.exit_code, 0);
-
-    // Finalize should read the manifest without error
-    executor
-        .finalize_workspace(workspace, &result)
-        .await
-        .unwrap();
-}
-
 // ─────────────── 11. Cancel nonexistent job ──────────────────
 
 #[tokio::test]
@@ -1186,9 +1145,7 @@ async fn test_call_mode_with_params_env_vars() {
             format: None,
         }],
         outputs: vec![ResolvedOutput {
-            reference: OutputRef::InMemory {
-                type_hint: Some("DataFrame".into()),
-            },
+            reference: OutputRef::File("output/result.parquet".into()),
             name: None,
             lifecycle: OutputLifecycle::Temporary,
             materialize: MaterializePolicy::Never,
@@ -1773,61 +1730,6 @@ async fn test_autoscaler_no_refresh_needed_after_update() {
     );
 }
 
-// ─────────────── 33. Object store edge cases ─────────────────
-
-#[tokio::test]
-async fn test_read_manifest_missing_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    let result = ox_exec_ray::object_store::read_manifest(tmp.path()).await;
-    assert!(result.is_err(), "Missing manifest should be an error");
-}
-
-#[tokio::test]
-async fn test_read_manifest_invalid_json() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join("object_manifest.json"),
-        "not valid json {{{",
-    )
-    .unwrap();
-    let result = ox_exec_ray::object_store::read_manifest(tmp.path()).await;
-    assert!(result.is_err(), "Invalid JSON manifest should be an error");
-}
-
-#[tokio::test]
-async fn test_read_manifest_empty_refs() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("object_manifest.json"), r#"{"refs": {}}"#).unwrap();
-    let manifest = ox_exec_ray::object_store::read_manifest(tmp.path())
-        .await
-        .unwrap();
-    assert!(manifest.refs.is_empty());
-}
-
-#[tokio::test]
-async fn test_read_manifest_multiple_refs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "refs": {
-            "output_0": {"object_ref_hex": "aaa", "type_hint": "DataFrame"},
-            "output_1": {"object_ref_hex": "bbb", "type_hint": "ndarray"},
-            "train": {"object_ref_hex": "ccc", "type_hint": null}
-        }
-    });
-    std::fs::write(
-        tmp.path().join("object_manifest.json"),
-        serde_json::to_string(&json).unwrap(),
-    )
-    .unwrap();
-
-    let manifest = ox_exec_ray::object_store::read_manifest(tmp.path())
-        .await
-        .unwrap();
-    assert_eq!(manifest.refs.len(), 3);
-    assert_eq!(manifest.refs["output_0"].object_ref_hex, "aaa");
-    assert_eq!(manifest.refs["train"].type_hint, None);
-}
-
 // ─────────────── 34. Dashboard edge cases ────────────────────
 
 #[test]
@@ -2222,7 +2124,9 @@ fn test_call_mode_no_inputs_no_outputs() {
     let script = generate_wrapper(&job).unwrap();
     assert!(script.contains("from pipeline.warmup import init"));
     assert!(script.contains("_result = init()"));
-    assert!(script.contains("object_manifest.json"));
+    // A rule with no output writes nothing and needs no Ray of its own.
+    assert!(!script.contains("object_manifest.json"), "{script}");
+    assert!(!script.contains("import ray"), "{script}");
 }
 
 // ─────────────── 41. Memory string edge cases ────────────────

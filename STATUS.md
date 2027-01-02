@@ -192,6 +192,10 @@ bump and a `CHANGELOG.md` entry:
   variables, merged and interpolated before execution.
 - `clean_outputs` (`always`, `on-failure`, `never`) — output cleanup policy for
   local execution and Ray shell, script and inline `run` tasks.
+- `materialize` (`always`, `auto`, `never`, `final`) on an output descriptor —
+  accepted and recorded; every executor writes the declared file whatever the
+  value, and a value other than `always` is reported as having no effect
+  (#105, #106).
 - `cache_platform` (`exact`, `any`) — per-rule cross-platform cache reuse policy.
 - Any TOML field not in the list above is **experimental** and may be
   removed without a deprecation window.
@@ -451,6 +455,13 @@ Ray's `RayConfig::allow_pending`, `RayConfig::python`, driver log API and
 `RayError::StagingIo` staging diagnostic, and the state queries
 for remote submissions, cancellable jobs and current run membership are
 **unstable** Rust APIs.
+
+The `ox_exec_ray::object_store` module is gone (#105): `ObjectStoreStrategy`,
+`strategy_for_policy`, `RayObjectRef`, `ObjectManifest`, `MANIFEST_FILENAME`
+and `read_manifest` went with it. Nothing ever read an object reference back,
+so a `call` rule's wrapper no longer calls `ray.put()` and writes no
+`object_manifest.json`; it writes each declared file with its codec instead,
+and the driver checks each one.
 
 `Executor::executor_name`, `Executor::uses_resource_budget`,
 `Executor::ended_cancelled` — which tells a cancellation from a fault, so the

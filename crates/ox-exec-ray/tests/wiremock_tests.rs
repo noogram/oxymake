@@ -10,7 +10,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use ox_core::job_graph::JobGraph;
 use ox_core::model::*;
 use ox_core::traits::executor::*;
-use ox_exec_ray::object_store;
 use ox_exec_ray::*;
 
 /// Helper to create a minimal ConcreteJob for testing.
@@ -602,13 +601,15 @@ async fn test_call_mode_prepare_generates_wrapper() {
     assert!(wrapper_path.exists());
 
     let wrapper_content = std::fs::read_to_string(&wrapper_path).unwrap();
-    assert!(wrapper_content.contains("import ray"));
-    assert!(wrapper_content.contains("ray.init()"));
     assert!(wrapper_content.contains("from pipeline.features import compute"));
-    assert!(wrapper_content.contains("ray.put("));
-    assert!(wrapper_content.contains("object_manifest.json"));
-    // Always policy: should write to shared FS.
     assert!(wrapper_content.contains(".to_parquet("));
+    // A wrapper that reads and writes files does not touch the object store.
+    assert!(!wrapper_content.contains("import ray"), "{wrapper_content}");
+    assert!(!wrapper_content.contains("ray.put("), "{wrapper_content}");
+    assert!(
+        !wrapper_content.contains("object_manifest.json"),
+        "{wrapper_content}"
+    );
 }
 
 #[tokio::test]
@@ -701,9 +702,7 @@ async fn test_call_mode_in_memory_outputs() {
             format: None,
         }],
         outputs: vec![ResolvedOutput {
-            reference: OutputRef::InMemory {
-                type_hint: Some("DataFrame".into()),
-            },
+            reference: OutputRef::File("output/result.parquet".into()),
             name: None,
             lifecycle: OutputLifecycle::Temporary,
             materialize: MaterializePolicy::Never,
@@ -733,44 +732,17 @@ async fn test_call_mode_in_memory_outputs() {
     let ctx = test_ctx(&tmp);
     let workspace = executor.prepare_workspace(&job, &ctx).await.unwrap();
 
-    // Verify the wrapper handles InMemory I/O.
+    // An object-store input is read with `ray.get()`; the declared output is
+    // written with its codec, `never` or not.
     let wrapper_content =
         std::fs::read_to_string(workspace.work_dir.join("call_wrapper.py")).unwrap();
     assert!(wrapper_content.contains("ray.get(ray.ObjectRef(bytes.fromhex("));
     assert!(wrapper_content.contains("OXYMAKE_OBJREF_0"));
-    assert!(wrapper_content.contains("ray.put("));
-    // Never policy: no disk write.
-    assert!(!wrapper_content.contains(".to_parquet("));
-}
-
-#[tokio::test]
-async fn test_object_manifest_read() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    // Write a test manifest.
-    let manifest = object_store::ObjectManifest {
-        refs: {
-            let mut m = std::collections::HashMap::new();
-            m.insert(
-                "output_0".into(),
-                object_store::RayObjectRef {
-                    object_ref_hex: "deadbeef".into(),
-                    type_hint: Some("DataFrame".into()),
-                },
-            );
-            m
-        },
-    };
-    let manifest_json = serde_json::to_string(&manifest).unwrap();
-    std::fs::write(
-        tmp.path().join(object_store::MANIFEST_FILENAME),
-        &manifest_json,
-    )
-    .unwrap();
-
-    let read = object_store::read_manifest(tmp.path()).await.unwrap();
-    assert_eq!(read.refs.len(), 1);
-    assert_eq!(read.refs["output_0"].object_ref_hex, "deadbeef");
+    assert!(
+        wrapper_content.contains(".to_parquet("),
+        "{wrapper_content}"
+    );
+    assert!(!wrapper_content.contains("ray.put("), "{wrapper_content}");
 }
 
 /// Test that `submit_dag` generates a native Ray driver script encoding

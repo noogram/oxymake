@@ -158,7 +158,9 @@ variables. The names are intentionally distinct and have no third alias.
 
 `materialize` belongs to an output descriptor, not directly to the rule. Its
 values are `always` (the default), `auto`, `never`, and `final`. Only `always`
-is usable today: see [Materialization Policy](../concepts/materialization.md):
+has an effect: every executor writes and checks a declared output whatever the
+value, and the other three are reported as having no effect, once per rule. See
+[Materialization Policy](../concepts/materialization.md):
 
 <!-- schema2-materialize-example-start -->
 ```toml
