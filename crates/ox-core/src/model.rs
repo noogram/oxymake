@@ -326,18 +326,24 @@ impl fmt::Display for OutputLifecycle {
     }
 }
 
-/// Controls when an output is materialized (written to disk).
+/// What an output asks of the disk.
+///
+/// Every executor writes and checks a declared output whatever the value, so
+/// the other three save no disk write, and the user is told so (#105, #106).
+/// Their documented meaning below is the intent, not the behaviour. The local
+/// scheduler still reads the value: it keeps a copy of a `Never` output in
+/// memory, and of an `Auto` or `Final` one under a memory budget.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterializePolicy {
-    /// Always write to disk and cache (default).
+    /// Write to disk and cache (default).
     #[default]
     Always,
-    /// Materialize only if a non-Call downstream consumer needs the file.
+    /// Intended: write only if a non-`call` downstream consumer needs the file.
     Auto,
-    /// Keep in memory only — lost if the process dies, not cached.
+    /// Intended: keep in memory only, never persisted and not cached.
     Never,
-    /// Materialize only if this output is a DAG leaf (final result).
+    /// Intended: write only if this output is a DAG leaf (final result).
     Final,
 }
 

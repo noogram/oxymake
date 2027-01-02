@@ -434,11 +434,16 @@ lang = "python"
 resources = { cpu = 4, mem_gb = 8 }
 ```
 
-The wrapper also puts the result in the object store, but nothing hands the
-reference to the next rule. Keep `materialize = "always"`, the default. With
-`auto`, `never` or `final` the file is not written: a rule that reads it fails
-with `FileNotFoundError`, and if no rule reads it the job is reported as
-completed without its output ([#105](https://github.com/noogram/oxymake/issues/105)).
+The wrapper writes each declared output to the shared filesystem with its
+codec, whatever the output's `materialize` says, and the driver then checks it.
+Nothing else hands a value to the next rule: a value other than `always` saves
+no disk write, and each is reported as saving no disk write
+([#105](https://github.com/noogram/oxymake/issues/105),
+[#106](https://github.com/noogram/oxymake/issues/106)). Up to 0.11.0 such an
+output was put in Ray's object store and never written, while no code read the
+reference back; the rule that read it failed with `FileNotFoundError`. The
+wrapper no longer calls `ray.put()` and writes no `object_manifest.json`.
+Passing a value through Ray's object store is not implemented.
 
 
 ## The executor interface (ADR-008)
@@ -645,11 +650,19 @@ shares, so the tool itself must be on the worker's `PATH`:
 | `resources` | Mapped to `num_cpus`, `num_gpus`, `memory` and custom resources (see Resource Mapping). |
 | `env` | Passed to the command, and to a container with `--env NAME`. |
 
-A `call` rule's wrapper imports `ray`. Outside a declared environment it runs
-under the interpreter `--ray-python` names, which is the one that has Ray.
-*Inside* a declared environment it runs under that environment's `python3`, so
-the environment must have `ray` installed as well; without it the task fails
-with `ModuleNotFoundError: No module named 'ray'`.
+A `call` rule's wrapper reads its inputs and writes its outputs with their
+codecs, and imports `ray` only for an object-store input, which no workflow
+file produces. Outside a declared environment it runs under the interpreter
+`--ray-python` names; *inside* one it runs under that environment's `python3`,
+which therefore needs the codec's packages, but not `ray`. It does not connect
+to Ray either: a function that uses Ray itself calls `ray.init()` first. Up to
+0.11.0 the wrapper had called it before importing the function's module.
+
+The wrapper is written beside the driver, under `.oxymake/runs/<run>/`, and
+Python puts a script's own directory on `sys.path`, not the working directory.
+A module that sits beside the Oxymakefile is therefore not importable on Ray
+unless the rule says where it is, for example `env = { PYTHONPATH = "." }`. A
+local run writes the wrapper into the project itself and needs nothing.
 
 A Docker rule's container carries a name of its own, and the driver removes a
 container a previous attempt left behind before it starts the next one. It
@@ -677,8 +690,10 @@ Unchanged preexisting outputs are kept and named in the failure diagnostic
 a content rewrite that restores every identity field. `clean_outputs =
 "never"` preserves all final files. With `never`, successful files are verified
 and left in place without staging. Per-task records report finalization errors
-as failures even when the command exited zero. Call-mode files that the wrapper writes also participate; an
-output whose `materialize` is not `always` is neither written nor checked
+as failures even when the command exited zero. A `call` rule's declared files
+participate like any other, for each of the four `materialize` values: the
+wrapper writes each one, and a job whose declared output is missing at the end
+fails with `OutputMissing`
 ([#105](https://github.com/noogram/oxymake/issues/105)).
 
 This is post-execution finalization: a hard kill, preempted worker node or
@@ -701,7 +716,7 @@ ox status                 # OxyMake's view (aggregated)
 - [Executors](./executors.md) -- all available executors and configuration
 - [Execution Modes](./execution-modes.md) -- shell, run, script, call
 - [The Three Graphs](./three-graphs.md) -- RuleGraph, JobGraph, ExecGraph
-- [Materialization Policy](./materialization.md) -- controlling disk I/O
+- [Materialization Policy](./materialization.md) -- the `materialize` value and its reach
 - [Content-Addressable Cache](./cache.md) -- how cache keys work
 
 ## Run labels

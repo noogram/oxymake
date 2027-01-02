@@ -564,24 +564,18 @@ fn write_task_submission(
     let env_json = serde_json::to_string(&job.env).expect("environment variables serialize");
     let env_arg = format!("json.loads(\"{}\")", python_string_escape(&env_json));
 
-    // Resolve staging pairs with the same path function as local. Call-mode
-    // files participate only when its wrapper actually materializes them.
+    // Resolve staging pairs with the same path function as local. A `call`
+    // rule's files participate like any other: its wrapper writes each
+    // declared file whatever the output's `materialize` says, so each is
+    // staged, checked and finalized here (#105).
     let outputs: Vec<_> = job
         .outputs
         .iter()
-        .filter_map(|output| {
-            if matches!(job.execution, ExecutionBlock::Call { .. })
-                && !crate::object_store::strategy_for_policy(output.materialize, false)
-                    .write_to_shared_fs
-            {
-                return None;
+        .filter_map(|output| match &output.reference {
+            ox_core::model::OutputRef::File(path) => {
+                Some((path.clone(), ox_core::atomic_output::temp_path(path)))
             }
-            match &output.reference {
-                ox_core::model::OutputRef::File(path) => {
-                    Some((path.clone(), ox_core::atomic_output::temp_path(path)))
-                }
-                _ => None,
-            }
+            _ => None,
         })
         .collect();
     let output_json = serde_json::to_string(&outputs).expect("output paths serialize");
@@ -601,8 +595,10 @@ fn write_task_submission(
             std::fs::create_dir_all(staging_dir).map_err(RayError::Io)?;
             std::fs::write(&wrapper_file, wrapper).map_err(RayError::Io)?;
             // `--ray-python` names the interpreter that has Ray. Inside a
-            // declared environment the interpreter is the environment's, and
-            // the wrapper imports `ray`: the environment must have it too.
+            // declared environment the interpreter is the environment's. The
+            // wrapper imports `ray` only to read an object-store input, which
+            // no workflow file produces, so the environment does not have to
+            // hold `ray` for a `call` rule that reads and writes files.
             let interpreter = if job.environment.is_some() {
                 "python3"
             } else {
@@ -815,6 +811,39 @@ mod tests {
             platform_scope: Default::default(),
             reproducibility: ReproducibilityClass::default(),
         }
+    }
+
+    /// A `call` job reading and writing files, for the materialization tests.
+    fn call_job_with(
+        id: &str,
+        function: &str,
+        inputs: Vec<&str>,
+        outputs: Vec<(&str, MaterializePolicy)>,
+    ) -> ConcreteJob {
+        let inputs = inputs
+            .into_iter()
+            .map(|path| ResolvedInput {
+                reference: OutputRef::File(path.into()),
+                name: None,
+                format: None,
+            })
+            .collect();
+        let outputs = outputs
+            .into_iter()
+            .map(|(path, materialize)| ResolvedOutput {
+                reference: OutputRef::File(path.into()),
+                name: None,
+                lifecycle: OutputLifecycle::Permanent,
+                materialize,
+                format: None,
+            })
+            .collect();
+        let mut job = shell_job(id, "", inputs, outputs);
+        job.execution = ExecutionBlock::Call {
+            function: function.to_string(),
+            lang: "python".into(),
+        };
+        job
     }
 
     fn ctx() -> ExecContext {
@@ -1433,8 +1462,11 @@ def get(ref):
         output.status.code().unwrap_or(-1)
     }
 
+    /// Every declared file of a `call` rule is written, checked and finalized,
+    /// for each of the four `materialize` values. Up to 0.11.0 only `always`
+    /// was, and the other three left the job green without its output (#105).
     #[test]
-    fn ray_call_finalizes_only_materialized_files() {
+    fn ray_call_finalizes_every_declared_file() {
         for materialize in [
             MaterializePolicy::Always,
             MaterializePolicy::Auto,
@@ -1469,28 +1501,136 @@ def get(ref):
                 let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
                 assert_eq!(
                     run_with_stub(dir.path(), source, None),
-                    if fail { 1 } else { 0 }
+                    if fail { 1 } else { 0 },
+                    "{materialize}"
                 );
-                let writes_file = materialize == MaterializePolicy::Always;
-                // Files outside the declared materialization contract remain
-                // owned by the user function; no object-store behavior changes.
-                assert_eq!(
-                    dir.path().join("out.json").exists(),
-                    if fail { !writes_file } else { writes_file }
+                // A failed attempt leaves neither the partial output nor the
+                // scratch path behind, as it does for a shell rule.
+                assert_eq!(dir.path().join("out.json").exists(), !fail, "{materialize}");
+                assert!(
+                    !dir.path().join("out.json.oxytmp").exists(),
+                    "{materialize}"
                 );
-                assert_eq!(
-                    dir.path().join("out.json.oxytmp").exists(),
-                    fail && !writes_file
-                );
-                if !fail && writes_file {
+                if !fail {
                     let value: serde_json::Value = serde_json::from_str(
                         &std::fs::read_to_string(dir.path().join("out.json")).unwrap(),
                     )
                     .unwrap();
-                    assert_eq!(value["answer"], 42);
+                    assert_eq!(value["answer"], 42, "{materialize}");
                 }
             }
         }
+    }
+
+    /// The two rules of #105: `one` writes the value, `two` reads it from the
+    /// file and writes its own. Both files exist and the value arrives, with
+    /// the policy on either rule, for each of the four values.
+    #[test]
+    fn ray_call_passes_a_value_through_the_file_for_every_policy() {
+        for materialize in [
+            MaterializePolicy::Always,
+            MaterializePolicy::Auto,
+            MaterializePolicy::Never,
+            MaterializePolicy::Final,
+        ] {
+            for on_last in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    dir.path().join("m.py"),
+                    r#"def one():
+    return {'answer': 42}
+
+
+def two(mid):
+    return {'doubled': mid['answer'] * 2}
+"#,
+                )
+                .unwrap();
+                let graph = JobGraph::build(vec![
+                    call_job_with(
+                        "one",
+                        "m:one",
+                        vec![],
+                        vec![(
+                            "mid.json",
+                            if on_last {
+                                MaterializePolicy::Always
+                            } else {
+                                materialize
+                            },
+                        )],
+                    ),
+                    call_job_with(
+                        "two",
+                        "m:two",
+                        vec!["mid.json"],
+                        vec![(
+                            "final.json",
+                            if on_last {
+                                materialize
+                            } else {
+                                MaterializePolicy::Always
+                            },
+                        )],
+                    ),
+                ])
+                .unwrap();
+                let ctx = ExecContext {
+                    project_dir: dir.path().into(),
+                    ..ctx()
+                };
+                let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
+                assert_eq!(run_with_stub(dir.path(), source, None), 0, "{materialize}");
+                let read = |name: &str| -> serde_json::Value {
+                    serde_json::from_str(
+                        &std::fs::read_to_string(dir.path().join(name)).unwrap_or_else(|e| {
+                            panic!("{materialize} on_last={on_last}: {name}: {e}")
+                        }),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(read("mid.json")["answer"], 42, "{materialize}");
+                assert_eq!(read("final.json")["doubled"], 84, "{materialize}");
+            }
+        }
+    }
+
+    /// A wrapper that does not write its declared file fails the job, with
+    /// `never` as with `always`: a job is not recorded as completed without
+    /// the output it declared (#105).
+    #[test]
+    fn ray_call_fails_when_the_wrapper_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("m.py"),
+            r#"def one():
+    return {}
+"#,
+        )
+        .unwrap();
+        let graph = JobGraph::build(vec![call_job_with(
+            "one",
+            "m:one",
+            vec![],
+            vec![("mid.json", MaterializePolicy::Never)],
+        )])
+        .unwrap();
+        let ctx = ExecContext {
+            project_dir: dir.path().into(),
+            ..ctx()
+        };
+        let source = generate_driver(&graph, &ctx, dir.path(), &no_skip()).unwrap();
+        // The driver wrote the wrapper beside itself; replace it with one that
+        // produces nothing, which is what a user function silently could.
+        std::fs::write(dir.path().join("one.call_wrapper.py"), "pass\n").unwrap();
+        assert_eq!(run_with_stub(dir.path(), source, None), 1);
+        assert!(!dir.path().join("mid.json").exists());
+        let records = crate::task_record::read_all(&dir.path().join(crate::task_record::TASKS_DIR));
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, crate::task_record::TaskStatus::Failed);
+        let said = records[0].error.clone().unwrap_or_default();
+        assert!(said.contains("OutputMissing"), "{said}");
+        assert!(said.contains("mid.json"), "{said}");
     }
 
     #[test]

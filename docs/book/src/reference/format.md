@@ -157,8 +157,10 @@ waits 1 s each time. Ray starts the next attempt at once. The `attempts` of
 variables. The names are intentionally distinct and have no third alias.
 
 `materialize` belongs to an output descriptor, not directly to the rule. Its
-values are `always` (the default), `auto`, `never`, and `final`. Only `always`
-is usable today: see [Materialization Policy](../concepts/materialization.md):
+values are `always` (the default), `auto`, `never`, and `final`. Every
+executor writes and checks a declared output whatever the value, and the other
+three are reported as saving no disk write, once per rule. See
+[Materialization Policy](../concepts/materialization.md):
 
 <!-- schema2-materialize-example-start -->
 ```toml

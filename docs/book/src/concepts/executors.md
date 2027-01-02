@@ -128,9 +128,12 @@ Jobs API and array paths do not reserve memory.
 
 ### Data between rules
 
-Rules exchange files on the shared filesystem. Keep `materialize = "always"`,
-the default: with another value the output is not written on Ray, and the rule
-that reads it fails ([#105](https://github.com/noogram/oxymake/issues/105)).
+Rules exchange files on the shared filesystem: a declared output is written
+there and checked, whatever its `materialize` says. Nothing else carries a
+value from one rule to the next, so a value other than `always` saves no disk
+write and is reported as saving no disk write
+([#105](https://github.com/noogram/oxymake/issues/105),
+[#106](https://github.com/noogram/oxymake/issues/106)).
 
 ### Execution Modes
 
@@ -160,5 +163,5 @@ refuses such a rule, and one run cannot use two remote backends.
 ## Next Steps
 
 - [Execution Modes](./execution-modes.md) -- the four ways rules execute
-- [Materialization Policy](./materialization.md) -- controlling disk I/O
+- [Materialization Policy](./materialization.md) -- the `materialize` value and its reach
 - [Configuration](../reference/configuration.md) -- project settings

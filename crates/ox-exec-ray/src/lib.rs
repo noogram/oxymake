@@ -20,11 +20,14 @@
 //! - Health check via `GET /api/version`
 //! - Adaptive polling with backoff
 //!
-//! ### Phase 2 (Object Store & Call Mode)
-//! - `MaterializePolicy` mapping to Ray object store
-//! - `OutputRef::InMemory` support via `ray.put()`/`ray.get()`
-//! - Call-mode execution with Arrow IPC through object store
-//! - Object reference manifest for cross-job data passing
+//! ### Phase 2 (Call Mode)
+//! - Call-mode execution: a generated Python wrapper reads each input with its
+//!   codec and writes each declared output with its codec. Every declared file
+//!   is written and then checked, whatever the output's `materialize` says: no
+//!   executor keeps a declared file off the disk, and nothing carries a value
+//!   from one rule to the next except that file (#105, #106).
+//! - `OutputRef::InMemory` inputs are read with `ray.get()`. No workflow file
+//!   produces one; an in-memory *output* is refused rather than dropped.
 //!
 //! ### Phase 3 (Advanced)
 //! - **Runtime environments**: Conda, pip/uv, Docker → Ray `runtime_env`
@@ -42,7 +45,6 @@ pub mod error;
 pub mod executor;
 mod feasibility;
 pub mod job_array;
-pub mod object_store;
 pub mod placement_group;
 pub mod ray_client;
 pub mod resource_mapper;

@@ -132,3 +132,57 @@ shell = "if [ -e attempted ]; then echo second > {output}; else touch attempted;
         "second"
     );
 }
+
+/// The two rules of #105 with `materialize = "never"`: on a real cluster the
+/// declared file is written, the value reaches the second rule through it, and
+/// both files exist at the end. Up to 0.11.0 `two` failed with
+/// `FileNotFoundError`.
+///
+/// `PYTHONPATH` names the project because the wrapper is written beside the
+/// driver, under `.oxymake/runs/`, so the module next to the Oxymakefile is
+/// not on the worker's `sys.path` on its own.
+#[test]
+#[ignore = "needs a live Ray; run by the `ray` workflow"]
+fn a_never_output_of_a_call_rule_reaches_the_next_rule() {
+    let dir = project(
+        "never-call",
+        r#"ox_version = "0.1"
+[rule.one]
+output = [{ path = "mid.json", materialize = "never" }]
+env = { PYTHONPATH = "." }
+call = "m:one"
+lang = "python"
+
+[rule.two]
+input = ["mid.json"]
+output = ["final.json"]
+env = { PYTHONPATH = "." }
+call = "m:two"
+lang = "python"
+"#,
+    );
+    std::fs::write(
+        dir.join("m.py"),
+        r#"def one():
+    return {'answer': 42}
+
+
+def two(mid):
+    return {'doubled': mid['answer'] * 2}
+"#,
+    )
+    .unwrap();
+
+    let output = ox_run(&dir, &["final.json"]);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    };
+    assert_eq!(read("mid.json")["answer"], 42);
+    assert_eq!(read("final.json")["doubled"], 84);
+}

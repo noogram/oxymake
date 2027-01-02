@@ -704,6 +704,12 @@ fn parse_workflow_inner(
     } else {
         Vec::new()
     };
+    // The same for every schema: the value is read, and the file is written all the same.
+    let mut warnings = warnings;
+    for warning in materialize_saves_no_write(&rules, file_path) {
+        tracing::warn!("{warning}");
+        warnings.push(warning);
+    }
     let mut workflow = Workflow {
         warnings,
         ox_version: raw.ox_version,
@@ -1372,6 +1378,50 @@ fn parse_rule(
         reproducibility,
         source_line: raw.source_line,
     })
+}
+
+// ---------------------------------------------------------------------------
+// A `materialize` that saves no disk write (#106)
+// ---------------------------------------------------------------------------
+
+/// One warning per rule that declares an output with a `materialize` other
+/// than `always`.
+///
+/// No executor keeps a declared file off the disk: a `call` rule's wrapper
+/// writes each output with its codec, and a `shell`, `run` or `script` rule
+/// writes its own files. `auto`, `never` and `final` therefore save no disk
+/// write and lose no result. The value is not inert for all that: the local
+/// scheduler keeps a `never` output in memory beside its file, and the other
+/// two under `--memory-budget`, so the warning speaks of the disk only.
+/// It is said once per rule, whatever the schema and whatever executor the
+/// run will use, because it is a property of the file (#105, #106).
+fn materialize_saves_no_write(rules: &[Rule], file_path: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for rule in rules {
+        let named: Vec<String> = rule
+            .outputs
+            .iter()
+            .filter(|output| output.materialize != MaterializePolicy::Always)
+            .map(|output| {
+                format!(
+                    "`materialize = \"{}\"` on output `{}`",
+                    output.materialize, output.pattern
+                )
+            })
+            .collect();
+        let Some(last) = named.len().checked_sub(1) else {
+            continue;
+        };
+        warnings.push(format!(
+            "{}: rule `{}`: {} {} no disk write; the output{} written to disk on every executor",
+            file_path.display(),
+            rule.name,
+            named.join(", "),
+            if last == 0 { "saves" } else { "save" },
+            if last == 0 { " is" } else { "s are" },
+        ));
+    }
+    warnings
 }
 
 // ---------------------------------------------------------------------------
@@ -5344,6 +5394,107 @@ shell = "echo"
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod materialize_tests {
+    use std::path::Path;
+
+    use super::parse_workflow;
+
+    /// Schema 2 demands a minimum binary; schema 1 accepts the file as is.
+    fn header(version: &str) -> String {
+        match version {
+            "1" => "format_version = \"1\"\n".to_owned(),
+            other => format!("format_version = \"{other}\"\nox_version = \">=0.7.0\"\n"),
+        }
+    }
+
+    /// The warning of #106, for both schemas and every value but `always`.
+    #[test]
+    fn a_materialize_other_than_always_is_named_once_per_rule() {
+        for version in ["1", "2"] {
+            for value in ["auto", "never", "final"] {
+                let body = format!(
+                    "{}[rule.one]\n\
+                     output = [{{ path = \"mid.json\", materialize = \"{value}\" }}]\n\
+                     call = \"m:one\"\n\
+                     lang = \"python\"\n",
+                    header(version)
+                );
+                let wf = parse_workflow(&body, Path::new("Oxymakefile.toml")).unwrap();
+                let said: Vec<&String> = wf
+                    .warnings
+                    .iter()
+                    .filter(|w| w.contains("materialize"))
+                    .collect();
+                assert_eq!(said.len(), 1, "{version} {value}: {:?}", wf.warnings);
+                assert!(
+                    said[0].starts_with("Oxymakefile.toml: rule `one`:"),
+                    "{said:?}"
+                );
+                assert!(
+                    said[0].contains(&format!("`materialize = \"{value}\"` on output `mid.json`")),
+                    "{said:?}"
+                );
+                assert!(said[0].contains("saves no disk write"), "{said:?}");
+                assert!(
+                    said[0].contains("written to disk on every executor"),
+                    "{said:?}"
+                );
+            }
+        }
+    }
+
+    /// Written out, `always` gets none, and so does an output with no value.
+    #[test]
+    fn materialize_always_is_not_warned_about() {
+        for output in [
+            "{ path = \"mid.json\", materialize = \"always\" }",
+            "\"mid.json\"",
+        ] {
+            let body = format!(
+                "{}[rule.one]\noutput = [{output}]\nshell = \"touch mid.json\"\n",
+                header("2")
+            );
+            let wf = parse_workflow(&body, Path::new("Oxymakefile.toml")).unwrap();
+            assert!(
+                !wf.warnings.iter().any(|w| w.contains("materialize")),
+                "{output}: {:?}",
+                wf.warnings
+            );
+        }
+    }
+
+    /// Several outputs of one rule are named on one line, each with its value.
+    #[test]
+    fn several_outputs_of_one_rule_share_one_warning() {
+        let body = "format_version = \"2\"\n\
+                    ox_version = \">=0.7.0\"\n\
+                    [rule.one]\n\
+                    output = [\n\
+                    { path = \"a.json\", materialize = \"never\" },\n\
+                    { path = \"b.json\", materialize = \"auto\" },\n\
+                    ]\n\
+                    shell = \"touch a.json b.json\"\n";
+        let wf = parse_workflow(body, Path::new("Oxymakefile.toml")).unwrap();
+        let said: Vec<&String> = wf
+            .warnings
+            .iter()
+            .filter(|w| w.contains("materialize"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", wf.warnings);
+        assert!(
+            said[0].contains("`materialize = \"never\"` on output `a.json`"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("`materialize = \"auto\"` on output `b.json`"),
+            "{said:?}"
+        );
+        assert!(said[0].contains("save no disk write"), "{said:?}");
+        assert!(said[0].contains("the outputs are written"), "{said:?}");
     }
 }
 
