@@ -16,6 +16,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A changed Nix flake invalidates the cache.** The key of a rule with
+  `environment = { nix = "…" }` held the reference as written and, when the
+  reference happened to be the path of a readable file, that file's bytes. It
+  never held `flake.lock`, so `nix flake update` left the rule reported as up
+  to date; and with an attribute — `nix = "flake.nix#devShell"`, the form the
+  documentation shows — it held neither `flake.nix` nor `flake.lock`, so
+  editing the flake invalidated nothing. The reference is now read as the
+  flake reference it is: the `#attribute` and the `?query` are stripped, apart
+  from `dir=`, a `path:` or `git+file:` prefix is accepted, a directory is
+  searched for `flake.nix` and then its parents up to the one that holds
+  `.git`, and the bytes of the flake and of the `flake.lock` beside it enter
+  the key. A reference that is not a local
+  path (`github:…`, `nixpkgs#hello`) still hashes its text alone, and a file
+  that is not a flake still keeps its content in the key. No process is
+  started and nothing is fetched to compute a key, so a file the flake
+  `import`s is not read — declare it as an input of the rule when it must
+  invalidate outputs. **The keys of Nix rules change once with this release**;
+  the keys of every other rule are unchanged (#112)
+- **On Ray, the DAG driver creates the parent directory of every declared
+  output on the worker.** A rule whose output was in a directory that did not
+  exist yet failed — `No such file or directory` for a `shell` rule,
+  `FileNotFoundError` in the wrapper for a `call` rule — where the local executor creates it in
+  `prepare_workspace`. The driver now creates it before the command and on
+  each attempt; a directory it cannot create fails the job, is recorded like
+  any other failure, and the error names the directory
+  (`OutputDirectoryFailed`). The SLURM executor already did this in its job
+  script (#118)
+- **On Ray, a `call` rule imports a module that sits beside the Oxymakefile.**
+  The wrapper is written under `.oxymake/runs/<run>/` and Python puts the
+  directory of the script it runs first on `sys.path`, so a module beside the
+  workflow was not importable and the job failed with `ModuleNotFoundError`;
+  the workaround was `env = { PYTHONPATH = "." }`. The wrapper now puts its
+  working directory, which is the project, first on `sys.path` before any
+  import it makes — the precedence a local run has, where the wrapper lives in
+  the project. `PYTHONPATH` keeps its place behind it, so a rule that sets
+  `PYTHONPATH = "."` today keeps working, and a module of the same name named
+  by `PYTHONPATH` no longer wins over the project's (#119)
 - **On Ray, every declared output of a `call` rule is written and checked,
   whatever `materialize` says.** With `auto`, `never` or `final` the wrapper
   put the result in Ray's object store and wrote no file, and no code ever read

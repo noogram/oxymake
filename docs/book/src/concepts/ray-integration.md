@@ -660,9 +660,15 @@ to Ray either: a function that uses Ray itself calls `ray.init()` first. Up to
 
 The wrapper is written beside the driver, under `.oxymake/runs/<run>/`, and
 Python puts a script's own directory on `sys.path`, not the working directory.
-A module that sits beside the Oxymakefile is therefore not importable on Ray
-unless the rule says where it is, for example `env = { PYTHONPATH = "." }`. A
-local run writes the wrapper into the project itself and needs nothing.
+The wrapper therefore puts its working directory — the project — first on
+`sys.path` before any import it makes, which is the precedence a local run
+has, where the wrapper lives in the project itself. A module beside the
+Oxymakefile is importable with no `PYTHONPATH`; `PYTHONPATH` keeps its place
+behind the project, so a rule that sets `PYTHONPATH = "."` keeps working and a
+module of the same name it names does not win over the project's. Up to 0.11.0
+the project was not on the path at all and such a rule failed with
+`ModuleNotFoundError`
+([#119](https://github.com/noogram/oxymake/issues/119)).
 
 A Docker rule's container carries a name of its own, and the driver removes a
 container a previous attempt left behind before it starts the next one. It
@@ -674,8 +680,14 @@ a user the image does not know it would be `/`, which nothing can write to.
 ### Output finalization
 
 Shell, script and inline `run` tasks write directly to their declared final
-paths. Before execution, Ray clears `.oxytmp` staging files for every cleanup
-policy and removes existing declared outputs when `clean_outputs = "always"`
+paths. Before execution, the driver creates the parent directory of every
+declared output on the worker, as the local executor does in
+`prepare_workspace`, and on each attempt. A directory it cannot create fails
+the task with `OutputDirectoryFailed: <directory>`, recorded like any other
+failure; up to 0.11.0 nothing created it and the command itself failed
+([#118](https://github.com/noogram/oxymake/issues/118)). The SLURM executor
+creates them in its job script. Ray then clears `.oxytmp` staging files for
+every cleanup policy and removes existing declared outputs when `clean_outputs = "always"`
 (the default), matching local execution. With `on-failure` or `never`, existing
 outputs remain available to the command. After a zero exit, Ray verifies every
 declared file exists, stages all files to sibling `.oxytmp` paths, then renames

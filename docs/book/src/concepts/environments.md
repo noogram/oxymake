@@ -246,10 +246,15 @@ specification changes:
 - **Docker**: never pulled by OxyMake — `docker run` uses the image the host
   has, and pulls it itself only when it has none
 - **Nix**: `nix develop` is called for every job and reuses its own store. The
-  cache key does not follow the flake: a changed `flake.lock` recomputes
-  nothing, nor does a changed `flake.nix` when the reference carries an
-  attribute, as in `flake.nix#devShell` ([#112](https://github.com/noogram/oxymake/issues/112)). Recompute with
-  `ox invalidate --rule <name>`
+  cache key follows the flake the reference designates: its `flake.nix` and
+  the `flake.lock` beside it, so `nix flake update` or an edited flake
+  recomputes the rule. The `#attribute` and the `?query` are not part of the
+  path, except `dir=`; a `path:` or `git+file:` prefix is accepted, and a directory with no `flake.nix` is
+  searched upwards as Nix searches it, up to the one that holds `.git`. A
+  reference that is not a local path (`github:…`, `nixpkgs#hello`) hashes its
+  text alone. A file the flake `import`s is **not** read: declare it as an
+  input of the rule when it must invalidate outputs
+  ([#112](https://github.com/noogram/oxymake/issues/112))
 
 This means the first run may be slow (environment setup), but subsequent
 runs reuse the prepared environment instantly. What OxyMake itself keeps is

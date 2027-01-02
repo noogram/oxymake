@@ -333,6 +333,17 @@ def _run_measured(job_id, args, work_dir, env_vars, outputs, clean_outputs,
               'hostname': socket.gethostname()}
     expired = []
     try:
+        # The local executor creates the parent directory of every declared
+        # output before it runs the command; the worker has to do the same,
+        # on every attempt, or a rule whose output sits in a directory that
+        # does not exist yet fails (#118).
+        for path, _ in outputs:
+            directory = os.path.dirname(path)
+            if directory:
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                except OSError as e:
+                    raise RuntimeError(f'OutputDirectoryFailed: {directory}: {e}') from e
         if prepare:
             _prepare(prepare[0], prepare[1], work_dir, env)
         # A container the previous attempt left behind would take the name.
@@ -1460,6 +1471,173 @@ def get(ref):
         }
         let output = command.output().unwrap();
         output.status.code().unwrap_or(-1)
+    }
+
+    /// The staging directory a real run uses: under the project, not the
+    /// project itself, so the wrapper of a `call` rule does not sit beside
+    /// the module it imports (#119).
+    fn staging_under(project: &std::path::Path) -> PathBuf {
+        let staging = project.join(".oxymake/runs/test-run");
+        std::fs::create_dir_all(&staging).unwrap();
+        staging
+    }
+
+    fn file_output(path: &str) -> ResolvedOutput {
+        ResolvedOutput {
+            reference: OutputRef::File(path.into()),
+            name: None,
+            lifecycle: OutputLifecycle::Permanent,
+            materialize: MaterializePolicy::Always,
+            format: None,
+        }
+    }
+
+    /// Run one job's driver with the `ray` stand-in, staging kept apart from
+    /// the project, and return the exit code.
+    fn run_one(project: &std::path::Path, job: ConcreteJob) -> i32 {
+        let staging = staging_under(project);
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let ctx = ExecContext {
+            project_dir: project.into(),
+            ..ctx()
+        };
+        let script = generate_driver(&graph, &ctx, &staging, &no_skip()).unwrap();
+        run_with_stub(&staging, script, None)
+    }
+
+    /// Regression (#118): a declared output in a directory that does not
+    /// exist failed the job, where the local executor creates it in
+    /// `prepare_workspace`. A `shell` and a `call` rule, two directories deep.
+    #[test]
+    fn ray_creates_the_directory_of_every_declared_output() {
+        for call in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("recipe.py"),
+                "def produce():\n    return {'answer': 42}\n",
+            )
+            .unwrap();
+            let job = if call {
+                let mut job = call_job_with(
+                    "deep",
+                    "recipe:produce",
+                    vec![],
+                    vec![("out/two/deep.json", MaterializePolicy::Always)],
+                );
+                // This case is about the directory, not about the path the
+                // wrapper builds for itself (#119): name the project so the
+                // import works whatever that path is.
+                job.env
+                    .insert("PYTHONPATH".to_string(), dir.path().display().to_string());
+                job
+            } else {
+                shell_job(
+                    "deep",
+                    "echo 1 > out/two/deep.json",
+                    vec![],
+                    vec![file_output("out/two/deep.json")],
+                )
+            };
+            assert_eq!(run_one(dir.path(), job), 0, "call={call}");
+            assert!(
+                dir.path().join("out/two/deep.json").is_file(),
+                "call={call}"
+            );
+        }
+    }
+
+    /// Each attempt creates the directory again: the first one removes it.
+    #[test]
+    fn every_attempt_creates_the_directory_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = shell_job(
+            "flaky-dir",
+            "if [ -e attempted ]; then echo second > out/deep.txt; \
+             else touch attempted; rmdir out; exit 1; fi",
+            vec![],
+            vec![file_output("out/deep.txt")],
+        );
+        job.error_strategy = ErrorStrategy::Retry {
+            count: 2,
+            backoff: Backoff::Constant,
+        };
+        assert_eq!(run_one(dir.path(), job), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/deep.txt")).unwrap(),
+            "second\n"
+        );
+    }
+
+    /// A directory that cannot be created fails the job, is recorded like any
+    /// other failure, and the message names the directory.
+    #[test]
+    fn a_directory_that_cannot_be_created_fails_the_job_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the directory must go.
+        std::fs::write(dir.path().join("out"), "not a directory").unwrap();
+        let staging = staging_under(dir.path());
+        let job = shell_job(
+            "blocked",
+            "echo 1 > out/deep.txt",
+            vec![],
+            vec![file_output("out/deep.txt")],
+        );
+        let graph = JobGraph::build(vec![job]).unwrap();
+        let ctx = ExecContext {
+            project_dir: dir.path().into(),
+            ..ctx()
+        };
+        let script = generate_driver(&graph, &ctx, &staging, &no_skip()).unwrap();
+        assert_eq!(run_with_stub(&staging, script, None), 1);
+
+        let tasks = staging.join(crate::task_record::TASKS_DIR);
+        let record = crate::task_record::read(&tasks, "blocked").expect("a recorded failure");
+        assert_eq!(record.status, crate::task_record::TaskStatus::Failed);
+        let error = record.error.as_deref().unwrap_or_default();
+        assert!(error.contains("OutputDirectoryFailed"), "{record:?}");
+        assert!(
+            error.contains(&dir.path().join("out").display().to_string()),
+            "{record:?}"
+        );
+    }
+
+    /// Regression (#119): on Ray the wrapper is written under
+    /// `.oxymake/runs/`, so a module beside the Oxymakefile was not on
+    /// `sys.path`. It must be found with no `PYTHONPATH`, and the project
+    /// must win over a module of the same name that `PYTHONPATH` names.
+    #[test]
+    fn a_call_rule_imports_the_module_beside_the_workflow() {
+        for decoy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("m.py"),
+                "def produce():\n    return {'answer': 42}\n",
+            )
+            .unwrap();
+            let mut job = call_job_with(
+                "one",
+                "m:produce",
+                vec![],
+                vec![("out.json", MaterializePolicy::Always)],
+            );
+            if decoy {
+                let other = dir.path().join("elsewhere");
+                std::fs::create_dir_all(&other).unwrap();
+                std::fs::write(
+                    other.join("m.py"),
+                    "def produce():\n    return {'answer': 7}\n",
+                )
+                .unwrap();
+                job.env
+                    .insert("PYTHONPATH".to_string(), other.display().to_string());
+            }
+            assert_eq!(run_one(dir.path(), job), 0, "decoy={decoy}");
+            let value: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("out.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["answer"], 42, "decoy={decoy}");
+        }
     }
 
     /// Every declared file of a `call` rule is written, checked and finalized,
