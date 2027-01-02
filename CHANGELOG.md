@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `when` condition that can never match is refused.** A list `"@name"` the
+  configuration does not hold, an element of `values` that is not a string, a
+  `field` that is no wildcard of the rule, and a `pattern` that does not
+  compile were all read as `false` — as `true` under `not_in` and `not_eq`.
+  The rule then produced no job, or applied to every job, and nothing was
+  said: `ox lint` called the file valid and `ox plan` reported that no rule
+  produced the target. Every command that loads a workflow now checks the four
+  at every depth of `and`, `or` and `not`, before any evaluation, against the
+  configuration it will really resolve the rules with — the `[config]` of the
+  file and of its includes, the `set` of the `--profile`, then `--set`. A list
+  `--set name=a,b` provides is not a mistake; `--set name=a` defines a scalar,
+  which `"@name"` does not read. `ox lint` also accepts a list that a profile
+  of the file sets. The commands that take neither `--set` nor `--profile`,
+  such as `ox explain`, `ox query`, `ox dag` and `ox cancel`, may be reading
+  the file of a run that had them: for them a missing list is a warning, and
+  the MCP tools `ox_plan` and `ox_explain` return it in a new `warnings`
+  field. `field` is judged against the wildcards of
+  the rule's output patterns, `{config.X}` substituted, and the names of its
+  `wildcard_constraints`; a rule with no output is never chosen as a producer,
+  so its condition is not judged. Under `format_version = "2"` each refuses
+  the file, naming the file, the rule, the key and the value, and exits like
+  the other errors of that kind. **If a schema 2 file of yours is now
+  refused**, the condition never did what it reads as: declare the missing
+  `[config]` list, or pass it with `--set name=a,b`; quote the elements of
+  `values`; spell `field` like a wildcard of an `output` of the rule; or
+  repair the regular expression. Under schema 1, which keeps accepting the
+  files it accepts, each is a warning on stderr, printed once, and the
+  evaluation is unchanged; a rule written in a schema 1 included file keeps
+  that answer even under a schema 2 root
+  ([#107](https://github.com/noogram/oxymake/issues/107)).
+- **Schema 1 names the rule keys it ignores.** A file without
+  `format_version = "2"` read `outputs` and `command` as unknown and dropped
+  them in silence: `ox lint` called the file valid and `ox run` did nothing
+  and exited 0. Each rule, and the root table, whose keys the reader does not
+  know now gets one warning on stderr naming them, with the closest accepted
+  name when one is close enough — `outputs` proposes `output`, `command`
+  proposes nothing. The keys are the ones schema 2 already enforces, so the
+  two schemas cannot drift apart. The warning about schema 1 itself also
+  quotes the declaration as written, ``no `ox_version` declared`` or
+  `` `ox_version = "0.1"` ``, instead of the Rust debug values `None` and
+  `Some("0.1")`. Warnings stay on stderr and never reach the stdout of
+  `--json` ([#110](https://github.com/noogram/oxymake/issues/110)).
+
 - **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
   filter was parsed and never read, so every running and pending job was
   cancelled — those with SLURM included — whatever was asked for, and a

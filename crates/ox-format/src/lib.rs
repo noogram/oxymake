@@ -18,6 +18,7 @@
 //! - Anything beyond parsing and validating the declared workflow
 
 pub mod error;
+pub mod guards;
 pub mod parse;
 pub mod targets;
 pub mod validate;

@@ -43,10 +43,7 @@ fn export_to_snakemake(oxymakefile_path: String, output: Option<String>) -> Resu
         export_snakemake(&path).with_context(|| format!("failed to export {}", path.display()))?;
 
     // Also generate config.yaml if needed
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let workflow = ox_format::parse::parse_workflow(&content, &path)
-        .map_err(|e| anyhow::anyhow!("failed to parse {}: {}", path.display(), e))?;
+    let workflow = super::common::load_workflow(&path)?;
     let ir = workflow_to_ir(&workflow);
     let config_yaml = generate_config_yaml(&ir);
 
@@ -87,10 +84,7 @@ fn export_to_wdl(oxymakefile_path: String, output: Option<String>) -> Result<()>
         export_wdl(&path).with_context(|| format!("failed to export {}", path.display()))?;
 
     // Get diagnostics
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let workflow = ox_format::parse::parse_workflow(&content, &path)
-        .map_err(|e| anyhow::anyhow!("failed to parse {}: {}", path.display(), e))?;
+    let workflow = super::common::load_workflow(&path)?;
     let ir = workflow_to_ir(&workflow);
 
     match &output {

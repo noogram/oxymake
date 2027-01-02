@@ -219,9 +219,18 @@ by default; see the book's migration guide for include-graph and refusal rules.
 Migration to schema 2 preserves cache identity. Any future change to execution
 semantics will state its own cache consequences in that release's notes.
 
-`Workflow::warnings` and `ox_format::migrate::{prepare, Migration,
-SCHEMA_2_MINIMUM}` are **unstable** Rust surfaces. Parser clients should display
-legacy diagnostics to their users (the CLI and MCP lint already do).
+`Workflow::warnings`, `Workflow::{rule_origins, rule_file,
+rule_format_version, guard_defects}`, `ox_format::guards::{check, defects,
+Defect, MissingList}` and `ox_format::migrate::{prepare, Migration, SCHEMA_2_MINIMUM}` are
+**unstable** Rust surfaces. Parser clients should display legacy diagnostics to
+their users (the CLI and MCP lint already do), and call
+`ox_format::guards::check` once with the configuration they will resolve the
+rules with: a `when` that can never match is refused under schema 2 and warned
+about under schema 1 (#107).
+
+Schema 1 keeps accepting the files it accepts, and names what it ignores: one
+warning per rule, and one for the root table, listing the keys the reader does
+not know, with the closest accepted name when one is close enough (#110).
 
 ### Semver contract
 

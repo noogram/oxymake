@@ -1,11 +1,10 @@
 ---
 source: crates/ox-format/src/parse.rs
-assertion_line: 2058
 expression: wf
 ---
 Workflow {
     warnings: [
-        "tests/fixtures/genomics/Oxymakefile.toml: legacy schema 1: ox_version Some(\"0.1\") is informational; no binary requirement is enforced for this file. Resource identity is unchanged. Use ox migrate --to-format 2 to review an upgrade.",
+        "tests/fixtures/genomics/Oxymakefile.toml: legacy schema 1: `ox_version = \"0.1\"`; it is informational, and no binary requirement is enforced for this file. Resource identity is unchanged. Use ox migrate --to-format 2 to review an upgrade.",
     ],
     ox_version: Some(
         "0.1",
@@ -287,4 +286,23 @@ Workflow {
     resource_classes: {},
     resource_class_origins: {},
     rule_resource_classes: {},
+    rule_origins: {
+        "all": RuleOrigin {
+            file: "tests/fixtures/genomics/Oxymakefile.toml",
+            format_version: "1",
+        },
+        "annotate": RuleOrigin {
+            file: "tests/fixtures/genomics/Oxymakefile.toml",
+            format_version: "1",
+        },
+        "call": RuleOrigin {
+            file: "tests/fixtures/genomics/Oxymakefile.toml",
+            format_version: "1",
+        },
+        "features": RuleOrigin {
+            file: "tests/fixtures/genomics/Oxymakefile.toml",
+            format_version: "1",
+        },
+    },
+    guard_defects: [],
 }

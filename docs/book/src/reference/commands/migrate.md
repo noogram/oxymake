@@ -27,6 +27,12 @@ transaction. If the filesystem prevents rollback, the error names the retained
 recovery copies. Keep normal version-control backups and avoid editing the graph
 concurrently with migration.
 
+A file that becomes schema 2 is held to what schema 1 only warned about: an
+unknown rule key is refused, and so is a `when` naming a list, a wildcard or a
+regular expression that does not exist. Run `ox lint` on the file before
+migrating and repair what it names; see
+[What a condition may name](../expressions.md#what-a-condition-may-name).
+
 Migration preserves cache identity. Any future change to execution semantics
 will state its own cache consequences in that release's notes. A minimum binary
 requirement is a capability floor, not a reproducible build guarantee.

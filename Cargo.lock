@@ -2089,6 +2089,7 @@ dependencies = [
  "insta",
  "ox-core",
  "proptest",
+ "regex",
  "semver",
  "serde",
  "tempfile",

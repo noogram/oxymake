@@ -286,9 +286,17 @@ lang = "python"
 ### Conditional guards
 
 ```toml
+[config]
+special_samples = ["S3", "S7"]
+
 [rule.special_analysis]
+output = ["special/{sample}.txt"]
+shell = "analyse {sample} > {output}"
 when = { op = "in", field = "sample", values = ["@special_samples"] }
 ```
+
+A guard that names a list or a wildcard the file does not define is refused,
+not silently read as false.
 
 ### Tags
 

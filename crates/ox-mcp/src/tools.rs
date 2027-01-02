@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use ox_format::guards::MissingList;
 use serde_json::json;
 
 use crate::protocol::{ToolCallResult, ToolDefinition};
@@ -286,9 +287,8 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         })));
     }
 
-    let content = std::fs::read_to_string(&file).context("cannot read Oxymakefile.toml")?;
-    let workflow = ox_format::parse::parse_workflow(&content, &file)
-        .context("parse error in Oxymakefile.toml")?;
+    let workflow =
+        load_workflow(&file, MissingList::Warned).context("parse error in Oxymakefile.toml")?;
 
     // Validate
     if let Err(errs) = ox_format::validate::validate(&workflow) {
@@ -322,6 +322,7 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
             "to_run": 0,
             "cached": 0,
             "nodes": [],
+            "warnings": workflow.warnings,
         })));
     }
 
@@ -392,6 +393,7 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         "to_run": nodes.len() - cached,
         "cached": cached,
         "nodes": nodes,
+        "warnings": workflow.warnings,
     })))
 }
 
@@ -541,8 +543,7 @@ fn handle_lint(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         })));
     }
 
-    let content = std::fs::read_to_string(&file)?;
-    let workflow = match ox_format::parse::parse_workflow(&content, &file) {
+    let workflow = match load_workflow(&file, MissingList::RefusedUnlessInProfile) {
         Ok(wf) => wf,
         Err(e) => {
             return Ok(ToolCallResult::json(&json!({
@@ -589,8 +590,7 @@ fn handle_explain(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallRe
         })));
     }
 
-    let content = std::fs::read_to_string(&file)?;
-    let workflow = ox_format::parse::parse_workflow(&content, &file)?;
+    let workflow = load_workflow(&file, MissingList::Warned)?;
 
     let config = build_config(&workflow);
     let existing_files = ox_api::resolution::discover_source_files(&file, &workflow, &config, true);
@@ -628,6 +628,7 @@ fn handle_explain(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallRe
         "target": target,
         "dependency_chain": chain,
         "total_steps": chain.len(),
+        "warnings": workflow.warnings,
     })))
 }
 
@@ -739,6 +740,24 @@ fn read_tail(path: &Path, max_lines: usize) -> String {
 
 fn build_config(workflow: &ox_format::parse::Workflow) -> ox_core::resolver::Config {
     ox_format::targets::workflow_config(workflow)
+}
+
+/// Read a workflow the way the CLI does: parse it, then judge its `when`
+/// conditions on the configuration it will be resolved with (#107). The
+/// server has no `--set` and no `--profile`, so that is the file's own
+/// configuration, and `missing_list` says what a list absent from it means.
+fn load_workflow(
+    file: &Path,
+    missing_list: MissingList,
+) -> Result<ox_format::parse::Workflow, ox_core::error::ParseError> {
+    let content = std::fs::read_to_string(file).map_err(|e| ox_core::error::ParseError::Toml {
+        file: file.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    let mut workflow = ox_format::parse::parse_workflow(&content, file)?;
+    let warnings = ox_format::guards::check(&workflow, &build_config(&workflow), missing_list)?;
+    workflow.warnings.extend(warnings);
+    Ok(workflow)
 }
 
 fn resolve_targets_from_workflow(
@@ -949,6 +968,8 @@ mod tests {
             resource_classes: Default::default(),
             resource_class_origins: Default::default(),
             rule_resource_classes: Default::default(),
+            rule_origins: Default::default(),
+            guard_defects: Vec::new(),
         }
     }
 
@@ -1624,6 +1645,44 @@ shell = "echo done > final.txt"
         let targets = resolve_targets_from_workflow(&wf, &[]);
         // "all" rule has no outputs, so uses its inputs as targets
         assert_eq!(targets, vec!["final.txt"]);
+    }
+
+    /// The server takes no `--set`: a list only a run was given is a warning in
+    /// the answer, and the other rules stay readable (#107).
+    #[test]
+    fn a_missing_list_is_returned_as_a_warning_by_plan_and_explain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Oxymakefile.toml"),
+            r#"format_version = "2"
+ox_version = ">=0.1.0"
+[rule.picked]
+output = ["{s}.txt"]
+shell = "echo {s} > {output}"
+when = { op = "in", field = "s", values = ["@given"] }
+[rule.other]
+output = ["other.out"]
+shell = "echo x > {output}"
+"#,
+        )
+        .unwrap();
+        let read = |result: ToolCallResult| -> serde_json::Value {
+            serde_json::from_str(&result.content[0].text).unwrap()
+        };
+        let plan = read(handle_plan(&json!({"targets": ["other.out"]}), dir.path()).unwrap());
+        assert_eq!(plan["total_nodes"], 1, "{plan}");
+        let explain = read(handle_explain(&json!({"target": "other.out"}), dir.path()).unwrap());
+        assert_eq!(explain["total_steps"], 1, "{explain}");
+        for answer in [&plan, &explain] {
+            let warnings = answer["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{answer}");
+            assert!(
+                warnings[0].as_str().unwrap().contains("no list `given`"),
+                "{answer}"
+            );
+        }
+        let lint = read(handle_lint(&json!({}), dir.path()).unwrap());
+        assert_eq!(lint["valid"], false, "{lint}");
     }
 
     // -- discover_files tests --
