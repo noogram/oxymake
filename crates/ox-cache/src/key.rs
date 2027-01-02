@@ -195,6 +195,13 @@ pub fn current_platform() -> String {
 /// spec string is unchanged. When the reference is not a readable file
 /// (e.g. a named conda environment), only the literal reference is hashed.
 ///
+/// For a Nix environment the reference is a flake reference rather than a
+/// path: the `#attribute` and `?query` are stripped before it is read, and the
+/// bytes of the `flake.nix` it designates and of the `flake.lock` beside it
+/// are hashed as well (#112). A reference to something that is not a local
+/// path (`github:…`, `nixpkgs#hello`) reads nothing, and a file the flake
+/// imports is not read.
+///
 /// For uv environments, the bytes of every `.python-version` in the process
 /// working directory (the workflow root, where `uv run` starts its discovery)
 /// and in each of its ancestors are also hashed. This is deliberately a
@@ -208,6 +215,9 @@ pub fn current_platform() -> String {
 /// - `UV_PYTHON` and changes to the set of installed interpreters are not
 ///   represented in uv environment hashes. Use a checked-in `.python-version`
 ///   when interpreter selection must invalidate outputs.
+/// - A file a flake `import`s, and the store paths `nix develop` resolves the
+///   flake's inputs to, are not represented: only `flake.nix` and `flake.lock`
+///   are read.
 /// - Container image references (`docker:`, `apptainer:`) are hashed as written
 ///   — a mutable tag like `python:3.12-slim` is *not* resolved to a digest, so
 ///   re-tagged images do not invalidate the cache. Pin images by digest
@@ -275,12 +285,89 @@ pub fn env_spec_content_hash(env: &EnvSpec) -> String {
             update_field(&mut hasher, "env.nix.expr", expr.as_bytes());
             let content = std::fs::read(expr).ok();
             update_opt_field(&mut hasher, "env.nix.content", content.as_deref());
+            // Issue #112: the reference is a flake reference, not a path.
+            // `flake.nix#devShell` names a file the line above cannot read,
+            // and `flake.lock` pins what `nix develop` actually installs.
+            let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            hash_nix_flake(&mut hasher, expr, &base);
         }
         EnvSpec::Apptainer { image } => {
             update_field(&mut hasher, "env.apptainer.image", image.as_bytes());
         }
     }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Hash the flake a Nix reference designates, and the `flake.lock` beside it.
+///
+/// Both are optional fields, so a flake that appears or is removed changes the
+/// hash. Nothing is started and nothing is fetched: an unreadable file is an
+/// absent one, as for `uv.lock`. A file the flake imports is not read.
+fn hash_nix_flake(hasher: &mut Hasher, reference: &str, base: &Path) {
+    let flake = nix_flake_file(reference, base);
+    let content = flake.as_deref().and_then(|path| std::fs::read(path).ok());
+    update_opt_field(hasher, "env.nix.flake_content", content.as_deref());
+    let lock = flake
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|directory| std::fs::read(directory.join("flake.lock")).ok());
+    update_opt_field(hasher, "env.nix.flake_lock_content", lock.as_deref());
+}
+
+/// The `flake.nix` a Nix reference designates, when it names one under `base`.
+///
+/// The reference is a flake reference, not a path: an `#attribute` and a
+/// `?query` are not part of it, `path:` is a prefix a path may carry, and any
+/// other scheme (`github:`, `git+https:`) names nothing on this machine. A
+/// bare name is read only when it is a regular file, so `nixpkgs#hello` stays
+/// a registry entry even beside a `nixpkgs/` directory. A directory is
+/// searched for `flake.nix`, then its parents, as Nix does, up to and
+/// including the one that holds `.git`.
+fn nix_flake_file(reference: &str, base: &Path) -> Option<PathBuf> {
+    let reference = reference
+        .split_once('#')
+        .map_or(reference, |(head, _)| head);
+    let reference = reference
+        .split_once('?')
+        .map_or(reference, |(head, _)| head);
+    let (reference, explicit) = match reference.strip_prefix("path:") {
+        Some(rest) => (rest, true),
+        None => (reference, false),
+    };
+    if reference.is_empty() {
+        return None;
+    }
+    let written_as_a_path = explicit
+        || reference == "."
+        || reference == ".."
+        || reference.starts_with("./")
+        || reference.starts_with("../")
+        || reference.starts_with('/');
+    if !written_as_a_path && reference.contains(':') {
+        return None;
+    }
+    let path = lexical_normalize(&base.join(reference));
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.is_file() {
+        return Some(path);
+    }
+    // A bare name that is not a file is a registry entry, whatever a
+    // directory of that name happens to hold.
+    if !metadata.is_dir() || !written_as_a_path {
+        return None;
+    }
+    for directory in path.ancestors() {
+        let candidate = directory.join("flake.nix");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        // `.git` is a directory in a checkout and a file in a worktree; the
+        // flake Nix reads is never outside the repository.
+        if directory.join(".git").exists() {
+            break;
+        }
+    }
+    None
 }
 
 /// Hash every `.python-version` in `start` and its ancestors, framed by its
@@ -672,6 +759,198 @@ mod tests {
         std::fs::write(dir.path().join("uv.lock"), "version = 2\n").unwrap();
         let h3 = env_spec_content_hash(&env);
         assert_ne!(h2, h3, "uv.lock content must enter the env hash");
+    }
+
+    // ── Nix flake references — #112 ────────────────────────────────────
+
+    /// The flake part of a Nix environment hash, under a chosen base so that
+    /// a relative reference can be tested without moving the process.
+    fn flake_hash(reference: &str, base: &Path) -> String {
+        let mut hasher = Hasher::new();
+        hash_nix_flake(&mut hasher, reference, base);
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// A project with a flake and its lock, under `base/<sub>`.
+    fn flake_project(base: &Path, sub: &str) -> PathBuf {
+        let dir = if sub.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(sub)
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        std::fs::write(dir.join("flake.lock"), "{ \"nodes\": {} }\n").unwrap();
+        dir
+    }
+
+    /// Every form of reference the documentation shows reaches the same
+    /// flake: a changed `flake.lock` changes the hash for each of them.
+    #[test]
+    fn every_local_form_of_nix_reference_reads_the_flake_and_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = flake_project(dir.path(), "");
+        let sub = flake_project(dir.path(), "sub");
+        let forms: Vec<(String, PathBuf)> = vec![
+            (".".into(), project.clone()),
+            ("./sub".into(), sub.clone()),
+            ("flake.nix#devShell".into(), project.clone()),
+            ("./flake.nix".into(), project.clone()),
+            (project.display().to_string(), project.clone()),
+            (format!("{}#devShell", project.display()), project.clone()),
+            (format!("path:{}", sub.display()), sub.clone()),
+            ("path:sub".into(), sub.clone()),
+            (".?ref=main#devShell".into(), project.clone()),
+        ];
+        for (reference, holder) in forms {
+            let before = flake_hash(&reference, dir.path());
+            let lock = holder.join("flake.lock");
+            let kept = std::fs::read(&lock).unwrap();
+            std::fs::write(&lock, "{ \"nodes\": { \"x\": {} } }\n").unwrap();
+            let after = flake_hash(&reference, dir.path());
+            std::fs::write(&lock, kept).unwrap();
+            assert_ne!(
+                before, after,
+                "flake.lock must enter the key for {reference}"
+            );
+        }
+    }
+
+    /// The whole environment hash, not just the helper: the `EnvSpec::Nix`
+    /// arm must reach the flake the reference designates. The reference is
+    /// absolute, so the result does not depend on the process directory.
+    #[test]
+    fn the_nix_environment_hash_follows_the_flake_and_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = flake_project(dir.path(), "");
+        let env = EnvSpec::Nix {
+            expr: format!("{}#devShell", project.join("flake.nix").display()),
+        };
+        let first = env_spec_content_hash(&env);
+        std::fs::write(project.join("flake.lock"), "{ \"nodes\": { \"x\": {} } }\n").unwrap();
+        let second = env_spec_content_hash(&env);
+        assert_ne!(first, second, "flake.lock must enter the environment hash");
+        std::fs::write(project.join("flake.nix"), "{ outputs = _: { x = 1; }; }\n").unwrap();
+        assert_ne!(
+            second,
+            env_spec_content_hash(&env),
+            "flake.nix must enter the environment hash"
+        );
+    }
+
+    #[test]
+    fn an_attribute_reference_reads_the_flake_itself() {
+        // Regression (#112): `flake.nix#devShell` is not the path of a file,
+        // so editing the flake invalidated nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let project = flake_project(dir.path(), "");
+        let before = flake_hash("flake.nix#devShell", dir.path());
+        std::fs::write(project.join("flake.nix"), "{ outputs = _: { x = 1; }; }\n").unwrap();
+        assert_ne!(before, flake_hash("flake.nix#devShell", dir.path()));
+    }
+
+    #[test]
+    fn a_flake_that_appears_or_is_removed_changes_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        // The upward search must not leave the temporary directory.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let absent = flake_hash(".", dir.path());
+        let project = flake_project(dir.path(), "");
+        let present = flake_hash(".", dir.path());
+        assert_ne!(absent, present, "a flake that appears changes the hash");
+        std::fs::remove_file(project.join("flake.lock")).unwrap();
+        let without_lock = flake_hash(".", dir.path());
+        assert_ne!(present, without_lock, "a removed lock changes the hash");
+        std::fs::remove_file(project.join("flake.nix")).unwrap();
+        assert_eq!(
+            absent,
+            flake_hash(".", dir.path()),
+            "a removed flake returns the hash to the one with none"
+        );
+    }
+
+    #[test]
+    fn a_remote_nix_reference_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // A registry name is not the directory of that name, even when that
+        // directory holds a flake.
+        let nixpkgs = flake_project(dir.path(), "nixpkgs");
+        for reference in ["github:NixOS/nixpkgs#hello", "nixpkgs#hello", "nixpkgs"] {
+            let before = flake_hash(reference, dir.path());
+            std::fs::write(nixpkgs.join("flake.lock"), "{ \"nodes\": { \"y\": {} } }\n").unwrap();
+            assert_eq!(
+                before,
+                flake_hash(reference, dir.path()),
+                "{reference} must read nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_without_a_flake_is_searched_upwards_to_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = flake_project(dir.path(), "repo");
+        std::fs::write(root.join(".git"), "gitdir: elsewhere\n").unwrap();
+        let deep = root.join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        let reference = format!("path:{}", deep.display());
+        let before = flake_hash(&reference, dir.path());
+        std::fs::write(root.join("flake.nix"), "{ outputs = _: { x = 1; }; }\n").unwrap();
+        assert_ne!(before, flake_hash(&reference, dir.path()));
+    }
+
+    #[test]
+    fn the_search_stops_at_the_directory_that_holds_git() {
+        let dir = tempfile::tempdir().unwrap();
+        // The flake is above the repository root: Nix never reaches it.
+        let outer = flake_project(dir.path(), "outer");
+        let repo = outer.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let reference = format!("path:{}", repo.display());
+        let before = flake_hash(&reference, dir.path());
+        std::fs::write(outer.join("flake.nix"), "{ outputs = _: { x = 1; }; }\n").unwrap();
+        assert_eq!(before, flake_hash(&reference, dir.path()));
+    }
+
+    #[test]
+    fn a_nix_reference_to_a_file_that_is_not_a_flake_keeps_its_content() {
+        // `nix = "shell.nix"` still hashes the file's bytes, as before #112.
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell.nix");
+        std::fs::write(&shell, "{ }\n").unwrap();
+        let env = EnvSpec::Nix {
+            expr: shell.display().to_string(),
+        };
+        let before = env_spec_content_hash(&env);
+        std::fs::write(&shell, "{ x = 1; }\n").unwrap();
+        assert_ne!(before, env_spec_content_hash(&env));
+    }
+
+    #[test]
+    fn a_flake_changes_no_other_kind_of_environment() {
+        // #112 changes the key of Nix rules only. A rule that declares no
+        // environment never reaches this function at all: `job_spec_parts`
+        // maps over `Option<EnvSpec>`, so its key carries no environment
+        // field; the kinds that do reach it must ignore a flake.
+        let dir = tempfile::tempdir().unwrap();
+        let conda = dir.path().join("environment.yml");
+        std::fs::write(&conda, "name: x\n").unwrap();
+        let others = [
+            EnvSpec::System,
+            EnvSpec::Docker {
+                image: "python:3.12".into(),
+            },
+            EnvSpec::Apptainer {
+                image: "python.sif".into(),
+            },
+            EnvSpec::Conda {
+                env: conda.display().to_string(),
+            },
+        ];
+        let before: Vec<String> = others.iter().map(env_spec_content_hash).collect();
+        flake_project(dir.path(), "");
+        let after: Vec<String> = others.iter().map(env_spec_content_hash).collect();
+        assert_eq!(before, after);
     }
 
     fn pins_hash(start: &Path) -> String {

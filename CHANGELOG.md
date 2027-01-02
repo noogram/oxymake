@@ -16,6 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A changed Nix flake invalidates the cache.** The key of a rule with
+  `environment = { nix = "…" }` held the reference as written and, when the
+  reference happened to be the path of a readable file, that file's bytes. It
+  never held `flake.lock`, so `nix flake update` left the rule reported as up
+  to date; and with an attribute — `nix = "flake.nix#devShell"`, the form the
+  documentation shows — it held neither `flake.nix` nor `flake.lock`, so
+  editing the flake invalidated nothing. The reference is now read as the
+  flake reference it is: the `#attribute` and the `?query` are stripped, a
+  `path:` prefix is accepted, a directory is searched for `flake.nix` and then
+  its parents up to the one that holds `.git`, and the bytes of the flake and
+  of the `flake.lock` beside it enter the key. A reference that is not a local
+  path (`github:…`, `nixpkgs#hello`) still hashes its text alone, and a file
+  that is not a flake still keeps its content in the key. No process is
+  started and nothing is fetched to compute a key, so a file the flake
+  `import`s is not read — declare it as an input of the rule when it must
+  invalidate outputs. **The keys of Nix rules change once with this release**;
+  the keys of every other rule are unchanged (#112)
 - **On Ray, every declared output of a `call` rule is written and checked,
   whatever `materialize` says.** With `auto`, `never` or `final` the wrapper
   put the result in Ray's object store and wrote no file, and no code ever read
