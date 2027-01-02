@@ -228,6 +228,10 @@ their users (the CLI and MCP lint already do), and call
 rules with: a `when` that can never match is refused under schema 2 and warned
 about under schema 1 (#107).
 
+Schema 1 keeps accepting the files it accepts, and names what it ignores: one
+warning per rule, and one for the root table, listing the keys the reader does
+not know, with the closest accepted name when one is close enough (#110).
+
 ### Semver contract
 
 Removing a *stable* field or changing its meaning requires a minor

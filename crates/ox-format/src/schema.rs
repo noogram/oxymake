@@ -156,6 +156,21 @@ pub(crate) const RULE_KEYS: &[&str] = &[
     "source_line",
 ];
 
+/// Every key the root table accepts.
+pub(crate) const ROOT_KEYS: &[&str] = &[
+    "ox_version",
+    "format_version",
+    "config",
+    "rule",
+    "gate",
+    "profile",
+    "include",
+    "environment",
+    "env",
+    "executor",
+    "resource_classes",
+];
+
 pub(crate) fn structural(
     value: &Value,
     path: &Path,
@@ -166,19 +181,7 @@ pub(crate) fn structural(
         return Ok(());
     };
     let allowed: &[&str] = match kind {
-        "root" => &[
-            "ox_version",
-            "format_version",
-            "config",
-            "rule",
-            "gate",
-            "profile",
-            "include",
-            "environment",
-            "env",
-            "executor",
-            "resource_classes",
-        ],
+        "root" => ROOT_KEYS,
         "rule" => RULE_KEYS,
         "profile" => &[
             "jobs",

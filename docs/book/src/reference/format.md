@@ -13,6 +13,15 @@ ox_version = ">=0.7.0"       # Minimum capable binary, not a reproducibility pin
 Absent `format_version` selects legacy schema 1. Only `"1"` and `"2"` are
 supported. Schema 1 leaves `ox_version` informational and warns for each file
 that no binary requirement is enforced; its resource identity is unchanged.
+The warning quotes the declaration as written — ``no `ox_version` declared``,
+or `` `ox_version = "0.1"` ``.
+
+Schema 1 accepts the files it always accepted, and now says what it drops: a
+rule, or the root table, holding a key the reader does not know gets one
+warning naming those keys, with the closest accepted name when one is close
+enough. `outputs` proposes `output`; `command` proposes nothing, being no
+nearer to `shell` than to any other key.
+
 Schema 2 requires exactly `>=MAJOR.MINOR.PATCH` with canonical decimal version
 components, for example `>=0.7.0`. Missing requirements, shorthand (`0.1`), other
 comparators, ranges, prerelease/build suffixes, and an unsatisfied minimum are

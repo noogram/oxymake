@@ -34,6 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evaluation is unchanged; a rule written in a schema 1 included file keeps
   that answer even under a schema 2 root
   ([#107](https://github.com/noogram/oxymake/issues/107)).
+- **Schema 1 names the rule keys it ignores.** A file without
+  `format_version = "2"` read `outputs` and `command` as unknown and dropped
+  them in silence: `ox lint` called the file valid and `ox run` did nothing
+  and exited 0. Each rule, and the root table, whose keys the reader does not
+  know now gets one warning on stderr naming them, with the closest accepted
+  name when one is close enough — `outputs` proposes `output`, `command`
+  proposes nothing. The keys are the ones schema 2 already enforces, so the
+  two schemas cannot drift apart. The warning about schema 1 itself also
+  quotes the declaration as written, ``no `ox_version` declared`` or
+  `` `ox_version = "0.1"` ``, instead of the Rust debug values `None` and
+  `Some("0.1")`. Warnings stay on stderr and never reach the stdout of
+  `--json` ([#110](https://github.com/noogram/oxymake/issues/110)).
 
 - **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
   filter was parsed and never read, so every running and pending job was

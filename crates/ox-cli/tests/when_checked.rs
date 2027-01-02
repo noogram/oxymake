@@ -253,3 +253,127 @@ fn a_correct_condition_of_every_op_is_accepted_without_a_word() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Keys schema 1 ignores (#110)
+// ---------------------------------------------------------------------------
+
+/// The example of the issue: every key of the rule is misspelled.
+#[test]
+fn schema_1_names_the_rule_keys_it_ignores() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "[rule.a]\noutputs = [\"a.txt\"]\ncommand = \"echo a > a.txt\"\n",
+    );
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("schema 1 ignores"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one line for the rule: {stderr}");
+    assert!(lines[0].contains("rule `a`"), "{stderr}");
+    assert!(
+        lines[0].contains("`outputs` (did you mean `output`?)"),
+        "{stderr}"
+    );
+    // `command` is not close to `shell`, nor to any other accepted name.
+    assert!(lines[0].contains("`command`"), "{stderr}");
+    assert!(!lines[0].contains("`command` (did you mean"), "{stderr}");
+}
+
+#[test]
+fn a_rule_without_an_unknown_key_says_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "[rule.a]\noutput = [\"a.txt\"]\nshell = \"echo a > a.txt\"\n",
+    );
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(!stderr.contains("schema 1 ignores"), "{stderr}");
+}
+
+#[test]
+fn two_rules_give_two_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "[rule.a]\noutputs = [\"a.txt\"]\nshell = \"echo a > a.txt\"\n\n[rule.b]\noutput = [\"b.txt\"]\nshell = \"echo b > b.txt\"\nshel = \"typo\"\n",
+    );
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("schema 1 ignores"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(lines[0].contains("rule `a`"), "{stderr}");
+    assert!(lines[1].contains("rule `b`"), "{stderr}");
+    assert!(
+        lines[1].contains("`shel` (did you mean `shell`?)"),
+        "{stderr}"
+    );
+}
+
+/// Under `--json`, stdout holds one document and every line of it parses;
+/// nothing meant for a person is printed there.
+#[test]
+fn json_keeps_the_warnings_off_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "[rule.a]\noutputs = [\"a.txt\"]\ncommand = \"echo a > a.txt\"\n",
+    );
+    let output = ox(dir.path()).args(["lint", "--json"]).assert().success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout).to_string();
+    assert!(!stdout.contains("warning:"), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["valid"], serde_json::json!(true));
+
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &workflow(SCHEMA_2, DEFECTS[0].0));
+    let output = ox(dir.path()).args(["lint", "--json"]).assert().failure();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout).to_string();
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["valid"], serde_json::json!(false));
+    assert!(
+        document["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("no list `typo`"),
+        "{stdout}"
+    );
+}
+
+/// The warning about schema 1 reads what the operator wrote, not a Rust
+/// debug value (#110).
+#[test]
+fn the_schema_1_warning_quotes_the_declaration_as_written() {
+    let rule = "[rule.a]\noutput = [\"a.txt\"]\nshell = \"echo a > a.txt\"\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), rule);
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(stderr.contains("no `ox_version` declared"), "{stderr}");
+    assert!(!stderr.contains("ox_version None"), "{stderr}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &format!("ox_version = \"0.1\"\n{rule}"));
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(stderr.contains("`ox_version = \"0.1\"`"), "{stderr}");
+    assert!(!stderr.contains("Some("), "{stderr}");
+}
+
+/// The file `ox init` writes is schema 1: it must not warn about its own keys.
+#[test]
+fn the_starter_workflow_gains_no_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    ox(dir.path()).arg("init").assert().success();
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(!stderr.contains("schema 1 ignores"), "{stderr}");
+}

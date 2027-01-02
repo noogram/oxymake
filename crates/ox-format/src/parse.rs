@@ -652,13 +652,22 @@ fn parse_workflow_inner(
     }
 
     let warnings = if format_version == "1" {
+        // The declaration as the file writes it: a Rust debug value
+        // (`None`, `Some("0.1")`) is not what the operator typed (#110).
+        let declared = match &raw.ox_version {
+            None => "no `ox_version` declared".to_owned(),
+            Some(version) => format!("`ox_version = \"{version}\"`"),
+        };
         let warning = format!(
-            "{}: legacy schema 1: ox_version {:?} is informational; no binary requirement is enforced for this file. Resource identity is unchanged. Use ox migrate --to-format 2 to review an upgrade.",
+            "{}: legacy schema 1: {declared}; it is informational, and no binary requirement is enforced for this file. Resource identity is unchanged. Use ox migrate --to-format 2 to review an upgrade.",
             file_path.display(),
-            raw.ox_version
         );
         tracing::warn!("{warning}");
         let mut warnings = vec![warning];
+        for warning in ignored_keys(content, file_path)? {
+            tracing::warn!("{warning}");
+            warnings.push(warning);
+        }
         let mut ignored = Vec::new();
         if raw.resource_classes.is_some() {
             ignored.push("resource_classes".to_owned());
@@ -1363,6 +1372,86 @@ fn parse_rule(
         reproducibility,
         source_line: raw.source_line,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Keys schema 1 ignores (#110)
+// ---------------------------------------------------------------------------
+
+/// One warning per table that holds keys the reader does not know.
+///
+/// Schema 2 refuses them; schema 1 must keep accepting the files it accepts,
+/// so it says what it is about to ignore instead. The accepted names are the
+/// ones `schema.rs` already holds: there is no second list here.
+fn ignored_keys(content: &str, file_path: &Path) -> Result<Vec<String>, ParseError> {
+    let document = crate::schema::document(content, file_path)?;
+    let Some(table) = document.as_table() else {
+        return Ok(Vec::new());
+    };
+    let mut warnings = Vec::new();
+    if let Some(line) = ignored_in(table.keys(), crate::schema::ROOT_KEYS) {
+        warnings.push(format!("{}: {line}", file_path.display()));
+    }
+    if let Some(rules) = table.get("rule").and_then(toml::Value::as_table) {
+        for (name, rule) in rules {
+            let Some(rule) = rule.as_table() else {
+                continue;
+            };
+            if let Some(line) = ignored_in(rule.keys(), crate::schema::RULE_KEYS) {
+                warnings.push(format!("{}: rule `{name}`: {line}", file_path.display()));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// The one line that names every unknown key of a table, or none.
+fn ignored_in<'a>(keys: impl Iterator<Item = &'a String>, accepted: &[&str]) -> Option<String> {
+    let unknown: Vec<String> = keys
+        .filter(|key| !accepted.contains(&key.as_str()))
+        .map(|key| match closest(key, accepted) {
+            Some(name) => format!("`{key}` (did you mean `{name}`?)"),
+            None => format!("`{key}`"),
+        })
+        .collect();
+    (!unknown.is_empty()).then(|| format!("schema 1 ignores {}", unknown.join(", ")))
+}
+
+/// The accepted name a misspelling is close enough to, or none.
+///
+/// The budget grows with the length of what was written, so a short name
+/// cannot reach an unrelated one: `outputs` finds `output`, `command` finds
+/// nothing — it is no closer to `shell` than to any other key. Ties go to
+/// the first accepted name in alphabetical order, so the message never
+/// depends on the order of the list.
+fn closest(written: &str, accepted: &[&str]) -> Option<String> {
+    let budget = (written.chars().count() / 3).clamp(1, 2);
+    let mut names = accepted.to_vec();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .map(|name| (distance(written, name), name))
+        .filter(|(found, _)| *found <= budget)
+        .min_by_key(|(found, _)| *found)
+        .map(|(_, name)| name.to_owned())
+}
+
+/// Levenshtein distance between two names, in characters.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, left) in a.chars().enumerate() {
+        current[0] = i + 1;
+        for (j, right) in b.iter().enumerate() {
+            let cost = usize::from(left != *right);
+            current[j + 1] = (previous[j] + cost)
+                .min(previous[j + 1] + 1)
+                .min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
 }
 
 // ---------------------------------------------------------------------------
@@ -5254,5 +5343,135 @@ shell = "echo"
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ignored_key_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{closest, distance, ignored_keys};
+
+    fn warnings(body: &str) -> Vec<String> {
+        ignored_keys(body, Path::new("Oxymakefile.toml")).unwrap()
+    }
+
+    #[test]
+    fn an_unknown_rule_key_is_named_with_the_closest_accepted_one() {
+        let found = warnings("[rule.a]\noutputs = [\"a.txt\"]\ncommand = \"echo a\"\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("rule `a`"), "{found:?}");
+        assert!(
+            found[0].contains("`outputs` (did you mean `output`?)"),
+            "{found:?}"
+        );
+        assert!(found[0].contains("`command`"), "{found:?}");
+        assert!(!found[0].contains("`command` (did you mean"), "{found:?}");
+    }
+
+    #[test]
+    fn a_rule_whose_keys_are_all_accepted_says_nothing() {
+        assert!(warnings("[rule.a]\noutput = [\"a.txt\"]\nshell = \"echo a\"\n").is_empty());
+    }
+
+    #[test]
+    fn an_unknown_root_key_is_named_too() {
+        let found = warnings("rules = 1\n[rule.a]\noutput = [\"a.txt\"]\nshell = \"echo a\"\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("`rules` (did you mean `rule`?)"),
+            "{found:?}"
+        );
+    }
+
+    /// The budget grows with the length of the name, so a short misspelling
+    /// cannot reach an unrelated short key.
+    #[test]
+    fn the_proposal_is_close_or_absent() {
+        let keys = crate::schema::RULE_KEYS;
+        assert_eq!(closest("outputs", keys).as_deref(), Some("output"));
+        assert_eq!(closest("shel", keys).as_deref(), Some("shell"));
+        assert_eq!(closest("tag", keys).as_deref(), Some("tags"));
+        assert_eq!(closest("command", keys), None);
+        assert_eq!(closest("cmd", keys), None);
+        assert_eq!(closest("rule", keys), None);
+    }
+
+    #[test]
+    fn distance_counts_edits() {
+        assert_eq!(distance("output", "output"), 0);
+        assert_eq!(distance("outputs", "output"), 1);
+        assert_eq!(distance("", "run"), 3);
+        assert_eq!(distance("command", "shell"), 7);
+    }
+
+    /// Every Oxymakefile of the repository, and every complete TOML block of
+    /// its pages, must stay silent: a warning here means an example is wrong
+    /// or the accepted names moved (#110).
+    #[test]
+    fn no_file_of_the_repository_gains_a_warning() {
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let mut checked = 0;
+        let mut found = Vec::new();
+        for path in files(&root) {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let bodies: Vec<String> = match path.extension().and_then(|e| e.to_str()) {
+                Some("toml") => vec![text],
+                Some("md") => toml_blocks(&text),
+                _ => continue,
+            };
+            for body in bodies {
+                if !body.contains("[rule.") {
+                    continue;
+                }
+                let Ok(warnings) = ignored_keys(&body, &path) else {
+                    continue;
+                };
+                checked += 1;
+                found.extend(warnings);
+            }
+        }
+        assert!(checked > 20, "only {checked} files read under {root:?}");
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    fn files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if path.is_dir() {
+                    // `docs/design` holds proposals: they write keys the
+                    // format does not have yet, on purpose. A directory
+                    // whose name starts with a dot is not the published
+                    // tree either: `.git`, `.worktrees`, and whatever a
+                    // checkout keeps beside them.
+                    let skip =
+                        name == "target" || name.starts_with('.') || path.ends_with("docs/design");
+                    if !skip {
+                        stack.push(path);
+                    }
+                } else if name.ends_with(".toml") || name.ends_with(".md") {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    fn toml_blocks(text: &str) -> Vec<String> {
+        text.split("```toml\n")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("```"))
+            .map(|(block, _)| block.to_owned())
+            .collect()
     }
 }
