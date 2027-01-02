@@ -99,6 +99,30 @@ ox run --no-cache               # Ignore the cache, re-run everything
   DAG is submitted.
 - `--touch` -- Mark the selected outputs as up to date without running
   anything, like `make --touch`. See below.
+- `-f`, `--file PATH` -- Oxymakefile path (default: `Oxymakefile.toml`)
+- `--set KEY=VALUE` -- Override a value of `[config]`; see
+  [Configuration](configuration.md) and
+  [Expression Language](expressions.md#string-interpolation)
+- `--profile NAME` -- Apply a `[profile.NAME]` section; see
+  [Configuration](configuration.md#named-profiles)
+- `--cache-validation STRATEGY` -- `mtime`, `mtime+hash` (default) or `hash`;
+  see [Content-Addressable Cache](../concepts/cache.md)
+- `--until TARGET` -- Run only up to this target, it and its dependencies
+  included
+- `--omit-from TARGET` -- Omit this target and everything downstream of it
+- `--warm-workers MODE` -- Warm Python workers for call-mode jobs: `fork` or
+  `persistent`; see [Executors](../concepts/executors.md)
+- `--timings` -- Report per-job timings
+- `--follow` -- Wait for a remote run instead of returning once it is
+  submitted; see **Detached SLURM runs** below
+- `--forcerun RULE` -- Re-execute the jobs of this rule even if they are up to
+  date
+- `--partition NAME`, `--account NAME`, `--qos NAME` -- SLURM partition,
+  account and Quality of Service; only with `--executor slurm`
+- `--slurm-api URL` -- Use `slurmrestd` at this URL instead of `sbatch`,
+  `sacct` and `squeue`; only with `--executor slurm`. See
+  [OxyMake × SLURM](../concepts/slurm-integration.md)
+- `-v`, `-vv`, `--verbose` -- Increase verbosity
 
 Unlike `--ray-allow-pending`, `--ray-address` and `--open-dashboard` are not
 refused with another executor: `ox run --ray-address …` under the default
@@ -376,7 +400,7 @@ exit `1`.
 
 `ox explain` reads. It resolves the graph and the cache; it never executes a
 job, writes state, or reads `--set` or `--profile` (see
-[Expression Language](expressions.md#resolution-order)).
+[what a condition may name](expressions.md#what-a-condition-may-name)).
 
 ### `ox check-consistency`
 
@@ -1068,6 +1092,17 @@ Every command accepts:
 
 Most subcommands additionally accept `--json` (structured output). `ox run`
 accepts `-v`/`-vv` (increase verbosity).
+
+Every command that reads a workflow — `run`, `plan`, `lint`, `dag`, `explain`,
+`check-consistency`, `status`, `history`, `gate`, `cancel`, `clean`,
+`invalidate`, `snapshot create`, `migrate`, `lock generate`, `lock verify`,
+`query`, `test`, `export`, `cache-import` — also accepts `-f`,
+`--file <FILE>`, the Oxymakefile path
+(default: `Oxymakefile.toml`). With `-f ../Oxymakefile.toml`, `run` and `plan`
+read that directory's `.oxymake/` and resolve workflow paths against it; see
+[`ox run`](#ox-run). `ox top`, `ox dashboard` and `ox logs` read state rather
+than a workflow and take `--db <DB>` instead; `ox serve` takes `--workdir`.
+`ox init`, `ox subscribe`, `ox translate` and `ox cache-export` take neither.
 
 ## Next Steps
 
