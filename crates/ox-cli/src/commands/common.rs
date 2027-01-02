@@ -103,11 +103,10 @@ pub fn parse_override(argument: &str) -> std::result::Result<String, String> {
     }
 }
 
-/// Parse a `--where KEY=VALUE` tag filter, for `ox cancel` and `ox subscribe`.
+/// Parse a `--where KEY=VALUE` tag filter of `ox cancel`.
 ///
 /// Used as a clap `value_parser`, so a filter the user got wrong stops the
-/// command before it opens `state.db` or touches a job. Both commands take
-/// the same form, and parse it here so they cannot drift apart.
+/// command before it opens `state.db` or touches a job.
 pub fn parse_tag_filter(argument: &str) -> std::result::Result<(String, String), String> {
     match argument.split_once('=') {
         Some((key, value)) if !key.trim().is_empty() => {

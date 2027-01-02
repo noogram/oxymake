@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Upgrading.** `state.db` moves to schema 16 the first time 0.11.1 opens it: one
 column more, for the tags of each job. A job registered by an earlier release
 has no tags recorded, so `ox cancel --where` leaves it alone and names it on
-stderr; cancel it by name or with `--rule`.
+stderr; cancel it by name or with `--rule`. A database that 0.11.1 has opened
+was read, run and its gates approved with 0.9.2 and 0.11.0; no older release was
+tried. An `ox run` of 0.11.0 that waited at a gate while 0.11.1 moved the
+database carried on and finished.
 
 **Known defects.** These are in 0.11.1 and are fixed for the next minor
 release: on Ray, an output whose `materialize` is not `always` is not written
@@ -26,7 +29,9 @@ returns nothing ([#111](https://github.com/noogram/oxymake/issues/111)); a chang
 `ox plan --no-optimize` and `ox dag --group-by` have no effect ([#115](https://github.com/noogram/oxymake/issues/115));
 `ox translate` stops on a WDL section written on one line ([#108](https://github.com/noogram/oxymake/issues/108)) and `ox
 export wdl` writes a draft ([#109](https://github.com/noogram/oxymake/issues/109)); a local run holds the outputs declared
-`materialize = "never"` in memory ([#120](https://github.com/noogram/oxymake/issues/120)).
+`materialize = "never"` in memory ([#120](https://github.com/noogram/oxymake/issues/120)). One more is open: after
+`ox gate reject`, `ox run` does not end when a job the gate held has a dependent
+of its own; stop it with Ctrl+C ([#125](https://github.com/noogram/oxymake/issues/125)).
 
 ### Fixed
 

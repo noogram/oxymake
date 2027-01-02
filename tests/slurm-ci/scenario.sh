@@ -608,6 +608,29 @@ else
         ko cancel-a-queued-job \
             "SLURM says '$(state_of "$queued_sub" || echo nothing)' for the queued job $queued_sub"
     fi
+    # By tag, among the two jobs left: a wildcard of a job is one of its tags.
+    left=$(jqr "$(status_json "$CANCEL")" \
+        "[.units[]? | select(.rule == \"hold\" and .submission_id != null and .job_id != \"$running_unit\" and .job_id != \"$queued_unit\")] | sort_by(.job_id) | .[] | \"\(.job_id) \(.submission_id)\"")
+    { read -r tagged_unit tagged_sub && read -r _ other_sub; } <<< "$left" || true
+    if [ -z "${tagged_sub:-}" ] || [ -z "${other_sub:-}" ]; then
+        ko cancel-where "ox status did not show the two jobs left: $left"
+    else
+        (cd "$CANCEL" && "$OX" cancel --where sample=nosuch > where-none.log 2>&1) || true
+        sleep 3
+        if is_over "$tagged_sub" || is_over "$other_sub"; then
+            ko cancel-where-without-a-match "a job ended: $(tail -2 "$CANCEL/where-none.log" | tr '\n' ' ')"
+        else
+            ok cancel-where-without-a-match
+        fi
+        (cd "$CANCEL" && "$OX" cancel --where "sample=${tagged_unit##*-}" > where.log 2>&1) || true
+        until_true 120 is_cancelled "$tagged_sub" || true
+        if is_cancelled "$tagged_sub" && ! is_over "$other_sub"; then
+            ok cancel-where
+        else
+            ko cancel-where \
+                "asked for $tagged_unit: '$(state_of "$tagged_sub" || echo nothing)' for $tagged_sub, '$(state_of "$other_sub" || echo nothing)' for the other, $other_sub: $(tail -2 "$CANCEL/where.log" | tr '\n' ' ')"
+        fi
+    fi
 fi
 (cd "$CANCEL" && "$OX" cancel --all > /dev/null 2>&1) || true
 until_true 120 queue_empty || true
