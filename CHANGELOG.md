@@ -23,10 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to date; and with an attribute — `nix = "flake.nix#devShell"`, the form the
   documentation shows — it held neither `flake.nix` nor `flake.lock`, so
   editing the flake invalidated nothing. The reference is now read as the
-  flake reference it is: the `#attribute` and the `?query` are stripped, a
-  `path:` prefix is accepted, a directory is searched for `flake.nix` and then
-  its parents up to the one that holds `.git`, and the bytes of the flake and
-  of the `flake.lock` beside it enter the key. A reference that is not a local
+  flake reference it is: the `#attribute` and the `?query` are stripped, apart
+  from `dir=`, a `path:` or `git+file:` prefix is accepted, a directory is
+  searched for `flake.nix` and then its parents up to the one that holds
+  `.git`, and the bytes of the flake and of the `flake.lock` beside it enter
+  the key. A reference that is not a local
   path (`github:…`, `nixpkgs#hello`) still hashes its text alone, and a file
   that is not a flake still keeps its content in the key. No process is
   started and nothing is fetched to compute a key, so a file the flake
@@ -34,9 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   invalidate outputs. **The keys of Nix rules change once with this release**;
   the keys of every other rule are unchanged (#112)
 - **On Ray, the DAG driver creates the parent directory of every declared
-  output on the worker.** A rule whose output was in a directory that did not exist yet
-  failed — `No such file or directory` for a `shell` rule, `FileNotFoundError`
-  in the wrapper for a `call` rule — where the local executor creates it in
+  output on the worker.** A rule whose output was in a directory that did not
+  exist yet failed — `No such file or directory` for a `shell` rule,
+  `FileNotFoundError` in the wrapper for a `call` rule — where the local executor creates it in
   `prepare_workspace`. The driver now creates it before the command and on
   each attempt; a directory it cannot create fails the job, is recorded like
   any other failure, and the error names the directory

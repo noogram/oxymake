@@ -249,7 +249,7 @@ specification changes:
   cache key follows the flake the reference designates: its `flake.nix` and
   the `flake.lock` beside it, so `nix flake update` or an edited flake
   recomputes the rule. The `#attribute` and the `?query` are not part of the
-  path, a `path:` prefix is accepted, and a directory with no `flake.nix` is
+  path, except `dir=`; a `path:` or `git+file:` prefix is accepted, and a directory with no `flake.nix` is
   searched upwards as Nix searches it, up to the one that holds `.git`. A
   reference that is not a local path (`github:…`, `nixpkgs#hello`) hashes its
   text alone. A file the flake `import`s is **not** read: declare it as an

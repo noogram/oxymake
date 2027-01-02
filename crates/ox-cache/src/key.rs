@@ -317,36 +317,39 @@ fn hash_nix_flake(hasher: &mut Hasher, reference: &str, base: &Path) {
 /// The `flake.nix` a Nix reference designates, when it names one under `base`.
 ///
 /// The reference is a flake reference, not a path: an `#attribute` and a
-/// `?query` are not part of it, `path:` is a prefix a path may carry, and any
-/// other scheme (`github:`, `git+https:`) names nothing on this machine. A
-/// bare name is read only when it is a regular file, so `nixpkgs#hello` stays
-/// a registry entry even beside a `nixpkgs/` directory. A directory is
-/// searched for `flake.nix`, then its parents, as Nix does, up to and
-/// including the one that holds `.git`.
+/// `?query` are not part of it, except `dir=`, which names a directory inside
+/// it. `path:` and `git+file:` are prefixes a path may carry, and any other
+/// scheme (`github:`, `git+https:`) names nothing on this machine. A name
+/// without a dot is a registry entry: `nixpkgs#hello` reads nothing even
+/// beside a `nixpkgs/` directory. A directory is searched for `flake.nix`,
+/// then its parents, as Nix does, up to and including the one that holds
+/// `.git`.
 fn nix_flake_file(reference: &str, base: &Path) -> Option<PathBuf> {
     let reference = reference
         .split_once('#')
         .map_or(reference, |(head, _)| head);
-    let reference = reference
-        .split_once('?')
-        .map_or(reference, |(head, _)| head);
-    let (reference, explicit) = match reference.strip_prefix("path:") {
-        Some(rest) => (rest, true),
-        None => (reference, false),
-    };
-    if reference.is_empty() {
-        return None;
-    }
-    let written_as_a_path = explicit
-        || reference == "."
-        || reference == ".."
-        || reference.starts_with("./")
-        || reference.starts_with("../")
-        || reference.starts_with('/');
+    let (reference, query) = reference.split_once('?').unwrap_or((reference, ""));
+    let inner = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("dir="))
+        .unwrap_or("");
+    let local = ["path://", "path:", "git+file://", "git+file:"]
+        .iter()
+        .find_map(|scheme| reference.strip_prefix(scheme));
+    let reference = local.unwrap_or(reference);
+    // `#devShell` alone is the flake of the working directory. A registry
+    // name has no dot, so one in the first component makes it a path.
+    let written_as_a_path = local.is_some()
+        || reference.is_empty()
+        || reference.starts_with('/')
+        || reference
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains('.') && !first.contains(':'));
     if !written_as_a_path && reference.contains(':') {
         return None;
     }
-    let path = lexical_normalize(&base.join(reference));
+    let path = lexical_normalize(&base.join(reference).join(inner));
     let metadata = std::fs::metadata(&path).ok()?;
     if metadata.is_file() {
         return Some(path);
@@ -801,6 +804,13 @@ mod tests {
             (format!("path:{}", sub.display()), sub.clone()),
             ("path:sub".into(), sub.clone()),
             (".?ref=main#devShell".into(), project.clone()),
+            (".?ref=main&dir=sub#devShell".into(), sub.clone()),
+            (
+                format!("git+file://{}?dir=sub", project.display()),
+                sub.clone(),
+            ),
+            ("git+file:.".into(), project.clone()),
+            ("#devShell".into(), project.clone()),
         ];
         for (reference, holder) in forms {
             let before = flake_hash(&reference, dir.path());
@@ -875,7 +885,12 @@ mod tests {
         // A registry name is not the directory of that name, even when that
         // directory holds a flake.
         let nixpkgs = flake_project(dir.path(), "nixpkgs");
-        for reference in ["github:NixOS/nixpkgs#hello", "nixpkgs#hello", "nixpkgs"] {
+        for reference in [
+            "github:NixOS/nixpkgs#hello",
+            "git+https://example.org/nixpkgs",
+            "nixpkgs#hello",
+            "nixpkgs",
+        ] {
             let before = flake_hash(reference, dir.path());
             std::fs::write(nixpkgs.join("flake.lock"), "{ \"nodes\": { \"y\": {} } }\n").unwrap();
             assert_eq!(
