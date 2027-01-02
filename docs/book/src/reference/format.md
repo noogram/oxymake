@@ -13,7 +13,6 @@ ox_version = ">=0.7.0"       # Minimum capable binary, not a reproducibility pin
 Absent `format_version` selects legacy schema 1. Only `"1"` and `"2"` are
 supported. Schema 1 leaves `ox_version` informational and warns for each file
 that no binary requirement is enforced; its resource identity is unchanged.
-
 Schema 2 requires exactly `>=MAJOR.MINOR.PATCH` with canonical decimal version
 components, for example `>=0.7.0`. Missing requirements, shorthand (`0.1`), other
 comparators, ranges, prerelease/build suffixes, and an unsatisfied minimum are
@@ -685,6 +684,9 @@ leave RSS and CPU absent.
 ### Conditional Guards
 
 ```toml
+[config]
+selected_seeds = ["1", "3"]
+
 [rule.expensive]
 output = ["results/{seed}.txt"]
 shell = "compute {seed}"
@@ -693,7 +695,10 @@ when = { op = "in", field = "seed", values = ["@selected_seeds"] }
 
 Guards are evaluated at DAG resolution time. Jobs whose guard is false are
 never created. The operators are listed in
-[Conditions](./expressions.md#conditions-when).
+[Conditions](./expressions.md#conditions-when). A guard that names a list, a
+wildcard or a regular expression that does not exist is refused under schema 2
+and warned about under schema 1; see
+[What a condition may name](./expressions.md#what-a-condition-may-name).
 
 ## Include Directives
 

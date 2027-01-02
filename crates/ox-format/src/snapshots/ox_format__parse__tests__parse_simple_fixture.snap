@@ -1,6 +1,5 @@
 ---
 source: crates/ox-format/src/parse.rs
-assertion_line: 2052
 expression: wf
 ---
 Workflow {
@@ -135,4 +134,15 @@ Workflow {
     resource_classes: {},
     resource_class_origins: {},
     rule_resource_classes: {},
+    rule_origins: {
+        "all": RuleOrigin {
+            file: "tests/fixtures/simple/Oxymakefile.toml",
+            format_version: "1",
+        },
+        "process": RuleOrigin {
+            file: "tests/fixtures/simple/Oxymakefile.toml",
+            format_version: "1",
+        },
+    },
+    guard_defects: [],
 }

@@ -286,9 +286,7 @@ fn handle_plan(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         })));
     }
 
-    let content = std::fs::read_to_string(&file).context("cannot read Oxymakefile.toml")?;
-    let workflow = ox_format::parse::parse_workflow(&content, &file)
-        .context("parse error in Oxymakefile.toml")?;
+    let workflow = load_workflow(&file).context("parse error in Oxymakefile.toml")?;
 
     // Validate
     if let Err(errs) = ox_format::validate::validate(&workflow) {
@@ -541,8 +539,7 @@ fn handle_lint(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallResul
         })));
     }
 
-    let content = std::fs::read_to_string(&file)?;
-    let workflow = match ox_format::parse::parse_workflow(&content, &file) {
+    let workflow = match load_workflow(&file) {
         Ok(wf) => wf,
         Err(e) => {
             return Ok(ToolCallResult::json(&json!({
@@ -589,8 +586,7 @@ fn handle_explain(args: &serde_json::Value, workdir: &Path) -> Result<ToolCallRe
         })));
     }
 
-    let content = std::fs::read_to_string(&file)?;
-    let workflow = ox_format::parse::parse_workflow(&content, &file)?;
+    let workflow = load_workflow(&file)?;
 
     let config = build_config(&workflow);
     let existing_files = ox_api::resolution::discover_source_files(&file, &workflow, &config, true);
@@ -739,6 +735,21 @@ fn read_tail(path: &Path, max_lines: usize) -> String {
 
 fn build_config(workflow: &ox_format::parse::Workflow) -> ox_core::resolver::Config {
     ox_format::targets::workflow_config(workflow)
+}
+
+/// Read a workflow the way the CLI does: parse it, then judge its `when`
+/// conditions on the configuration it will be resolved with. The server has
+/// no `--set` and no `--profile`, so that is the file's own configuration
+/// (#107).
+fn load_workflow(file: &Path) -> Result<ox_format::parse::Workflow, ox_core::error::ParseError> {
+    let content = std::fs::read_to_string(file).map_err(|e| ox_core::error::ParseError::Toml {
+        file: file.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    let mut workflow = ox_format::parse::parse_workflow(&content, file)?;
+    let warnings = ox_format::guards::check(&workflow, &build_config(&workflow))?;
+    workflow.warnings.extend(warnings);
+    Ok(workflow)
 }
 
 fn resolve_targets_from_workflow(
@@ -949,6 +960,8 @@ mod tests {
             resource_classes: Default::default(),
             resource_class_origins: Default::default(),
             rule_resource_classes: Default::default(),
+            rule_origins: Default::default(),
+            guard_defects: Vec::new(),
         }
     }
 

@@ -10,6 +10,7 @@ description = "Oxymakefile.toml parser — turns TOML into Vec<Rule>"
 
 [dependencies]
 ox-core = { path = "../ox-core" }
+regex.workspace = true
 toml.workspace = true
 serde.workspace = true
 thiserror.workspace = true

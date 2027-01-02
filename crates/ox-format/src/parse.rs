@@ -65,6 +65,45 @@ pub struct Workflow {
     /// Rule-to-class references retained after effective resources are resolved.
     #[doc(hidden)]
     pub rule_resource_classes: BTreeMap<String, String>,
+    /// The file each rule is written in, and the schema that file declares.
+    /// A rule of an included file is named by that file, and keeps its own
+    /// schema: a schema 1 include still only warns (#107).
+    #[doc(hidden)]
+    pub rule_origins: BTreeMap<String, RuleOrigin>,
+    /// Mistakes in a `when` that the parser found and could not keep in the
+    /// [`GuardExpr`]: an element of `values` that is not a string is dropped
+    /// before the rule exists (#107).
+    #[doc(hidden)]
+    pub guard_defects: Vec<crate::guards::Defect>,
+}
+
+/// Where a rule is written, for the messages about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleOrigin {
+    /// The file that declares the rule.
+    pub file: PathBuf,
+    /// The `format_version` that file declares.
+    pub format_version: String,
+}
+
+impl Workflow {
+    /// The file the named rule is written in — the root file when the rule
+    /// has no recorded origin (a workflow built in memory).
+    pub fn rule_file(&self, rule: &str) -> PathBuf {
+        self.rule_origins
+            .get(rule)
+            .map(|origin| origin.file.clone())
+            .unwrap_or_default()
+    }
+
+    /// The schema of the file the named rule is written in, which decides
+    /// whether a defect refuses the file or only warns.
+    pub fn rule_format_version(&self, rule: &str) -> &str {
+        self.rule_origins
+            .get(rule)
+            .map(|origin| origin.format_version.as_str())
+            .unwrap_or(&self.format_version)
+    }
 }
 
 /// Executor-specific configuration sections from the Oxymakefile.
@@ -484,6 +523,8 @@ fn parse_workflow_inner(
 
     let mut rules = Vec::new();
     let mut rule_resource_classes = BTreeMap::new();
+    let mut rule_origins = BTreeMap::new();
+    let mut guard_defects = Vec::new();
     for (name, raw_rule) in &raw.rule {
         if format_version == "2" {
             validate_resource_aliases(
@@ -499,7 +540,20 @@ fn parse_workflow_inner(
                 rule_resource_classes.insert(name.clone(), class.to_owned());
             }
         }
-        let mut rule = parse_rule(name, raw_rule, file_path, &format_version)?;
+        let mut rule = parse_rule(
+            name,
+            raw_rule,
+            file_path,
+            &format_version,
+            &mut guard_defects,
+        )?;
+        rule_origins.insert(
+            name.clone(),
+            RuleOrigin {
+                file: file_path.to_path_buf(),
+                format_version: format_version.clone(),
+            },
+        );
         // Inherit global environment if rule doesn't specify one.
         if rule.environment.is_none() {
             rule.environment = global_environment.clone();
@@ -656,6 +710,8 @@ fn parse_workflow_inner(
         resource_classes,
         resource_class_origins,
         rule_resource_classes,
+        rule_origins,
+        guard_defects,
     };
 
     expand_includes(&mut workflow, base_dir, file_path, visited, sources)?;
@@ -707,6 +763,12 @@ fn expand_includes(
         let inc_wf = parse_workflow_inner(inc_content, &inc_path, visited, sources)?;
         visited.pop();
         workflow.warnings.extend(inc_wf.warnings.iter().cloned());
+        workflow
+            .guard_defects
+            .extend(inc_wf.guard_defects.iter().cloned());
+        for (name, origin) in &inc_wf.rule_origins {
+            workflow.rule_origins.insert(name.clone(), origin.clone());
+        }
 
         // Root-only sections: reject rather than silently drop.
         if !inc_wf.profiles.is_empty() {
@@ -1178,6 +1240,7 @@ fn parse_rule(
     raw: &RawRule,
     file_path: &Path,
     format_version: &str,
+    defects: &mut Vec<crate::guards::Defect>,
 ) -> Result<Rule, ParseError> {
     if let Some(value) = &raw.executor
         && value != "local"
@@ -1216,7 +1279,11 @@ fn parse_rule(
         parse_error_strategy(&raw.error_strategy)?
     };
     let timeout = raw.timeout.as_deref().and_then(parse_duration);
-    let when = raw.when.as_ref().map(parse_guard_expr).transpose()?;
+    let when = raw
+        .when
+        .as_ref()
+        .map(|value| parse_guard_expr(value, name, file_path, defects))
+        .transpose()?;
     let log = raw
         .log
         .as_ref()
@@ -1320,7 +1387,12 @@ fn parse_rule(
 /// when = { op = "or", conditions = [...] }
 /// when = { op = "not", condition = { op = "env_set", var = "CI" } }
 /// ```
-fn parse_guard_expr(value: &toml::Value) -> Result<GuardExpr, ParseError> {
+fn parse_guard_expr(
+    value: &toml::Value,
+    rule: &str,
+    file_path: &Path,
+    defects: &mut Vec<crate::guards::Defect>,
+) -> Result<GuardExpr, ParseError> {
     let tbl = value.as_table().ok_or_else(|| ParseError::InvalidField {
         field: "when".into(),
         reason: "expected a table with an 'op' key".into(),
@@ -1347,12 +1419,12 @@ fn parse_guard_expr(value: &toml::Value) -> Result<GuardExpr, ParseError> {
         }
         "in" => {
             let field = require_str(tbl, "field", "when")?;
-            let values = require_str_array(tbl, "values", "when")?;
+            let values = require_str_array(tbl, "values", "when", rule, file_path, defects)?;
             Ok(GuardExpr::In { field, values })
         }
         "not_in" => {
             let field = require_str(tbl, "field", "when")?;
-            let values = require_str_array(tbl, "values", "when")?;
+            let values = require_str_array(tbl, "values", "when", rule, file_path, defects)?;
             Ok(GuardExpr::NotIn { field, values })
         }
         "regex" => {
@@ -1379,11 +1451,13 @@ fn parse_guard_expr(value: &toml::Value) -> Result<GuardExpr, ParseError> {
             Ok(GuardExpr::FileExists { path })
         }
         "and" => {
-            let conditions = require_guard_array(tbl, "conditions", "when")?;
+            let conditions =
+                require_guard_array(tbl, "conditions", "when", rule, file_path, defects)?;
             Ok(GuardExpr::And { conditions })
         }
         "or" => {
-            let conditions = require_guard_array(tbl, "conditions", "when")?;
+            let conditions =
+                require_guard_array(tbl, "conditions", "when", rule, file_path, defects)?;
             Ok(GuardExpr::Or { conditions })
         }
         "not" => {
@@ -1393,7 +1467,7 @@ fn parse_guard_expr(value: &toml::Value) -> Result<GuardExpr, ParseError> {
                     field: "when.condition".into(),
                     reason: "missing 'condition' for 'not' op".into(),
                 })?;
-            let condition = parse_guard_expr(inner)?;
+            let condition = parse_guard_expr(inner, rule, file_path, defects)?;
             Ok(GuardExpr::Not {
                 condition: Box::new(condition),
             })
@@ -1419,10 +1493,16 @@ fn require_str(
         })
 }
 
+/// An element that is not a string is dropped, as it always was, and
+/// recorded: a `values = [1, 3]` left the guard with an empty list, so the
+/// rule matched nothing and said nothing (#107).
 fn require_str_array(
     tbl: &toml::map::Map<String, toml::Value>,
     key: &str,
     context: &str,
+    rule: &str,
+    file_path: &Path,
+    defects: &mut Vec<crate::guards::Defect>,
 ) -> Result<Vec<String>, ParseError> {
     let arr = tbl
         .get(key)
@@ -1431,16 +1511,30 @@ fn require_str_array(
             field: format!("{context}.{key}"),
             reason: format!("missing or non-array '{key}'"),
         })?;
-    Ok(arr
-        .iter()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect())
+    let mut values = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item.as_str() {
+            Some(text) => values.push(text.to_owned()),
+            None => defects.push(crate::guards::Defect {
+                file: file_path.to_path_buf(),
+                rule: rule.to_owned(),
+                key: format!("{context}.{key}"),
+                value: item.to_string(),
+                reason: "not a string; a condition compares wildcard values, which are strings"
+                    .to_owned(),
+            }),
+        }
+    }
+    Ok(values)
 }
 
 fn require_guard_array(
     tbl: &toml::map::Map<String, toml::Value>,
     key: &str,
     context: &str,
+    rule: &str,
+    file_path: &Path,
+    defects: &mut Vec<crate::guards::Defect>,
 ) -> Result<Vec<GuardExpr>, ParseError> {
     let arr = tbl
         .get(key)
@@ -1449,7 +1543,9 @@ fn require_guard_array(
             field: format!("{context}.{key}"),
             reason: format!("missing or non-array '{key}'"),
         })?;
-    arr.iter().map(parse_guard_expr).collect()
+    arr.iter()
+        .map(|item| parse_guard_expr(item, rule, file_path, defects))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2104,6 +2200,11 @@ mod tests {
                 path.to_str().unwrap(),
                 &format!("tests/fixtures/{name}/Oxymakefile.toml"),
             );
+        }
+        let root = path.parent().unwrap().to_str().unwrap().to_owned();
+        for origin in workflow.rule_origins.values_mut() {
+            let file = origin.file.to_str().unwrap();
+            origin.file = PathBuf::from(file.replace(&root, &format!("tests/fixtures/{name}")));
         }
         workflow
     }

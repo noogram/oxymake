@@ -103,7 +103,10 @@ impl SessionBuilder {
         }
         ox_format::targets::resolve_resources(&mut workflow, &config);
 
-        // 4. Validate.
+        // 4. Validate. A `when` is judged on the configuration above, so a
+        // list an override provides is not a mistake (#107).
+        let warnings = ox_format::guards::check(&workflow, &config)?;
+        workflow.warnings.extend(warnings);
         ox_format::validate::validate(&workflow).map_err(ApiError::Validation)?;
 
         // 5. Determine targets — shared implementation with the CLI and

@@ -21,25 +21,51 @@ pub fn load_workflow_with(
     profile: Option<&str>,
     overrides: &[String],
 ) -> Result<(Workflow, Config)> {
+    load(path, profile, overrides, Report::Stderr)
+}
+
+/// Load with diagnostics returned for structured output instead of stderr.
+pub fn load_workflow_quiet(path: &Path) -> Result<Workflow> {
+    Ok(load(path, None, &[], Report::Collect)?.0)
+}
+
+/// Where the warnings of a load go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// Printed once, for a person, on stderr.
+    Stderr,
+    /// Left in `workflow.warnings` for the command to place itself.
+    Collect,
+}
+
+/// The one load every command goes through.
+///
+/// The checks a file must pass run here, once, with the configuration the
+/// command will really resolve the rules with — the file's own values, those
+/// of the included files, of `--profile`, then of `--set`. A mistake in a
+/// `when` is refused under schema 2 and warned about under schema 1 (#107).
+fn load(
+    path: &Path,
+    profile: Option<&str>,
+    overrides: &[String],
+    report: Report,
+) -> Result<(Workflow, Config)> {
     let mut workflow = parse(path)?;
-    for warning in &workflow.warnings {
-        eprintln!("warning: {warning}");
-    }
     let mut config = workflow_config(&workflow);
     if let Some(name) = profile {
         apply_profile_config(&mut config, resolve_profile(&workflow, name)?);
     }
     apply_overrides(&mut config, overrides);
+    let warnings = ox_format::guards::check(&workflow, &config)
+        .with_context(|| format!("parse error in {}", path.display()))?;
+    workflow.warnings.extend(warnings);
+    if report == Report::Stderr {
+        for warning in &workflow.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
     resolve_resources(&mut workflow, &config);
     Ok((workflow, config))
-}
-
-/// Load with diagnostics returned for structured output instead of stderr.
-pub fn load_workflow_quiet(path: &Path) -> Result<Workflow> {
-    let mut workflow = parse(path)?;
-    let config = workflow_config(&workflow);
-    resolve_resources(&mut workflow, &config);
-    Ok(workflow)
 }
 
 fn parse(path: &Path) -> Result<Workflow> {

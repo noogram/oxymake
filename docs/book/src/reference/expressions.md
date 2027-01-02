@@ -48,6 +48,38 @@ when = { op = "and", conditions = [
 ] }
 ```
 
+### What a condition may name
+
+A condition that names something that does not exist used to read as `false`
+— or as `true` under `not_in` and `not_eq`. The rule then produced no job, or
+applied to every job, and said nothing. Four mistakes are now found before
+any evaluation, at every depth of `and`, `or` and `not`:
+
+| Written | Refused because |
+|---------|-----------------|
+| `values = ["@typo"]` | the configuration of the run has no list `typo` |
+| `values = [1, 3]` | an element is not a string |
+| `field = "nosuch"` | no output pattern of the rule has a wildcard `nosuch` |
+| `pattern = "["` | the regular expression does not compile |
+
+`field` is judged against the wildcards of the rule's **output** patterns,
+`{config.X}` substituted, plus the names of its `wildcard_constraints`: those
+are the names the evaluation binds. A rule with no output is never chosen as
+a producer, so its condition is never evaluated and its `field` is not judged.
+
+The list is judged against the configuration the command will really use: the
+`[config]` of the file, the `[config]` of every included file, the `set` of
+the `--profile` in effect, then `--set`. A list `--set` provides is not a
+mistake — but note that `--set name=a,b` defines a list while `--set name=a`
+defines a scalar, which `"@name"` does not read.
+
+Under `format_version = "2"` each of the four refuses the file, naming the
+file, the rule, the key and the value, with the exit code and the `--json`
+envelope of the other errors of that kind. Under schema 1 each is a warning
+on stderr, printed once per command, and the evaluation is unchanged. A rule
+written in a schema 1 included file keeps schema 1's answer even when the
+root file is schema 2.
+
 ## Placeholders
 
 | Placeholder | Replaced by |
