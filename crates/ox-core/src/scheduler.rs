@@ -7038,6 +7038,47 @@ mod tests {
         assert_eq!(state.memory_used_bytes(), 0);
     }
 
+    /// Bytes an executor supplied are held only for an output with a right to
+    /// memory. For the others they are dropped, and the output is the file.
+    #[test]
+    fn supplied_bytes_are_dropped_for_an_output_not_eligible_for_memory() {
+        use crate::model::MaterializePolicy;
+
+        for (case, policy, on_critical_path, budget) in [
+            ("no budget", MaterializePolicy::Auto, true, 0),
+            (
+                "off the critical path",
+                MaterializePolicy::Auto,
+                false,
+                1024,
+            ),
+            ("always", MaterializePolicy::Always, true, 1024),
+        ] {
+            let mut jobs = vec![make_job("j1", "rule", vec![], vec!["out.bin"])];
+            jobs[0].outputs[0].materialize = policy;
+
+            let graph = JobGraph::build(jobs.clone()).unwrap();
+            let job_ids = graph.job_ids();
+            let mut state = Frontier::new(
+                &job_ids,
+                &graph,
+                budget,
+                None,
+                ResourceBudget::new(BTreeMap::new()),
+            );
+            let mem_map = crate::memory_map::OutputMemoryMap::new();
+            mem_map.put("out.bin".into(), Arc::from(vec![1u8, 2, 3]));
+
+            let _ = state.register_materializations(&jobs[0], on_critical_path, Some(&mem_map));
+
+            let mat_set = state.output_mats.get("out.bin").unwrap();
+            assert!(!mat_set.has_in_memory(), "{case}");
+            assert!(mat_set.has_disk_fallback(), "{case}");
+            assert!(state.memory_store.is_empty(), "{case}");
+            assert_eq!(mem_map.len(), 0, "{case}: the bytes are dropped");
+        }
+    }
+
     /// A whole run whose job really writes its `never` file output, with a
     /// memory map and an executor that supplies no bytes: the run keeps
     /// nothing in memory and the consumer reads the file (#120).

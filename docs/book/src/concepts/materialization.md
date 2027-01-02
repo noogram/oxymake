@@ -57,8 +57,8 @@ rules, and its other modes write their own files.
 Passing a value through Ray's object store is not implemented. If you declared
 `never` to save a disk write, nothing is saved: the file is written, and the
 rule that reads it reads that file. Up to 0.11.0 a local run also read the
-finished file back into memory and kept it there, which cost the size of the
-output and saved no write
+finished file back into memory and kept it there until the end of the run,
+which saved no write
 ([#120](https://github.com/noogram/oxymake/issues/120)). Remove the value.
 
 ## Next Steps
