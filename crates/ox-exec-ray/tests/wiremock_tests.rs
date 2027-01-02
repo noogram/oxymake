@@ -666,7 +666,7 @@ async fn test_call_mode_submit_and_succeed() {
 }
 
 #[tokio::test]
-async fn test_call_mode_in_memory_outputs() {
+async fn test_call_mode_in_memory_input_and_file_output() {
     let mock_server = MockServer::start().await;
     let tmp = tempfile::tempdir().unwrap();
 

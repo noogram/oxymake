@@ -2,7 +2,8 @@
 
 > **Full research archived to vault:** `vault/research/oxymake/oxymake-ray-executor-design.md`
 
-**Status:** Implemented — Phase 1 (core executor) and Phase 2 (object store) complete; Phase 3 (advanced features) infrastructure in place
+**Status:** Implemented — Phase 1 (core executor) complete; Phase 2 (object store) not implemented: every
+declared output is written to the shared filesystem ([#105](https://github.com/noogram/oxymake/issues/105)); Phase 3 (advanced features) infrastructure in place
 **Issue:** ox-rv69
 
 ## Summary
@@ -58,6 +59,11 @@ Ray Core's `ray.remote()` in-process.
 - Jobs API supports runtime environments (conda, pip, containers)
 
 ### Object store integration for MaterializePolicy
+
+> **Not implemented.** The table below is the original intent. Up to 0.11.0 the
+> wrapper put a value in the object store and nothing read it back, so the
+> output was lost (#105). Every value now writes the file; see
+> [Materialization Policy](../book/src/concepts/materialization.md).
 
 **Decision:** Map OxyMake's `MaterializePolicy` to Ray's object store:
 

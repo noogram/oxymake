@@ -31,17 +31,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   *output* of a Ray `call` job is now refused instead of silently dropped (no
   workflow file produces one). The wrapper imports `ray` only to read an
   object-store input, so a `call` rule inside a declared environment no longer
-  needs `ray` in that environment (#105)
-- **A `materialize` value that has no effect is named.** On every executor a
-  declared output is written to disk, so `auto`, `never` and `final` saved no
-  disk write and lost no result, and nothing said so. Every command that loads
-  a workflow now warns once per rule, naming the rule, the output and the value
-  as written, under both schemas — for example, rule `one` with
-  `materialize = "never"` on output `mid.json` is told that the value has no
-  effect and the output is written to disk on every executor. A rule with
-  several such outputs names each on that one line, with its own value, and a
-  rule is named once whatever the number of jobs it expands to. The warning
-  goes to stderr, never to the stdout of `--json`; `ox lint --json` returns it
+  needs `ray` in that environment; it no longer calls `ray.init()` before it
+  imports the function's module either, so a function that uses Ray itself
+  calls it. As for `always`, and as on the local executor, what the function
+  returns is written over a file it wrote there itself: a function that
+  returned `None` and relied on `never` to keep its own file now leaves `null`
+  in a JSON output (#105)
+- **A `materialize` value that saves no disk write is named.** On every
+  executor a declared output is written to disk, so `auto`, `never` and `final`
+  save no disk write, and nothing said so. `ox run`, `ox plan`,
+  `ox dag`, `ox lint`, `ox explain` and `ox export` now warn once per rule,
+  naming the rule, the output and the value as written, under both schemas —
+  for example, rule `one` with `materialize = "never"` on output `mid.json` is
+  told that the value saves no disk write and the output is written to disk on
+  every executor. A rule with several such outputs names each on that one
+  line, with its own value, and a rule is named once whatever the number of
+  jobs it expands to. The warning goes to stderr, never to the stdout of `--json`; `ox lint --json` returns it
   in `warnings`, the MCP tool `ox_lint` among its `diagnostics`, and `ox_plan`
   and `ox_explain` in `warnings`. `materialize = "always"`, written out, gets
   none. The value is still accepted, and it does not enter the cache key: a

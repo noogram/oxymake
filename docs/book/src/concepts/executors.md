@@ -131,7 +131,7 @@ Jobs API and array paths do not reserve memory.
 Rules exchange files on the shared filesystem: a declared output is written
 there and checked, whatever its `materialize` says. Nothing else carries a
 value from one rule to the next, so a value other than `always` saves no disk
-write and is reported as having no effect
+write and is reported as saving no disk write
 ([#105](https://github.com/noogram/oxymake/issues/105),
 [#106](https://github.com/noogram/oxymake/issues/106)).
 

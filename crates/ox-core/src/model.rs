@@ -328,11 +328,11 @@ impl fmt::Display for OutputLifecycle {
 
 /// What an output asks of the disk.
 ///
-/// Only [`Always`](Self::Always) has an effect. Every executor writes and
-/// checks a declared output whatever the value, and nothing else carries a
-/// value from one rule to the next, so the other three are accepted, recorded
-/// and reported as having no effect (#105, #106). Their documented meaning
-/// below is the intent, not the behaviour.
+/// Every executor writes and checks a declared output whatever the value, so
+/// the other three save no disk write, and the user is told so (#105, #106).
+/// Their documented meaning below is the intent, not the behaviour. The local
+/// scheduler still reads the value: it keeps a copy of a `Never` output in
+/// memory, and of an `Auto` or `Final` one under a memory budget.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterializePolicy {

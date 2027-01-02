@@ -194,8 +194,8 @@ bump and a `CHANGELOG.md` entry:
   local execution and Ray shell, script and inline `run` tasks.
 - `materialize` (`always`, `auto`, `never`, `final`) on an output descriptor —
   accepted and recorded; every executor writes the declared file whatever the
-  value, and a value other than `always` is reported as having no effect
-  (#105, #106).
+  value, and a value other than `always` is reported as saving no disk
+  write (#105, #106).
 - `cache_platform` (`exact`, `any`) — per-rule cross-platform cache reuse policy.
 - Any TOML field not in the list above is **experimental** and may be
   removed without a deprecation window.

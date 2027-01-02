@@ -437,7 +437,7 @@ resources = { cpu = 4, mem_gb = 8 }
 The wrapper writes each declared output to the shared filesystem with its
 codec, whatever the output's `materialize` says, and the driver then checks it.
 Nothing else hands a value to the next rule: a value other than `always` saves
-no disk write, and each is reported as having no effect
+no disk write, and each is reported as saving no disk write
 ([#105](https://github.com/noogram/oxymake/issues/105),
 [#106](https://github.com/noogram/oxymake/issues/106)). Up to 0.11.0 such an
 output was put in Ray's object store and never written, while no code read the
@@ -654,7 +654,9 @@ A `call` rule's wrapper reads its inputs and writes its outputs with their
 codecs, and imports `ray` only for an object-store input, which no workflow
 file produces. Outside a declared environment it runs under the interpreter
 `--ray-python` names; *inside* one it runs under that environment's `python3`,
-which therefore needs the codec's packages, but not `ray`.
+which therefore needs the codec's packages, but not `ray`. It does not connect
+to Ray either: a function that uses Ray itself calls `ray.init()` first. Up to
+0.11.0 the wrapper had called it before importing the function's module.
 
 The wrapper is written beside the driver, under `.oxymake/runs/<run>/`, and
 Python puts a script's own directory on `sys.path`, not the working directory.

@@ -4,8 +4,8 @@
 //! No executor keeps a declared file off the disk: on the local executor the
 //! four values have always given the same result, and on Ray a value other
 //! than `always` used to lose the output. The value is still read and still
-//! accepted; it is now reported as having no effect, once per rule, on
-//! stderr, and returned by `ox lint --json` in its `warnings`.
+//! accepted; it is now reported as saving no disk write, once per
+//! rule, on stderr and returned by `ox lint --json` in its `warnings`.
 use std::fs;
 use std::process::Command;
 
@@ -108,7 +108,7 @@ fn ox(dir: &TempDir, args: &[&str]) -> std::process::Output {
 /// One line per rule on stderr, naming the rule, the output and the value as
 /// written, for each value and under both schemas. `always` gets none.
 #[test]
-fn a_materialize_without_effect_is_named_once_per_rule() {
+fn a_materialize_that_saves_no_write_is_named_once_per_rule() {
     for version in ["1", "2"] {
         for value in ["auto", "never", "final"] {
             let dir = project(version, value, None);
@@ -125,7 +125,7 @@ fn a_materialize_without_effect_is_named_once_per_rule() {
                 said[0].contains(&format!("`materialize = \"{value}\"` on output `mid.json`")),
                 "{said:?}"
             );
-            assert!(said[0].contains("has no effect"), "{said:?}");
+            assert!(said[0].contains("saves no disk write"), "{said:?}");
             assert!(
                 said[0].contains("written to disk on every executor"),
                 "{said:?}"

@@ -704,9 +704,9 @@ fn parse_workflow_inner(
     } else {
         Vec::new()
     };
-    // The same for every schema: the value is read and then changes nothing.
+    // The same for every schema: the value is read, and the file is written all the same.
     let mut warnings = warnings;
-    for warning in materialize_without_effect(&rules, file_path) {
+    for warning in materialize_saves_no_write(&rules, file_path) {
         tracing::warn!("{warning}");
         warnings.push(warning);
     }
@@ -1381,7 +1381,7 @@ fn parse_rule(
 }
 
 // ---------------------------------------------------------------------------
-// A `materialize` that changes nothing (#106)
+// A `materialize` that saves no disk write (#106)
 // ---------------------------------------------------------------------------
 
 /// One warning per rule that declares an output with a `materialize` other
@@ -1390,10 +1390,12 @@ fn parse_rule(
 /// No executor keeps a declared file off the disk: a `call` rule's wrapper
 /// writes each output with its codec, and a `shell`, `run` or `script` rule
 /// writes its own files. `auto`, `never` and `final` therefore save no disk
-/// write and lose no result; the value is read, accepted, and has no effect.
+/// write and lose no result. The value is not inert for all that: the local
+/// scheduler keeps a `never` output in memory beside its file, and the other
+/// two under `--memory-budget`, so the warning speaks of the disk only.
 /// It is said once per rule, whatever the schema and whatever executor the
 /// run will use, because it is a property of the file (#105, #106).
-fn materialize_without_effect(rules: &[Rule], file_path: &Path) -> Vec<String> {
+fn materialize_saves_no_write(rules: &[Rule], file_path: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     for rule in rules {
         let named: Vec<String> = rule
@@ -1411,11 +1413,11 @@ fn materialize_without_effect(rules: &[Rule], file_path: &Path) -> Vec<String> {
             continue;
         };
         warnings.push(format!(
-            "{}: rule `{}`: {} {} no effect; the output{} written to disk on every executor",
+            "{}: rule `{}`: {} {} no disk write; the output{} written to disk on every executor",
             file_path.display(),
             rule.name,
             named.join(", "),
-            if last == 0 { "has" } else { "have" },
+            if last == 0 { "saves" } else { "save" },
             if last == 0 { " is" } else { "s are" },
         ));
     }
@@ -5436,7 +5438,7 @@ mod materialize_tests {
                     said[0].contains(&format!("`materialize = \"{value}\"` on output `mid.json`")),
                     "{said:?}"
                 );
-                assert!(said[0].contains("has no effect"), "{said:?}");
+                assert!(said[0].contains("saves no disk write"), "{said:?}");
                 assert!(
                     said[0].contains("written to disk on every executor"),
                     "{said:?}"
@@ -5491,7 +5493,7 @@ mod materialize_tests {
             said[0].contains("`materialize = \"auto\"` on output `b.json`"),
             "{said:?}"
         );
-        assert!(said[0].contains("have no effect"), "{said:?}");
+        assert!(said[0].contains("save no disk write"), "{said:?}");
         assert!(said[0].contains("the outputs are written"), "{said:?}");
     }
 }
