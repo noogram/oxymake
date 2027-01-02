@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The CLI reference describes every command and option `ox --help` has.**
+  `ox explain`, `ox serve`, `ox check-consistency`, `ox guide` and `ox logo`
+  had no entry, and neither had `ox run --touch`, `--open-dashboard`,
+  `--ray-address`, `--set`, `--profile`, `--until`, `--omit-from`,
+  `--cache-validation`, `--warm-workers` and the SLURM options,
+  `ox status --ray-address`, `ox logs --db`, `--follow` and `--rule`,
+  `ox clean --all` and `--state-only`, `ox init --force`, `ox top --db`,
+  `--mock` and `--stdin`, `ox cache-export --output`, `ox snapshot create
+  --message`, and the event types of `ox subscribe`
+
 - **`ox export wdl` writes valid WDL 1.0 or refuses; it no longer writes a
   draft.** The command used to emit a file to adapt by hand. It now writes
   WDL that means the same workflow, or fails without writing anything — on
