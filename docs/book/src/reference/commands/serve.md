@@ -63,8 +63,9 @@ edits the Oxymakefile. Those stay on the CLI.
 - It does not execute anything. `ox_plan` reads the cache read-only and reports
   what a run would do.
 - It does not create a project. Serving a directory with no `Oxymakefile.toml`
-  leaves the directory untouched; the tools that need a workflow report the
-  resolution error in their result.
+  leaves the directory untouched; a tool that needs the workflow answers with
+  `{"error": {"code": "OXYMAKEFILE_NOT_FOUND", …}}` in its result content,
+  not with a JSON-RPC error.
 
 ## Example
 

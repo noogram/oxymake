@@ -130,14 +130,20 @@ local executor is accepted and the address is never read.
 
 #### `--touch`
 
-`ox run --touch` runs no command. It updates the modification time of each
-selected output and reports `Touched N job output(s).`, which makes the jobs
-look up to date to the next `ox plan` or `ox run`.
+`ox run --touch` executes no command. For each output of each selected job it
+creates the parent directory, updates the file's modification time if the file
+is there and **creates it empty** if it is not, then records a cache entry
+under the job's current key, with the current inputs as its provenance. It
+reports `Touched N job output(s).`
 
-An output that does not exist is **created empty** rather than built, and a
-subsequent `ox plan` then reports zero jobs. So `--touch` asserts that the
-outputs on disk are the ones the current inputs would produce; it does not
-check that, and on a missing output the assertion is false. Use
+That cache entry is what makes the next `ox plan` report zero jobs, whatever
+`--cache-validation` says: the recorded provenance matches the inputs on disk.
+`--no-cache` suppresses it, and the files are then touched with no effect on
+the next run.
+
+So `--touch` asserts that the outputs on disk are the ones the current inputs
+would produce. It does not check that, and on a missing output the assertion is
+false: an empty file is recorded as this job's result. Use
 [`ox invalidate`](#ox-invalidate) to go the other way.
 
 `-j N` and `--resource-budget` control different limits. `-j N` limits the
@@ -378,19 +384,22 @@ ox explain results/report.html --json
 ox explain -f ../Oxymakefile.toml results/report.html
 ```
 
-The chain is printed producer-last: each entry names the job, its rule, its
-declared inputs and its declared outputs, so a missing or surprising input is
-visible without reading the Oxymakefile. `--json` emits one object with
-`target` and a `chain` array of `{job_id, rule, inputs, outputs}`.
-
-Example, on the workflow `ox init` writes:
+The chain starts at the target: entry `1`, marked `►`, is the job that produces
+it, and the entries after it are its dependencies, upstream. Each names the
+job, its rule, its declared inputs and its declared outputs, so a missing or
+surprising input is visible without reading the Oxymakefile. `--json` emits one
+object with `target` and a `chain` array of `{job_id, rule, inputs, outputs}`,
+in the same order.
 
 ```text
-Dependency chain for: results/A.txt
+Dependency chain for: out/final.txt
 
-► 1. [process-A] rule=process
-     inputs:  [data/A.txt]
-     outputs: [results/A.txt]
+► 1. [step2] rule=step2
+     inputs:  [out/mid.txt]
+     outputs: [out/final.txt]
+  2. [step1] rule=step1
+     inputs:  [src/raw.txt]
+     outputs: [out/mid.txt]
 ```
 
 `ox explain` resolves the argument as a **target**, exactly as `ox run` does:
@@ -398,8 +407,8 @@ an output path a rule produces, or an existing source file. A target no rule
 produces and that is not on disk fails with `failed to resolve targets: …` and
 exit `1`.
 
-`ox explain` reads. It resolves the graph and the cache; it never executes a
-job, writes state, or reads `--set` or `--profile` (see
+`ox explain` reads. It resolves the graph and the cache; it creates no
+`.oxymake/`, never executes a job, and reads neither `--set` nor `--profile` (see
 [what a condition may name](expressions.md#what-a-condition-may-name)).
 
 ### `ox check-consistency`
@@ -442,8 +451,8 @@ the last line: a file that does not parse reports `parse` and nothing after it.
 With `[TARGETS]`, resolution is restricted to what those targets need — the
 `resolve` line then counts fewer jobs — while the rule-level invariants stay
 whole-workflow. The command exits `0` when every invariant holds and `1`
-when one does not, with `--json` as without; it writes nothing and executes
-nothing.
+when one does not, with `--json` as without. It executes nothing and creates no
+`.oxymake/`.
 
 This is a stricter reading of the same workflow than [`ox lint`](#ox-lint),
 which stops at the rule level.
@@ -476,8 +485,8 @@ ox status --ray-address http://127.0.0.1:8265
 - `--run ID` -- A run other than the current one
 - `--group-by rule|stage` -- Group the counts
 - `--ray-address URL` -- Ray dashboard address to read a remote DAG's status
-  from. It is read for a run whose jobs were submitted to Ray; it overrides the
-  address recorded with the run.
+  from. Supplying it also makes `ox status` treat the run as a Ray run: the
+  executor and the address recorded with the run are not consulted.
 
 Every success object from `--json` has top-level integer `"schema_version": 1`,
 including absent state, `--run ID`, `--group-by rule|stage`, and separate Ray
@@ -860,8 +869,9 @@ ox clean --events --yes     # Remove retained NDJSON event logs
 - `--all` -- Widen both halves: clear the **whole** cache instead of only its
   orphan entries, and delete `state.db` outright, which takes the audit trail —
   the run records and job history that [`ox history`](#ox-history) reads — with
-  it. Nothing rebuilds them. `--all` is refused together with `--state`,
-  `--events` and `--state-only`.
+  it. Nothing rebuilds them. `--all` is refused together with `--state` and
+  with `--events`; it is accepted, and widens them, with `--cache-only` and
+  `--state-only`.
 - `--state` -- Delete the `state.db` file without opening it
 - `--events` -- The retained NDJSON event logs (see below)
 - `--dry-run` -- List the planned actions and change nothing
@@ -1000,9 +1010,10 @@ ox subscribe --session-id run-…       # A run other than the most recent
 Every event carries `schema_version`, `ts` and `event`. There is **no**
 rejection event: a gate that is rejected emits `job_cancelled` with reason
 `gate rejected` for the job it held, and one more for each job downstream of
-it (`upstream job <id> was cancelled: its gate was rejected`). `dry_run_job`,
-emitted by `ox run --dry-run`, is written to the same stream but is not a
-`--event-type` value.
+it (`upstream job <id> was cancelled: its gate was rejected`). `dry_run_job`
+and `dry_run_summary` are not in the list and cannot be subscribed to:
+`ox run --dry-run --json` writes them on stdout, and a dry run writes no
+event log.
 
 `--where KEY=VALUE` is repeatable and keeps the events of the jobs that carry
 all the tags given. The tags travel in `job_planned`, emitted for every job of
@@ -1069,7 +1080,8 @@ ox guide                    # Orientation, then where the docs are
 A page of text on stdout: the core loop (`init`, `lint`, `plan`, `run`,
 `status`, `explain`), where the canonical docs live, and what the machine
 interfaces are. It reads no workflow and no state, so it answers in any
-directory. `ox help guide` prints the same text as that command's help.
+directory, and it writes nothing. `ox help guide` prints the same text,
+followed by the command's usage and options.
 
 ### `ox logo`
 
