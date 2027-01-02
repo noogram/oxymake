@@ -279,7 +279,7 @@ consumers receive their normal cache check and may be skipped. A producer whose
 cache key changed still forces its consumers, even when its bytes are identical.
 Changed outputs still
 invalidate consumers transitively. Missing recorded hashes, non-cacheable rules,
-`--no-cache`, and `cache_validation = "mtime"` under `[config]` retain conservative rebuilding.
+`ox run --no-cache`, and `cache_validation = "mtime"` under `[config]` retain conservative rebuilding.
 
 ```bash
 ox plan                     # Show what would run (optimized)
@@ -688,7 +688,7 @@ rotates or removes event logs automatically.
 Cancel running jobs.
 
 ```bash
-ox cancel                   # Cancel all running jobs
+ox cancel                   # Cancel every running and pending job
 ox cancel stats-alice       # Cancel a specific job
 ox cancel --rule stats      # Cancel the jobs of one rule
 ox cancel --where stage=align   # Cancel the jobs that carry a tag

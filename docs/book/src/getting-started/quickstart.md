@@ -41,7 +41,8 @@ Create the Oxymakefile:
 
 ```bash
 cat > Oxymakefile.toml << 'EOF'
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 
 [config]
 samples = ["A", "B"]
@@ -163,7 +164,8 @@ pipeline that uppercases text, then counts characters:
 mkdir pipeline && cd pipeline
 
 cat > Oxymakefile.toml << 'EOF'
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 
 [config]
 names = ["alice", "bob"]
@@ -205,7 +207,8 @@ If a job fails, OxyMake stops and reports the failure:
 
 ```bash
 cat > Oxymakefile.toml << 'EOF'
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 [rule.broken]
 output = ["out.txt"]
 shell = "exit 1"
@@ -222,7 +225,8 @@ one fails:
 
 ```bash
 cat > Oxymakefile.toml << 'EOF'
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 [config]
 items = ["ok", "fail"]
 
@@ -251,7 +255,8 @@ Rules without config variables produce a single job:
 
 ```bash
 cat > Oxymakefile.toml << 'EOF'
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 [rule.greet]
 output = ["greeting.txt"]
 shell = "echo 'Hello OxyMake' > greeting.txt"

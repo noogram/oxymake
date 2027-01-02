@@ -31,7 +31,8 @@ pub struct CancelArgs {
     /// Job names to cancel (cancels each job and its downstream dependents).
     ///
     /// Accepts job IDs (e.g. `call-sample01`) or output file paths.
-    /// When omitted, use --all or --rule to select jobs.
+    /// When omitted, every running and pending job is selected; narrow with
+    /// --rule, --session or --where.
     pub names: Vec<String>,
 
     /// Cancel ALL running and pending jobs.

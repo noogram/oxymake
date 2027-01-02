@@ -22,14 +22,16 @@ database carried on and finished.
 **Known defects.** These are in 0.11.1 and are fixed for the next minor
 release: on Ray, an output whose `materialize` is not `always` is not written
 ([#105](https://github.com/noogram/oxymake/issues/105)), the parent directory of an output is not created ([#118](https://github.com/noogram/oxymake/issues/118)) and a
-`call` rule does not find a module beside the Oxymakefile ([#119](https://github.com/noogram/oxymake/issues/119)); a `when`
-on a list that no configuration sets skips every job ([#107](https://github.com/noogram/oxymake/issues/107)); schema 1
+`call` rule does not find a module beside the Oxymakefile ([#119](https://github.com/noogram/oxymake/issues/119)); a `when` that names a list no configuration sets is accepted by `ox lint`: with
+`op = "in"` the rule produces no job, with `op = "not_in"` it applies to every
+job ([#107](https://github.com/noogram/oxymake/issues/107)); schema 1
 ignores unknown rule keys without a word ([#110](https://github.com/noogram/oxymake/issues/110)); `ox subscribe --where`
 returns nothing ([#111](https://github.com/noogram/oxymake/issues/111)); a changed Nix flake keeps the cache ([#112](https://github.com/noogram/oxymake/issues/112));
 `ox plan --no-optimize` and `ox dag --group-by` have no effect ([#115](https://github.com/noogram/oxymake/issues/115));
-`ox translate` stops on a WDL section written on one line ([#108](https://github.com/noogram/oxymake/issues/108)) and `ox
-export wdl` writes a draft ([#109](https://github.com/noogram/oxymake/issues/109)); a local run holds the outputs declared
-`materialize = "never"` in memory ([#120](https://github.com/noogram/oxymake/issues/120)). One more is open: after
+`ox translate` stops on a WDL section written on one line ([#108](https://github.com/noogram/oxymake/issues/108)) and `ox export
+wdl` writes WDL that does not validate ([#109](https://github.com/noogram/oxymake/issues/109)); a local run holds the outputs declared
+`materialize = "never"` in memory, and the four values of `materialize` give the
+same result there ([#106](https://github.com/noogram/oxymake/issues/106), [#120](https://github.com/noogram/oxymake/issues/120)). One more is open: after
 `ox gate reject`, `ox run` does not end when a job the gate held has a dependent
 of its own; stop it with Ctrl+C ([#125](https://github.com/noogram/oxymake/issues/125)).
 

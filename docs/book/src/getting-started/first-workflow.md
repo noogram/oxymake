@@ -45,7 +45,8 @@ Bob,95
 Replace the contents of `Oxymakefile.toml` with:
 
 ```toml
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 
 [config]
 students = ["alice", "bob"]
