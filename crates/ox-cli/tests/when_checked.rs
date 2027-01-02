@@ -140,27 +140,87 @@ fn a_refused_condition_answers_like_the_other_errors_of_the_file() {
 }
 
 /// `ox plan` and `ox run` load a workflow too, and answer the same; so do
-/// the commands that take no target.
+/// the commands that take no target. Those that take neither `--set` nor
+/// `--profile` refuse every mistake but the missing list.
 #[test]
 fn every_command_that_loads_a_workflow_refuses_it() {
-    let commands: [&[&str]; 5] = [
-        &["lint"],
-        &["plan", "1.txt"],
-        &["run", "1.txt"],
-        &["dag"],
-        &["explain", "1.txt"],
-    ];
-    for command in commands {
+    let strict: [&[&str]; 3] = [&["lint"], &["plan", "1.txt"], &["run", "1.txt"]];
+    let others: [&[&str]; 2] = [&["dag"], &["explain", "1.txt"]];
+    let refused = |command: &[&str], (when, expected, _): (&str, &str, usize)| {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &workflow(SCHEMA_2, DEFECTS[0].0));
+        write(dir.path(), &workflow(SCHEMA_2, when));
         let output = ox(dir.path()).args(command).assert().failure();
         let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
-        assert!(stderr.contains("no list `typo`"), "{command:?}: {stderr}");
+        assert!(stderr.contains(expected), "{command:?}: {stderr}");
         assert!(
             !dir.path().join("1.txt").exists(),
             "{command:?} built the target it refused"
         );
+    };
+    for command in strict {
+        refused(command, DEFECTS[0]);
     }
+    for command in strict.into_iter().chain(others) {
+        refused(command, DEFECTS[4]);
+    }
+}
+
+/// A run may have been given its list with `--set`. The commands that read
+/// the file afterwards cannot be given it: they say so and keep answering,
+/// for the other rules too.
+#[test]
+fn a_command_that_cannot_be_given_the_list_warns_and_keeps_answering() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &format!(
+            "{SCHEMA_2}[rule.picked]\noutput = [\"{{s}}.txt\"]\nshell = \"echo {{s}} > {{output}}\"\nwhen = {{ op = \"in\", field = \"s\", values = [\"@given\"] }}\n\n[rule.other]\noutput = [\"other.out\"]\nshell = \"echo x > {{output}}\"\n"
+        ),
+    );
+    ox(dir.path())
+        .args(["run", "1.txt", "other.out", "--set", "given=1,2"])
+        .assert()
+        .success();
+
+    let commands: [&[&str]; 4] = [
+        &["explain", "other.out"],
+        &["query", "deps(other.out)"],
+        &["dag"],
+        &["cancel", "other.out"],
+    ];
+    for command in commands {
+        let output = ox(dir.path()).args(command).assert().success();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+        assert_eq!(
+            stderr.matches("no list `given`").count(),
+            1,
+            "{command:?}: {stderr}"
+        );
+    }
+}
+
+/// A list that a profile of the file sets is defined by the file: `ox lint`
+/// accepts it, and a run without the profile is still refused.
+#[test]
+fn a_list_set_by_a_profile_is_accepted_by_lint() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &format!(
+            "{SCHEMA_2}[profile.big]\nset = {{ given = \"1,2\" }}\n\n[rule.a]\noutput = [\"{{s}}.txt\"]\nshell = \"echo {{s}} > {{output}}\"\nwhen = {{ op = \"in\", field = \"s\", values = [\"@given\"] }}\n"
+        ),
+    );
+    let output = ox(dir.path()).arg("lint").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(!stderr.contains("no list"), "{stderr}");
+
+    ox(dir.path())
+        .args(["plan", "1.txt", "--profile", "big"])
+        .assert()
+        .success();
+    let output = ox(dir.path()).args(["plan", "1.txt"]).assert().failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(stderr.contains("no list `given`"), "{stderr}");
 }
 
 #[test]

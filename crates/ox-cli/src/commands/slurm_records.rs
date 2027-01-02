@@ -490,7 +490,9 @@ fn settle(db: &StateDb, ended: &[EndedJob]) -> Result<BTreeMap<String, Vec<Event
 
 /// What the workflow at `file` says about `slurmrestd`.
 pub(super) fn file_token(file: &str) -> FileToken {
-    let Ok(workflow) = super::common::load_workflow_quiet(Path::new(file)) else {
+    // Not judged: a mistake in a condition must not lose the token of jobs
+    // already submitted, and nothing would say why.
+    let Ok(workflow) = super::common::parse(Path::new(file)) else {
         return FileToken::default();
     };
     match workflow.executor_config.slurm {
@@ -1358,6 +1360,31 @@ mod tests {
             addresses: api_url.map(Into::into).into_iter().collect(),
             token_cmd: token_cmd.map(Into::into),
         }
+    }
+
+    /// Losing the command here would leave the jobs of a finished `ox run`
+    /// unread, with nothing to say why (#107).
+    #[test]
+    fn a_mistake_in_a_condition_does_not_lose_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Oxymakefile.toml");
+        std::fs::write(
+            &path,
+            r#"format_version = "2"
+ox_version = ">=0.1.0"
+[executor.slurm]
+api_url = "http://a:6820"
+token_cmd = "mint"
+[rule.a]
+output = ["{s}.txt"]
+shell = "echo {s} > {output}"
+when = { op = "regex", field = "nosuch", pattern = "[" }
+"#,
+        )
+        .unwrap();
+        let read = file_token(path.to_str().unwrap());
+        assert_eq!(read.token_cmd.as_deref(), Some("mint"));
+        assert!(read.addresses.iter().any(|a| a == "http://a:6820"));
     }
 
     /// Jobs submitted through `sacct` and `squeue` need no token at all.

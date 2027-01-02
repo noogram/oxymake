@@ -1611,6 +1611,7 @@ fn require_str_array(
                 value: item.to_string(),
                 reason: "not a string; a condition compares wildcard values, which are strings"
                     .to_owned(),
+                missing_list: None,
             }),
         }
     }

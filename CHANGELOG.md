@@ -20,7 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration it will really resolve the rules with — the `[config]` of the
   file and of its includes, the `set` of the `--profile`, then `--set`. A list
   `--set name=a,b` provides is not a mistake; `--set name=a` defines a scalar,
-  which `"@name"` does not read. `field` is judged against the wildcards of
+  which `"@name"` does not read. `ox lint` also accepts a list that a profile
+  of the file sets. The commands that take neither `--set` nor `--profile`,
+  such as `ox explain`, `ox query`, `ox dag` and `ox cancel`, may be reading
+  the file of a run that had them: for them a missing list is a warning, and
+  the MCP tools `ox_plan` and `ox_explain` return it in a new `warnings`
+  field. `field` is judged against the wildcards of
   the rule's output patterns, `{config.X}` substituted, and the names of its
   `wildcard_constraints`; a rule with no output is never chosen as a producer,
   so its condition is not judged. Under `format_version = "2"` each refuses

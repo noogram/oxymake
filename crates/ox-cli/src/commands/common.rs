@@ -5,12 +5,17 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use ox_core::resolver::Config;
+use ox_format::guards::MissingList;
 use ox_format::parse::{Profile, Workflow};
 
 /// Read and parse an Oxymakefile from disk.
 /// Also resolves `{config.X}` references in resource values (config interpolation).
+///
+/// For a command that takes neither `--profile` nor `--set`: the run it is
+/// asked about may have had them, so a list the file does not define is a
+/// warning here, and the rest of the file stays readable (#107).
 pub fn load_workflow(path: &Path) -> Result<Workflow> {
-    Ok(load_workflow_with(path, None, &[])?.0)
+    Ok(load(path, None, &[], MissingList::Warned, Report::Stderr)?.0)
 }
 
 /// Load a workflow for a command that takes `--profile` and `--set`, with the
@@ -21,12 +26,20 @@ pub fn load_workflow_with(
     profile: Option<&str>,
     overrides: &[String],
 ) -> Result<(Workflow, Config)> {
-    load(path, profile, overrides, Report::Stderr)
+    load(
+        path,
+        profile,
+        overrides,
+        MissingList::Refused,
+        Report::Stderr,
+    )
 }
 
-/// Load with diagnostics returned for structured output instead of stderr.
+/// Load to judge the file itself, with diagnostics returned for structured
+/// output instead of stderr. A list that only a profile sets is accepted.
 pub fn load_workflow_quiet(path: &Path) -> Result<Workflow> {
-    Ok(load(path, None, &[], Report::Collect)?.0)
+    let missing_list = MissingList::RefusedUnlessInProfile;
+    Ok(load(path, None, &[], missing_list, Report::Collect)?.0)
 }
 
 /// Where the warnings of a load go.
@@ -43,11 +56,13 @@ enum Report {
 /// The checks a file must pass run here, once, with the configuration the
 /// command will really resolve the rules with — the file's own values, those
 /// of the included files, of `--profile`, then of `--set`. A mistake in a
-/// `when` is refused under schema 2 and warned about under schema 1 (#107).
+/// `when` is refused under schema 2 and warned about under schema 1 (#107);
+/// `missing_list` says what a list absent from that configuration means.
 fn load(
     path: &Path,
     profile: Option<&str>,
     overrides: &[String],
+    missing_list: MissingList,
     report: Report,
 ) -> Result<(Workflow, Config)> {
     let mut workflow = parse(path)?;
@@ -56,7 +71,7 @@ fn load(
         apply_profile_config(&mut config, resolve_profile(&workflow, name)?);
     }
     apply_overrides(&mut config, overrides);
-    let warnings = ox_format::guards::check(&workflow, &config)
+    let warnings = ox_format::guards::check(&workflow, &config, missing_list)
         .with_context(|| format!("parse error in {}", path.display()))?;
     workflow.warnings.extend(warnings);
     if report == Report::Stderr {
@@ -68,7 +83,9 @@ fn load(
     Ok((workflow, config))
 }
 
-fn parse(path: &Path) -> Result<Workflow> {
+/// Read the file without judging its conditions, for a reader that only wants
+/// its settings.
+pub fn parse(path: &Path) -> Result<Workflow> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read Oxymakefile: {}", path.display()))?;
     ox_format::parse::parse_workflow(&content, path)

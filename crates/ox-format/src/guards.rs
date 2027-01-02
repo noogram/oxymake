@@ -41,6 +41,25 @@ pub struct Defect {
     pub value: String,
     /// Why the condition can never match.
     pub reason: String,
+    /// The list the configuration does not hold, when that is the mistake:
+    /// the only one of the four that `--set` or a `--profile` can repair.
+    pub missing_list: Option<String>,
+}
+
+/// How a command judges a list `"@name"` its configuration does not hold.
+///
+/// The other mistakes do not depend on the configuration a run is given, and
+/// every command answers them the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingList {
+    /// The configuration is the one the rules are resolved with: a defect.
+    Refused,
+    /// The file is judged on its own, before any run: a defect, unless one of
+    /// its profiles sets the list.
+    RefusedUnlessInProfile,
+    /// The command has neither `--set` nor `--profile`, and may be reading
+    /// the file of a run that had them: a warning, whatever the schema.
+    Warned,
 }
 
 impl fmt::Display for Defect {
@@ -68,16 +87,39 @@ impl Defect {
 /// Returns the warnings to print when the rule's own file is schema 1, and
 /// the first defect as an error when it is schema 2. Run once per command,
 /// after `--profile` and `--set` are applied; every surface that loads a
-/// workflow calls this same function.
-pub fn check(workflow: &Workflow, config: &Config) -> Result<Vec<String>, ParseError> {
+/// workflow calls this same function, and says with `missing_list` what a
+/// list absent from `config` means to it.
+pub fn check(
+    workflow: &Workflow,
+    config: &Config,
+    missing_list: MissingList,
+) -> Result<Vec<String>, ParseError> {
     let mut warnings = Vec::new();
     for defect in defects(workflow, config) {
-        if workflow.rule_format_version(&defect.rule) == "2" {
+        let mut refused = workflow.rule_format_version(&defect.rule) == "2";
+        if let Some(list) = &defect.missing_list {
+            match missing_list {
+                MissingList::Refused => {}
+                MissingList::RefusedUnlessInProfile if set_by_a_profile(workflow, list) => continue,
+                MissingList::RefusedUnlessInProfile => {}
+                MissingList::Warned => refused = false,
+            }
+        }
+        if refused {
             return Err(crate::schema::error(&defect.file, defect.to_string()));
         }
         warnings.push(defect.warning());
     }
     Ok(warnings)
+}
+
+/// Whether a profile of the file defines `list`: a comma makes a list of a
+/// `set` value, as it does for `--set`.
+fn set_by_a_profile(workflow: &Workflow, list: &str) -> bool {
+    workflow
+        .profiles
+        .values()
+        .any(|profile| profile.set.get(list).is_some_and(|v| v.contains(',')))
 }
 
 /// Every defect of every rule, in rule order, whatever the schema.
@@ -141,6 +183,7 @@ fn walk(
         key: key.to_owned(),
         value,
         reason,
+        missing_list: None,
     };
     let check_field = |field: &String, out: &mut Vec<Defect>| {
         let Some(fields) = fields else { return };
@@ -173,11 +216,14 @@ fn walk(
                     continue;
                 };
                 if !config.lists.contains_key(list) {
-                    out.push(defect(
-                        "when.values",
-                        format!("{value:?}"),
-                        format!("no list `{list}` in the configuration of this run"),
-                    ));
+                    out.push(Defect {
+                        missing_list: Some(list.to_owned()),
+                        ..defect(
+                            "when.values",
+                            format!("{value:?}"),
+                            format!("no list `{list}` in the configuration of this run"),
+                        )
+                    });
                 }
             }
         }
@@ -359,15 +405,44 @@ when = { op = "eq", field = "s", value = "1" }
     fn the_schema_of_the_file_decides_between_error_and_warning() {
         let body = "[config]\npicked = [\"1\"]\n[rule.a]\noutput = [\"{s}.txt\"]\nshell = \"echo {s} > {output}\"\nwhen = { op = \"in\", field = \"s\", values = [\"@typo\"] }\n";
         let legacy = parse(body);
-        let warnings = check(&legacy, &workflow_config(&legacy)).unwrap();
+        let warnings = check(&legacy, &workflow_config(&legacy), MissingList::Refused).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("no list `typo`"), "{warnings:?}");
 
         let strict = parse(&format!(
             "format_version = \"2\"\nox_version = \">=0.1.0\"\n{body}"
         ));
-        let error = check(&strict, &workflow_config(&strict)).unwrap_err();
+        let error = check(&strict, &workflow_config(&strict), MissingList::Refused).unwrap_err();
         assert!(error.to_string().contains("no list `typo`"), "{error}");
         assert!(error.to_string().contains("rule `a`"), "{error}");
+    }
+
+    /// Only a missing list depends on what a run is given.
+    #[test]
+    fn a_missing_list_is_judged_by_what_the_command_can_be_given() {
+        let strict = |extra: &str, when: &str| {
+            parse(&format!(
+                "format_version = \"2\"\nox_version = \">=0.1.0\"\n{extra}[rule.a]\noutput = [\"{{s}}.txt\"]\nshell = \"echo {{s}} > {{output}}\"\nwhen = {when}\n"
+            ))
+        };
+        let judge = |workflow: &Workflow, how| check(workflow, &workflow_config(workflow), how);
+        let missing = r#"{ op = "in", field = "s", values = ["@given"] }"#;
+
+        let nowhere = strict("", missing);
+        assert!(judge(&nowhere, MissingList::Refused).is_err());
+        assert!(judge(&nowhere, MissingList::RefusedUnlessInProfile).is_err());
+        assert_eq!(judge(&nowhere, MissingList::Warned).unwrap().len(), 1);
+
+        let profile = strict("[profile.big]\nset = { given = \"1,2\" }\n", missing);
+        assert!(judge(&profile, MissingList::Refused).is_err());
+        let found = judge(&profile, MissingList::RefusedUnlessInProfile).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+
+        // Without a comma the profile sets a scalar, which `@given` does not read.
+        let scalar = strict("[profile.big]\nset = { given = \"1\" }\n", missing);
+        assert!(judge(&scalar, MissingList::RefusedUnlessInProfile).is_err());
+
+        let pattern = strict("", r#"{ op = "regex", field = "s", pattern = "[" }"#);
+        assert!(judge(&pattern, MissingList::Warned).is_err());
     }
 }

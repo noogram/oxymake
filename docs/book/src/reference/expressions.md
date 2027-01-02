@@ -73,7 +73,15 @@ the `--profile` in effect, then `--set`. A list `--set` provides is not a
 mistake — but note that `--set name=a,b` defines a list while `--set name=a`
 defines a scalar, which `"@name"` does not read.
 
-Under `format_version = "2"` each of the four refuses the file, naming the
+`ox lint` judges the file on its own, so it also accepts a list that one of
+the file's profiles sets; a list that only `--set` provides is refused there,
+and an empty or default value under `[config]` repairs it. Commands that take
+neither `--set` nor `--profile`, such as `ox explain`, `ox query`, `ox dag` and
+`ox cancel`, may be reading the file of a run that had them: a missing list is
+a warning there, under both schemas, and the condition reads as it does without
+the list.
+
+Otherwise, under `format_version = "2"` each of the four refuses the file, naming the
 file, the rule, the key and the value, with the exit code and the `--json`
 envelope of the other errors of that kind. Under schema 1 each is a warning
 on stderr, printed once per command, and the evaluation is unchanged. A rule

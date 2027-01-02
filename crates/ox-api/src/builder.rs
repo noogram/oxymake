@@ -105,7 +105,8 @@ impl SessionBuilder {
 
         // 4. Validate. A `when` is judged on the configuration above, so a
         // list an override provides is not a mistake (#107).
-        let warnings = ox_format::guards::check(&workflow, &config)?;
+        let warnings =
+            ox_format::guards::check(&workflow, &config, ox_format::guards::MissingList::Refused)?;
         workflow.warnings.extend(warnings);
         ox_format::validate::validate(&workflow).map_err(ApiError::Validation)?;
 
