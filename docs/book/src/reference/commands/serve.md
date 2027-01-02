@@ -47,11 +47,13 @@ JSON Schema for their arguments; every schema refuses unknown properties.
 | `ox_explain` | [`ox explain`](../commands.md#ox-explain) | `target` (required) |
 | `ox_clean` | [`ox clean`](../commands.md#ox-clean) | `what`: `cache`, `logs` or `all` (default `all`) |
 
-**`ox_clean` is the one tool that writes.** It removes job logs and orphan
-cache entries, and reports how many of each it removed. The other seven read:
-they resolve the workflow, read `.oxymake/state.db` and read log files. An
-agent that should not delete anything must be given a server it cannot call
-`ox_clean` on — there is no flag that disables it.
+**`ox_clean` is the one tool that writes.** It removes the files under
+`.oxymake/logs/` and the orphan entries of the cache — not valid entries, and
+not outputs — and reports how many of each it removed; a `what` outside the
+three values is refused. The other seven read: they resolve the workflow, read
+`.oxymake/state.db` and read log files, and they create no `.oxymake/` in a
+project that never ran. An agent that should not delete anything must be given
+a server it cannot call `ox_clean` on — there is no flag that disables it.
 
 No tool starts a run, approves a gate, cancels a job, writes a snapshot or
 edits the Oxymakefile. Those stay on the CLI.
