@@ -19,7 +19,7 @@ Verify:
 
 ```bash
 ox --version
-# ox 0.11.0
+# ox 0.11.1
 ```
 
 ## Create a Project
