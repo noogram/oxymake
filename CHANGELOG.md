@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`ox export wdl` writes valid WDL 1.0 or refuses; it no longer writes a
+  draft.** The command used to emit a file to adapt by hand. It now writes
+  WDL that means the same workflow, or fails without writing anything — on
+  stdout or with `-o` — naming every rule it cannot express with the reason.
+  It refuses a wildcard in a path, a `run`, `script` or `call` rule, a `when`
+  guard, a `uv`, `conda` or `nix` environment, declared environment
+  variables, a shell other than `/bin/bash`, a placeholder it cannot resolve
+  (`{params.x}`, `{log}`, `{resources.x}`, an unknown `{config.x}`), a gate
+  and an include. A `timeout`, a retry count, an executor, log and benchmark
+  paths, an output lifecycle and a resource WDL does not schedule stay as
+  comments in the file: the workflow still computes the same thing. `ox
+  export snakemake` is unchanged. An `include` is not refused: the parser has
+  already merged the included rules, so they are written as tasks of the one
+  workflow, with a comment naming the file they came from. The unstable Rust
+  function `ox_translate::wdl::generator::generate_wdl` now takes the parsed
+  `ox_format::parse::Workflow` and returns `Result<String, Vec<WdlRefusal>>`
+  instead of taking the translation IR and returning a `String` (#109)
+
 ### Removed
 
 - The unstable Rust module `ox_exec_ray::object_store` — `ObjectStoreStrategy`,
@@ -16,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ox export wdl` names the declarations its commands use and links its
+  calls.** The generated commands held `~{input}` and `~{output}`, which name
+  nothing: the declarations are the task's own identifiers, and a WDL command
+  cannot refer to an output at all. The calls were emitted bare, so a call
+  never received the outputs of the calls producing its inputs and its
+  required inputs stayed unset. Commands now use the declared input
+  identifiers and the literal output paths, each call is wired to its
+  producers, an input nobody produces becomes one `File` input of the
+  workflow passed to every call that reads it, a nested output gets its
+  `mkdir -p`, and a name that is a WDL keyword or not an identifier is
+  renamed without collision (#109)
 - **`ox translate` reads a WDL section written on one line.** `task t {
   command { touch a } output { File o = "a" } }` is valid WDL, and the parser
   panicked on it: every section was read as the whole lines between its
