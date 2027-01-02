@@ -163,22 +163,211 @@ struct WdlRuntime {
     gpu: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Block slicing
+// ---------------------------------------------------------------------------
+
+/// The body of a `{ … }` or `<<< … >>>` block, piece by piece, with the
+/// 1-based source line each piece came from.
+///
+/// A WDL block may open and close on the same line, so a body is not a run of
+/// whole lines: its first and last pieces are slices of a line (#108).
+#[derive(Debug, Clone, Default)]
+struct Block {
+    texts: Vec<String>,
+    line_nos: Vec<usize>,
+}
+
+impl Block {
+    fn views(&self) -> Vec<&str> {
+        self.texts.iter().map(String::as_str).collect()
+    }
+
+    /// Trimmed, non-empty pieces with their source line.
+    fn entries(&self) -> Vec<(usize, &str)> {
+        self.texts
+            .iter()
+            .zip(&self.line_nos)
+            .map(|(text, line)| (*line, text.trim()))
+            .filter(|(_, text)| !text.is_empty())
+            .collect()
+    }
+
+    /// The body as text, one trimmed non-empty piece per line.
+    fn joined(&self) -> String {
+        self.entries()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Copy the text between two positions into a [`Block`].
+///
+/// `start` is the first byte of the body, `end` the first byte of the closing
+/// delimiter. Both are byte offsets inside their line and must be char
+/// boundaries.
+fn slice_body(
+    lines: &[&str],
+    line_nos: &[usize],
+    start: (usize, usize),
+    end: (usize, usize),
+) -> Block {
+    let mut block = Block::default();
+    if end.0 < start.0 || (end.0 == start.0 && end.1 < start.1) {
+        return block;
+    }
+    if start.0 == end.0 {
+        block.texts.push(lines[start.0][start.1..end.1].to_string());
+        block.line_nos.push(line_nos[start.0]);
+        return block;
+    }
+    block.texts.push(lines[start.0][start.1..].to_string());
+    block.line_nos.push(line_nos[start.0]);
+    for k in start.0 + 1..end.0 {
+        block.texts.push(lines[k].to_string());
+        block.line_nos.push(line_nos[k]);
+    }
+    block.texts.push(lines[end.0][..end.1].to_string());
+    block.line_nos.push(line_nos[end.0]);
+    block
+}
+
+/// A named block inside a task or workflow body.
+struct Section {
+    keyword: String,
+    body: Block,
+}
+
+/// Split a task or workflow body into its sections.
+///
+/// The scan is positional, not line-anchored: `task t { command { … } output
+/// { … } }` holds three sections on one line (#108). A section body is
+/// consumed whole, so `output {` written inside a command is shell text, not
+/// a second section.
+fn split_sections(body: &Block, owner: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Section> {
+    let lines = body.views();
+    let line_nos = &body.line_nos;
+    let opener = Regex::new(r"^([A-Za-z_]\w*)[ \t]*(\{|<<<)").unwrap();
+
+    let mut sections = Vec::new();
+    let (mut li, mut col) = (0usize, 0usize);
+    while li < lines.len() {
+        let line = lines[li];
+        if col >= line.len() {
+            li += 1;
+            col = 0;
+            continue;
+        }
+        let rest = &line[col..];
+        let ch = match rest.chars().next() {
+            Some(c) => c,
+            None => {
+                li += 1;
+                col = 0;
+                continue;
+            }
+        };
+        if ch == '"' || ch == '\'' {
+            col = skip_quoted(line, col);
+            continue;
+        }
+        if let Some(caps) = opener.captures(rest) {
+            let keyword = caps[1].to_string();
+            let delim = caps.get(2).expect("delimiter group");
+            let delim_start = col + delim.start();
+            let delim_end = col + delim.end();
+            let close = if delim.as_str() == "{" {
+                find_close_brace(&lines, (li, delim_start))
+            } else {
+                find_close_heredoc(&lines, (li, delim_end))
+            };
+            match close {
+                Some(close) => {
+                    sections.push(Section {
+                        keyword,
+                        body: slice_body(&lines, line_nos, (li, delim_end), close),
+                    });
+                    li = close.0;
+                    col = close.1 + if delim.as_str() == "{" { 1 } else { 3 };
+                    continue;
+                }
+                None => {
+                    diagnostics.push(Diagnostic {
+                        level: DiagLevel::Error,
+                        message: format!(
+                            "'{owner}': section '{keyword}' is never closed — \
+                             the rest of the block is ignored"
+                        ),
+                        line: Some(line_nos[li]),
+                    });
+                    return sections;
+                }
+            }
+        }
+        if ch == '{' {
+            match find_close_brace(&lines, (li, col)) {
+                Some(close) => {
+                    li = close.0;
+                    col = close.1 + 1;
+                    continue;
+                }
+                None => {
+                    diagnostics.push(Diagnostic {
+                        level: DiagLevel::Error,
+                        message: format!(
+                            "'{owner}': a '{{' is never closed — the rest of the block is ignored"
+                        ),
+                        line: Some(line_nos[li]),
+                    });
+                    return sections;
+                }
+            }
+        }
+        col += ch.len_utf8();
+    }
+
+    sections
+}
+
+/// Byte offset just past the string literal that starts at `col`.
+fn skip_quoted(line: &str, col: usize) -> usize {
+    let quote = match line[col..].chars().next() {
+        Some(c) => c,
+        None => return line.len(),
+    };
+    let body = col + quote.len_utf8();
+    let mut escaped = false;
+    for (off, ch) in line[body..].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return body + off + ch.len_utf8();
+        }
+    }
+    line.len()
+}
+
 fn parse_tasks(content: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<WdlTask> {
     let mut tasks = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
+    let line_nos: Vec<usize> = (1..=lines.len()).collect();
     let task_re = Regex::new(r"^\s*task\s+(\w+)\s*\{").unwrap();
 
     let mut i = 0;
     while i < lines.len() {
         if let Some(caps) = task_re.captures(lines[i]) {
             let name = caps[1].to_string();
-            let start = i;
+            let open = caps.get(0).expect("whole match").end() - 1;
             // Find matching closing brace
-            if let Some(end) = find_matching_brace(&lines, i) {
-                let task_block: Vec<&str> = lines[start..=end].to_vec();
-                let task = parse_task_block(&name, &task_block, start + 1);
+            if let Some(close) = find_close_brace(&lines, (i, open)) {
+                let body = slice_body(&lines, &line_nos, (i, open + 1), close);
+                let task = parse_task_block(&name, &body, i + 1, diagnostics);
                 tasks.push(task);
-                i = end + 1;
+                i = close.0 + 1;
                 continue;
             }
             // Unbalanced braces: say so instead of silently dropping the
@@ -191,7 +380,7 @@ fn parse_tasks(content: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<WdlTask>
                      (raw shell text in a `command {{…}}` body? \
                      use `command <<< … >>>` instead)"
                 ),
-                line: Some(start + 1),
+                line: Some(i + 1),
             });
         }
         i += 1;
@@ -200,22 +389,36 @@ fn parse_tasks(content: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<WdlTask>
     tasks
 }
 
-fn parse_task_block(name: &str, lines: &[&str], start_line: usize) -> WdlTask {
-    let inputs = parse_section(lines, "input");
-    let outputs = parse_section(lines, "output");
-    let command = parse_command_section(lines);
-    let runtime = parse_runtime_section(lines);
-    let meta = parse_meta_section(lines);
+fn parse_task_block(
+    name: &str,
+    body: &Block,
+    start_line: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> WdlTask {
+    let owner = format!("task {name}");
+    let sections = split_sections(body, &owner, diagnostics);
 
-    let parsed_inputs: Vec<WdlInput> = inputs
+    let parsed_inputs = parse_input_section(&sections, &owner, diagnostics);
+    let parsed_outputs: Vec<WdlOutput> =
+        declarations(&sections, "output", DeclKind::Typed, &owner, diagnostics)
+            .into_iter()
+            .filter_map(|(line, text)| {
+                read_or_report(
+                    parse_output_decl(&text),
+                    &owner,
+                    "output",
+                    line,
+                    &text,
+                    diagnostics,
+                )
+            })
+            .collect();
+    let command = sections
         .iter()
-        .filter_map(|line| parse_input_decl(line.trim()))
-        .collect();
-
-    let parsed_outputs: Vec<WdlOutput> = outputs
-        .iter()
-        .filter_map(|line| parse_output_decl(line.trim()))
-        .collect();
+        .find(|s| s.keyword == "command")
+        .map(|s| s.body.joined());
+    let runtime = parse_runtime_section(&sections, &owner, diagnostics);
+    let meta = parse_meta_section(&sections, &owner, diagnostics);
 
     WdlTask {
         name: name.to_string(),
@@ -226,6 +429,45 @@ fn parse_task_block(name: &str, lines: &[&str], start_line: usize) -> WdlTask {
         meta,
         line: start_line,
     }
+}
+
+fn parse_input_section(
+    sections: &[Section],
+    owner: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<WdlInput> {
+    declarations(sections, "input", DeclKind::Typed, owner, diagnostics)
+        .into_iter()
+        .filter_map(|(line, text)| {
+            read_or_report(
+                parse_input_decl(&text),
+                owner,
+                "input",
+                line,
+                &text,
+                diagnostics,
+            )
+        })
+        .collect()
+}
+
+/// Report a declaration the parser cannot read instead of dropping it.
+fn read_or_report<T>(
+    parsed: Option<T>,
+    owner: &str,
+    section: &str,
+    line: usize,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<T> {
+    if parsed.is_none() {
+        diagnostics.push(Diagnostic {
+            level: DiagLevel::Warning,
+            message: format!("'{owner}': {section} declaration not understood: {text}"),
+            line: Some(line),
+        });
+    }
+    parsed
 }
 
 fn parse_input_decl(line: &str) -> Option<WdlInput> {
@@ -260,95 +502,220 @@ fn parse_output_decl(line: &str) -> Option<WdlOutput> {
     })
 }
 
-fn parse_section(lines: &[&str], section_name: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let pattern = format!(r"^\s*{}\s*\{{", section_name);
-    let re = Regex::new(&pattern).unwrap();
+/// What a section's entries look like: `Type name [= expr]`, or `key: value`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    Typed,
+    KeyValue,
+}
 
-    let mut i = 0;
-    while i < lines.len() {
-        if re.is_match(lines[i])
-            && let Some(end) = find_matching_brace(lines, i)
+/// The declarations of the first section with this keyword, each with its
+/// source line. Several declarations written on one line are several
+/// declarations (#108); what the splitter cannot read is reported, never
+/// dropped in silence.
+fn declarations(
+    sections: &[Section],
+    keyword: &str,
+    kind: DeclKind,
+    owner: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(usize, String)> {
+    let Some(section) = sections.iter().find(|s| s.keyword == keyword) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (line, text) in section.body.entries() {
+        let text = strip_comment(text);
+        if text.is_empty() {
+            continue;
+        }
+        let (decls, leftover) = split_declarations(text, kind);
+        for decl in decls {
+            out.push((line, decl));
+        }
+        if let Some(leftover) = leftover {
+            diagnostics.push(Diagnostic {
+                level: DiagLevel::Warning,
+                message: format!("'{owner}': {keyword} text not understood: {leftover}"),
+                line: Some(line),
+            });
+        }
+    }
+    out
+}
+
+/// Drop a trailing `#` comment that is not inside a string literal.
+fn strip_comment(text: &str) -> &str {
+    let mut pos = 0;
+    while pos < text.len() {
+        let ch = match text[pos..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if ch == '"' || ch == '\'' {
+            pos = skip_quoted(text, pos);
+            continue;
+        }
+        if ch == '#' {
+            return text[..pos].trim_end();
+        }
+        pos += ch.len_utf8();
+    }
+    text
+}
+
+/// Split one line of a declaration section into its declarations.
+///
+/// WDL writes no separator between declarations, so `File a File b` is two of
+/// them. Returns the text the splitter could not read as the second field.
+fn split_declarations(text: &str, kind: DeclKind) -> (Vec<String>, Option<String>) {
+    let text = text.trim();
+    if text.is_empty() {
+        return (Vec::new(), None);
+    }
+    if declaration_start(text, kind).is_none() {
+        return (Vec::new(), Some(text.to_string()));
+    }
+
+    let cuts = declaration_cuts(text, kind);
+    if cuts.is_empty() {
+        return (Vec::new(), Some(text.to_string()));
+    }
+    let mut out = Vec::new();
+    for (idx, start) in cuts.iter().enumerate() {
+        let end = cuts.get(idx + 1).copied().unwrap_or(text.len());
+        let decl = text[*start..end].trim().trim_end_matches(',').trim();
+        if !decl.is_empty() {
+            out.push(decl.to_string());
+        }
+    }
+    let leading = text[..cuts[0]].trim();
+    let leftover = (!leading.is_empty()).then(|| leading.to_string());
+    (out, leftover)
+}
+
+/// Byte offsets where a declaration begins.
+fn declaration_cuts(text: &str, kind: DeclKind) -> Vec<usize> {
+    // Positions that *look* like a start, with the offset just past the
+    // declared name.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    let mut depth = 0i32;
+    let mut at_boundary = true;
+    while pos < text.len() {
+        let ch = match text[pos..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if ch == '"' || ch == '\'' {
+            pos = skip_quoted(text, pos);
+            at_boundary = false;
+            continue;
+        }
+        if ch == '[' || ch == '(' || ch == '{' {
+            depth += 1;
+        } else if ch == ']' || ch == ')' || ch == '}' {
+            depth -= 1;
+        }
+        if depth == 0
+            && at_boundary
+            && let Some(name_end) = declaration_start(&text[pos..], kind)
         {
-            for line in &lines[i + 1..end] {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    result.push(trimmed.to_string());
-                }
-            }
-            break;
+            candidates.push((pos, pos + name_end));
         }
-        i += 1;
+        at_boundary = !(ch.is_alphanumeric() || ch == '_');
+        pos += ch.len_utf8();
     }
 
-    result
-}
-
-fn parse_command_section(lines: &[&str]) -> Option<String> {
-    // WDL commands use either command { ... } or command <<< ... >>>
-    let brace_re = Regex::new(r"^\s*command\s*\{").unwrap();
-    let heredoc_re = Regex::new(r"^\s*command\s*<<<").unwrap();
-
-    let mut i = 0;
-    while i < lines.len() {
-        if brace_re.is_match(lines[i]) {
-            if let Some(end) = find_matching_brace(lines, i) {
-                let cmd_lines: Vec<&str> = lines[i + 1..end]
-                    .iter()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                return Some(cmd_lines.join("\n"));
+    // A typed candidate only starts a declaration when what follows its name
+    // is `=`, the end of the line, or another declaration: `Boolean b = true
+    // Boolean c = false` must not cut before `true`.
+    let mut valid = vec![false; candidates.len()];
+    for idx in (0..candidates.len()).rev() {
+        let (_, name_end) = candidates[idx];
+        let after = text[name_end..].trim_start();
+        let after_off = text.len() - after.len();
+        valid[idx] = match kind {
+            DeclKind::KeyValue => true,
+            DeclKind::Typed => {
+                after.is_empty()
+                    || after.starts_with('=')
+                    || candidates
+                        .iter()
+                        .enumerate()
+                        .any(|(j, (start, _))| j > idx && *start == after_off && valid[j])
             }
-        } else if heredoc_re.is_match(lines[i]) {
-            // Find closing >>>
-            let mut cmd_lines = Vec::new();
-            let mut j = i + 1;
-            while j < lines.len() {
-                if lines[j].trim().starts_with(">>>") {
-                    break;
-                }
-                let trimmed = lines[j].trim();
-                if !trimmed.is_empty() {
-                    cmd_lines.push(trimmed);
-                }
-                j += 1;
-            }
-            return Some(cmd_lines.join("\n"));
-        }
-        i += 1;
+        };
     }
 
-    None
+    candidates
+        .iter()
+        .zip(&valid)
+        .filter(|(_, ok)| **ok)
+        .map(|((start, _), _)| *start)
+        .collect()
 }
 
-fn parse_runtime_section(lines: &[&str]) -> WdlRuntime {
+/// Words that can open an expression, so `= if x then a else b` stays one
+/// declaration instead of being cut at `else b`.
+const EXPRESSION_WORDS: &[&str] = &["if", "then", "else", "true", "false", "object", "not"];
+
+/// If `text` begins a declaration, the byte offset just past its name.
+fn declaration_start(text: &str, kind: DeclKind) -> Option<usize> {
+    match kind {
+        DeclKind::Typed => {
+            let re = Regex::new(r"^([A-Za-z_][\w\[\]?+]*)[ \t]+([A-Za-z_]\w*)").unwrap();
+            let caps = re.captures(text)?;
+            if EXPRESSION_WORDS.contains(&&caps[1]) || EXPRESSION_WORDS.contains(&&caps[2]) {
+                return None;
+            }
+            Some(caps.get(2).expect("name").end())
+        }
+        DeclKind::KeyValue => {
+            let re = Regex::new(r"^[A-Za-z_]\w*[ \t]*:").unwrap();
+            re.find(text).map(|m| m.end())
+        }
+    }
+}
+
+fn parse_runtime_section(
+    sections: &[Section],
+    owner: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> WdlRuntime {
     let mut runtime = WdlRuntime::default();
-    let section_lines = parse_section(lines, "runtime");
 
-    for line in &section_lines {
-        if let Some((key, value)) = parse_kv_line(line) {
-            match key.as_str() {
-                "docker" | "container" => runtime.docker = Some(unquote(&value)),
-                "cpu" => runtime.cpu = Some(unquote(&value)),
-                "memory" => runtime.memory = Some(unquote(&value)),
-                "disks" => runtime.disks = Some(unquote(&value)),
-                "gpu" | "gpuCount" | "nvidia_gpu" => runtime.gpu = Some(unquote(&value)),
-                _ => {}
-            }
+    for (line, text) in declarations(sections, "runtime", DeclKind::KeyValue, owner, diagnostics) {
+        let Some((key, value)) = parse_kv_line(&text) else {
+            read_or_report::<()>(None, owner, "runtime", line, &text, diagnostics);
+            continue;
+        };
+        match key.as_str() {
+            "docker" | "container" => runtime.docker = Some(unquote(&value)),
+            "cpu" => runtime.cpu = Some(unquote(&value)),
+            "memory" => runtime.memory = Some(unquote(&value)),
+            "disks" => runtime.disks = Some(unquote(&value)),
+            "gpu" | "gpuCount" | "nvidia_gpu" => runtime.gpu = Some(unquote(&value)),
+            _ => {}
         }
     }
 
     runtime
 }
 
-fn parse_meta_section(lines: &[&str]) -> Vec<(String, String)> {
+fn parse_meta_section(
+    sections: &[Section],
+    owner: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(String, String)> {
     let mut meta = Vec::new();
-    let section_lines = parse_section(lines, "meta");
 
-    for line in &section_lines {
-        if let Some((key, value)) = parse_kv_line(line) {
-            meta.push((key, unquote(&value)));
+    for (line, text) in declarations(sections, "meta", DeclKind::KeyValue, owner, diagnostics) {
+        match parse_kv_line(&text) {
+            Some((key, value)) => meta.push((key, unquote(&value))),
+            None => {
+                read_or_report::<()>(None, owner, "meta", line, &text, diagnostics);
+            }
         }
     }
 
@@ -368,7 +735,10 @@ fn parse_kv_line(line: &str) -> Option<(String, String)> {
 
 fn unquote(s: &str) -> String {
     let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+    // A lone quote is not a quoted string: slicing it away panics (#108).
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
         s[1..s.len() - 1].to_string()
     } else {
         s.to_string()
@@ -395,20 +765,20 @@ struct WdlScatter {
 
 fn parse_workflow_block(content: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<WdlWorkflow> {
     let lines: Vec<&str> = content.lines().collect();
+    let line_nos: Vec<usize> = (1..=lines.len()).collect();
     let wf_re = Regex::new(r"^\s*workflow\s+(\w+)\s*\{").unwrap();
 
     let mut i = 0;
     while i < lines.len() {
         if let Some(caps) = wf_re.captures(lines[i]) {
-            if let Some(end) = find_matching_brace(&lines, i) {
-                let wf_lines = &lines[i..=end];
-                let inputs = parse_section(wf_lines, "input");
-                let parsed_inputs: Vec<WdlInput> = inputs
-                    .iter()
-                    .filter_map(|line| parse_input_decl(line.trim()))
-                    .collect();
+            let open = caps.get(0).expect("whole match").end() - 1;
+            if let Some(close) = find_close_brace(&lines, (i, open)) {
+                let owner = format!("workflow {}", &caps[1]);
+                let body = slice_body(&lines, &line_nos, (i, open + 1), close);
+                let sections = split_sections(&body, &owner, diagnostics);
+                let parsed_inputs = parse_input_section(&sections, &owner, diagnostics);
 
-                let (scatters, nested_scatters) = parse_scatters(wf_lines, i);
+                let (scatters, nested_scatters) = parse_scatters(&lines[i..=close.0], i);
 
                 return Some(WdlWorkflow {
                     inputs: parsed_inputs,
@@ -761,53 +1131,75 @@ fn convert_wdl_disks(disks: &str) -> String {
 // Utility: brace matching
 // ---------------------------------------------------------------------------
 
-fn find_matching_brace(lines: &[&str], start: usize) -> Option<usize> {
+/// Line and byte offset of the `}` that closes the `{` at `start`.
+///
+/// Heredoc command bodies (`command <<< … >>>`) are opaque spans: they hold
+/// raw shell text whose braces (`awk '{…}'`, `echo "}"`, unclosed `${VAR`)
+/// must not affect block matching (H31).
+fn find_close_brace(lines: &[&str], start: (usize, usize)) -> Option<(usize, usize)> {
     let mut depth = 0i32;
     let mut found_open = false;
     let mut in_heredoc = false;
 
-    for (i, line) in lines.iter().enumerate().skip(start) {
-        // Heredoc command bodies (`command <<< … >>>`) are opaque spans:
-        // they hold raw shell text whose braces (`awk '{…}'`, `echo "}"`,
-        // unclosed `${VAR`) must not affect block matching (H31).
-        let mut rest: &str = line;
+    for (i, line) in lines.iter().enumerate().skip(start.0) {
+        let mut pos = if i == start.0 { start.1 } else { 0 };
+        if pos > line.len() {
+            continue;
+        }
         loop {
             if in_heredoc {
-                match rest.find(">>>") {
-                    Some(pos) => {
+                match line[pos..].find(">>>") {
+                    Some(off) => {
                         in_heredoc = false;
-                        rest = &rest[pos + 3..];
+                        pos += off + 3;
                     }
                     None => break,
                 }
             } else {
-                let (scan, after_opener) = match rest.find("<<<") {
-                    Some(pos) => (&rest[..pos], Some(&rest[pos + 3..])),
-                    None => (rest, None),
+                let limit = match line[pos..].find("<<<") {
+                    Some(off) => pos + off,
+                    None => line.len(),
                 };
-                for ch in scan.chars() {
+                for (off, ch) in line[pos..limit].char_indices() {
                     if ch == '{' {
                         depth += 1;
                         found_open = true;
                     } else if ch == '}' {
                         depth -= 1;
                         if found_open && depth == 0 {
-                            return Some(i);
+                            return Some((i, pos + off));
                         }
                     }
                 }
-                match after_opener {
-                    Some(r) => {
-                        in_heredoc = true;
-                        rest = r;
-                    }
-                    None => break,
+                if limit == line.len() {
+                    break;
                 }
+                in_heredoc = true;
+                pos = limit + 3;
             }
         }
     }
 
     None
+}
+
+/// Line and byte offset of the `>>>` that closes a heredoc command body.
+fn find_close_heredoc(lines: &[&str], start: (usize, usize)) -> Option<(usize, usize)> {
+    for (i, line) in lines.iter().enumerate().skip(start.0) {
+        let from = if i == start.0 { start.1 } else { 0 };
+        if from > line.len() {
+            continue;
+        }
+        if let Some(off) = line[from..].find(">>>") {
+            return Some((i, from + off));
+        }
+    }
+    None
+}
+
+/// Line of the `}` that closes the first block opened on line `start`.
+fn find_matching_brace(lines: &[&str], start: usize) -> Option<usize> {
+    find_close_brace(lines, (start, 0)).map(|(line, _)| line)
 }
 
 // ---------------------------------------------------------------------------

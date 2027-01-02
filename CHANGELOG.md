@@ -16,6 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ox translate` reads a WDL section written on one line.** `task t {
+  command { touch a } output { File o = "a" } }` is valid WDL, and the parser
+  panicked on it: every section was read as the whole lines between its
+  opening and its closing one, an invalid range when both delimiters sit on
+  the same line. Sections are now sliced between the delimiters wherever they
+  are — on one line, with text after the opener or before the closer, and
+  `command <<< … >>>` on one line too — and they are found positionally, so a
+  `output {` written inside a command body stays shell text. Several
+  declarations on one line are several declarations, in `input`, `output`,
+  `runtime` and `meta` alike, while a conditional default stays one
+  declaration — `else y` at the end of a line is not a new one. A
+  declaration the parser cannot read is
+  reported with its line instead of being dropped in silence, and `unquote`
+  no longer slices a lone quote away (#108)
 - **A changed Nix flake invalidates the cache.** The key of a rule with
   `environment = { nix = "…" }` held the reference as written and, when the
   reference happened to be the path of a readable file, that file's bytes. It
