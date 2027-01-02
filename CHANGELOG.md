@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ox run` now ends after `ox gate reject` when the held job has a rule
+  depending on it.** A rejected gate cancelled the job it held, but left the
+  jobs downstream of it pending: they never entered the ready frontier and the
+  run waited for them until it was interrupted. A rejection now cancels the
+  held job and everything that depends on it, the run ends by itself with code
+  1, and the jobs that do not depend on the gate still run — the behaviour the
+  held job without a dependent already had. A dependent is recorded as
+  cancelled because the gate was rejected, not as the dependent of a failed
+  job (#125)
+
 - **The local scheduler no longer copies a file output into memory.** After a
   job it read back every output whose `materialize` was `never` and held the
   bytes for the rest of the run: one 40 MiB output took the peak memory of

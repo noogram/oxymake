@@ -555,7 +555,7 @@ polling the gate until a decision is recorded:
 ox gate list                              # All gates: id, name, status, run
 ox gate approve qc_check                  # Approve by name — the run resumes
 ox gate approve qc_check --reason "ok" --approver alice
-ox gate reject qc_check --reason "bad"    # Reject — the guarded jobs are cancelled
+ox gate reject qc_check --reason "bad"    # Reject — the guarded jobs, and what depends on them, are cancelled
 ox gate approve 3                         # By id (shown by `ox gate list`)
 ```
 
