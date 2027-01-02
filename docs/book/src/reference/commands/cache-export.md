@@ -19,9 +19,16 @@ ox run build/counts.parquet
 ox cache-export build/counts.parquet -o counts.ox-cache.json
 ```
 
+## Options
+
+| Flag | Description |
+|------|-------------|
+| `-o, --output <PATH>` | Write the manifest to this file instead of stdout |
+
 Without `-o`, the manifest is written to stdout. There is no default manifest
-filename. Only completed targets with current cache provenance can be exported;
-rebuild an older target first if necessary.
+filename; `--output` truncates the file it names. Only completed targets with
+current cache provenance can be exported; rebuild an older target first if
+necessary.
 
 ## See also
 

@@ -7,13 +7,25 @@ OxyMake provides the `ox` command-line tool. Most commands support
 
 ### `ox init`
 
-Initialize a new OxyMake project in the current directory.
+Initialize a new OxyMake project.
 
 ```bash
-ox init
+ox init                     # Initialize the current directory
+ox init analysis            # Initialize ./analysis
+ox init --force             # Overwrite an existing Oxymakefile.toml
 ```
 
-Creates a starter `Oxymakefile.toml` and `.oxymake/` directory.
+Creates a starter `Oxymakefile.toml` and an empty `.oxymake/` directory in the
+given directory, `.` by default. The starter workflow declares three samples
+and one `shell` rule, so `ox lint` passes on it immediately.
+
+**Options:**
+- `--force` -- Overwrite an existing `Oxymakefile.toml`
+
+Without `--force`, a directory that already holds an `Oxymakefile.toml` is left
+untouched: the command prints `Oxymakefile.toml already exists in <dir>. Use
+--force to overwrite.` and exits `1`. `--force` rewrites the file; it does not
+remove anything else, so an existing `.oxymake/` keeps its state and cache.
 
 ### `ox run`
 
@@ -81,6 +93,28 @@ ox run --no-cache               # Ignore the cache, re-run everything
   check and allow waiting for a future node. Resource values and names are
   still validated. Using this flag with another executor is a usage error. It
   can also be enabled with `ray_allow_pending = true` in a selected profile.
+- `--ray-address URL` -- Ray dashboard address for the DAG submission
+  (default: `http://127.0.0.1:8265`). Read only with `--executor ray`.
+- `--open-dashboard` -- Ray only; open the Ray dashboard in a browser once the
+  DAG is submitted.
+- `--touch` -- Mark the selected outputs as up to date without running
+  anything, like `make --touch`. See below.
+
+Unlike `--ray-allow-pending`, `--ray-address` and `--open-dashboard` are not
+refused with another executor: `ox run --ray-address …` under the default
+local executor is accepted and the address is never read.
+
+#### `--touch`
+
+`ox run --touch` runs no command. It updates the modification time of each
+selected output and reports `Touched N job output(s).`, which makes the jobs
+look up to date to the next `ox plan` or `ox run`.
+
+An output that does not exist is **created empty** rather than built, and a
+subsequent `ox plan` then reports zero jobs. So `--touch` asserts that the
+outputs on disk are the ones the current inputs would produce; it does not
+check that, and on a missing output the assertion is false. Use
+[`ox invalidate`](#ox-invalidate) to go the other way.
 
 `-j N` and `--resource-budget` control different limits. `-j N` limits the
 number of concurrently running jobs. `--resource-budget` limits the declared
@@ -310,6 +344,86 @@ undefined wildcards.
 
 ## Inspection Commands
 
+### `ox explain`
+
+Show the full dependency chain for a target.
+
+```bash
+ox explain results/report.html     # Why this target exists, and what it needs
+ox explain results/report.html --json
+ox explain -f ../Oxymakefile.toml results/report.html
+```
+
+The chain is printed producer-last: each entry names the job, its rule, its
+declared inputs and its declared outputs, so a missing or surprising input is
+visible without reading the Oxymakefile. `--json` emits one object with
+`target` and a `chain` array of `{job_id, rule, inputs, outputs}`.
+
+Example, on the workflow `ox init` writes:
+
+```text
+Dependency chain for: results/A.txt
+
+► 1. [process-A] rule=process
+     inputs:  [data/A.txt]
+     outputs: [results/A.txt]
+```
+
+`ox explain` resolves the argument as a **target**, exactly as `ox run` does:
+an output path a rule produces, or an existing source file. A target no rule
+produces and that is not on disk fails with `failed to resolve targets: …` and
+exit `1`.
+
+`ox explain` reads. It resolves the graph and the cache; it never executes a
+job, writes state, or reads `--set` or `--profile` (see
+[Expression Language](expressions.md#resolution-order)).
+
+### `ox check-consistency`
+
+Check the internal invariants of the graph.
+
+```bash
+ox check-consistency                 # Every rule and job of the workflow
+ox check-consistency results/A.txt   # Only what this target needs
+ox check-consistency --json          # One NDJSON object per invariant
+```
+
+Each invariant is reported on its own line as `[  OK]` or, when it does not
+hold, with the offending rules or jobs. The checks cover parsing, validation,
+building the rule graph, acyclicity, inputs that are also outputs, rules no
+target reaches (orphans), outputs two rules both claim (shadows), and the same
+for the job graph after wildcard expansion. Two lines carry metrics rather than
+a verdict: `dag-metrics` (rules, edges, topological depth) and
+`job-graph-metrics` (jobs, edges).
+
+```text
+  [  OK] no-shadow-outputs
+  [  OK] dag-metrics: 2 rules, 3 edges, topo-depth 2
+  [  OK] resolve: 3 jobs, 3 sources
+```
+
+A violation replaces `[  OK]` with `[FAIL]` and the reason, and the command
+ends with the list of the invariants that failed:
+
+```text
+  [FAIL] dag-build: rule `one` and rule `two` both produce `out/a.txt`
+
+Invariant violations: dag-build
+error: invariant check failed
+```
+
+A check that fails stops the ones that depend on it, so one `[FAIL]` can be
+the last line: a file that does not parse reports `parse` and nothing after it.
+
+With `[TARGETS]`, resolution is restricted to what those targets need — the
+`resolve` line then counts fewer jobs — while the rule-level invariants stay
+whole-workflow. The command exits `0` when every invariant holds and `1`
+when one does not, with `--json` as without; it writes nothing and executes
+nothing.
+
+This is a stricter reading of the same workflow than [`ox lint`](#ox-lint),
+which stops at the rule level.
+
 ### `ox dag`
 
 Visualize the dependency graph.
@@ -329,7 +443,17 @@ ox status                   # Summary of current state
 ox status --json            # Structured status
 ox status --json --units    # Add one record per unit of the run
 ox status --run run-550e8400-e29b-41d4-a716-446655440000
+ox status --ray-address http://127.0.0.1:8265
 ```
+
+**Options:**
+- `--json` -- Structured status
+- `--units` -- With `--json`, add one record per unit of the run
+- `--run ID` -- A run other than the current one
+- `--group-by rule|stage` -- Group the counts
+- `--ray-address URL` -- Ray dashboard address to read a remote DAG's status
+  from. It is read for a run whose jobs were submitted to Ray; it overrides the
+  address recorded with the run.
 
 Every success object from `--json` has top-level integer `"schema_version": 1`,
 including absent state, `--run ID`, `--group-by rule|stage`, and separate Ray
@@ -428,7 +552,21 @@ View job logs.
 ox logs stats-alice         # Logs for a specific job
 ox logs -f stats-alice      # Follow it as it is written
 ox logs --failed            # Logs for all failed jobs
+ox logs --rule stats        # Every job of one rule
+ox logs --json stats-alice  # One JSON object per job
 ```
+
+**Options:**
+- `--rule RULE` -- Every job of this rule. The name is matched **exactly**;
+  unlike [`ox run --rule`](#ox-run) it accepts no `/regex/` form, so
+  `--rule /stats.*/` matches nothing and reports `No matching jobs found.`
+- `--failed` -- Only the jobs that failed
+- `-f`, `--follow` -- Follow the log of an active job, like `tail -f`. It does
+  not end by itself.
+- `--json` -- One JSON object per job, with `job_id`, `log_path` and `content`
+- `--db PATH` -- Read the job list from another state database
+  (default: `.oxymake/state.db`). The log paths it names are still resolved as
+  they were recorded.
 
 `ox logs` reads the log path the executor recorded for the job. For a SLURM
 job that is `<staging_dir>/<run-id>/<job-id>/slurm-<slurm-job-id>.log`, which
@@ -607,9 +745,31 @@ Manage workflow snapshots for comparison.
 
 ```bash
 ox snapshot create baseline-v1      # Save current state
+ox snapshot create baseline-v1 -m "before the resource rework"
 ox snapshot diff baseline-v1        # Compare with snapshot
 ox snapshot list                    # List snapshots
+ox snapshot delete baseline-v1      # Remove one
 ```
+
+A snapshot records the resolved jobs and a hash of the workflow, not the output
+bytes: it is a reference point for `diff`, not a backup.
+
+**`ox snapshot create <NAME>` options:**
+- `-m`, `--message TEXT` -- Free-text description. It is shown in the
+  `DESCRIPTION` column of `ox snapshot list`; with `--json` the field is named
+  `note`.
+- `--json` -- Emit the created snapshot as one JSON object (`name`,
+  `created_at`, `job_count`, `note`, `workflow_hash`)
+
+```text
+NAME                                  CREATED   JOBS  DESCRIPTION
+------------------------------------------------------------------------
+baseline-v1               2027-01-02 14:45:49      3  before the resource rework
+```
+
+`create` captures the jobs the workflow resolves to now; it reads no run. The
+`workflow_hash` shown by `list` is the first 16 characters of the hash `--json`
+reports in full.
 
 ### `ox invalidate`
 
@@ -662,9 +822,39 @@ Remove stale local state and cache entries. Event logs are retained by default.
 ```bash
 ox clean                    # Remove all outputs
 ox clean --cache-only       # Remove the cache and nothing else
+ox clean --state-only       # Clear the execution state and nothing else
+ox clean --all --yes        # Whole cache, state.db and audit trail
 ox clean --state            # Delete a corrupt state.db (it is a regenerable cache)
 ox clean --events --dry-run # Review retained NDJSON event logs
 ox clean --events --yes     # Remove retained NDJSON event logs
+```
+
+**Options:**
+- `--cache-only` -- Only the cache entries
+- `--state-only` -- Only the execution state (the job and session rows), not
+  the outputs and not the cache
+- `--all` -- Widen both halves: clear the **whole** cache instead of only its
+  orphan entries, and delete `state.db` outright, which takes the audit trail —
+  the run records and job history that [`ox history`](#ox-history) reads — with
+  it. Nothing rebuilds them. `--all` is refused together with `--state`,
+  `--events` and `--state-only`.
+- `--state` -- Delete the `state.db` file without opening it
+- `--events` -- The retained NDJSON event logs (see below)
+- `--dry-run` -- List the planned actions and change nothing
+- `-y`, `--yes` -- Skip the confirmation prompt
+- `--force` -- Act despite live sessions or SLURM jobs of this project
+- `--json` -- Structured output
+
+`--dry-run` names what each flag would reach, so it is the cheap way to see
+what a combination covers:
+
+```text
+Planned actions:
+  - Remove 3 remaining valid cache entries (--all)
+  - Clear execution state (3 jobs, 0 sessions)
+  - Remove audit trail (1 runs) (--all)
+
+(dry run — no changes made)
 ```
 
 `ox clean` refuses to clear the execution state while `state.db` holds jobs
@@ -773,6 +963,23 @@ ox subscribe --where stage=align      # The events of the jobs carrying a tag
 ox subscribe --session-id run-…       # A run other than the most recent
 ```
 
+**Options:**
+- `--session-id ID` -- A run other than the most recent
+- `--event-type TYPE` -- Keep one kind of event; repeatable
+- `--where KEY=VALUE` -- Keep the events of the jobs carrying a tag; repeatable
+- `--replay` -- Print the events already written before streaming new ones
+
+**Event types.** Thirteen, and `--event-type` accepts no others:
+`run_started`, `job_planned`, `job_started`, `job_completed`, `job_failed`,
+`job_skipped`, `job_cancelled`, `gate_reached`, `gate_approved`,
+`root_cause_detected`, `executor_message`, `job_output`, `run_completed`.
+Every event carries `schema_version`, `ts` and `event`. There is **no**
+rejection event: a gate that is rejected emits `job_cancelled` with reason
+`gate rejected` for the job it held, and one more for each job downstream of
+it (`upstream job <id> was cancelled: its gate was rejected`). `dry_run_job`,
+emitted by `ox run --dry-run`, is written to the same stream but is not a
+`--event-type` value.
+
 `--where KEY=VALUE` is repeatable and keeps the events of the jobs that carry
 all the tags given. The tags travel in `job_planned`, emitted for every job of
 the run before any of them starts; later events are matched through the job
@@ -782,9 +989,20 @@ active. The log is read from its start to learn the tags even without
 `--replay`, so a job planned before the subscription is still recognised.
 
 The subscription ends with the run's `run_completed`, whatever the filters
-keep; on a run that has already ended it returns at once and points to
-`--replay`. An unknown `--event-type`, or a `--where` that is not `KEY=VALUE`,
-stops the command.
+keep; on a run that has already ended it returns at once, exits `0` and points
+to `--replay` with the path of the log to read:
+
+```text
+this run has ended; `ox subscribe --replay` prints its events: .oxymake/events/run-….ndjson
+```
+
+A run that was killed never wrote `run_completed`, so nothing ends the
+subscription; stop it from the keyboard.
+
+**Exit codes:**
+- `0` -- The run completed, or had already ended
+- `1` -- Unknown `--event-type`; the message lists the valid ones
+- `2` -- A `--where` that is not `KEY=VALUE`
 
 ### `ox top`
 
@@ -792,14 +1010,51 @@ Live TUI dashboard for monitoring execution.
 
 ```bash
 ox top                      # Interactive dashboard
+ox top --db path/to/state.db
+ox run --json | ox top --stdin
 ```
 
 Shows real-time job status, resource utilization, and DAG progress.
+
+**Options:**
+- `--db PATH` -- Read another state database (default: `.oxymake/state.db`)
+- `--stdin` -- Read the NDJSON event stream from standard input instead of
+  polling the state database, so a run's `--json` output can be piped in
+- `--mock` -- Fill the panels with fabricated data, for working on the TUI
+  itself. It reads no state and reports nothing real.
+
+`ox top` takes over the terminal and needs one: without a TTY, on a pipe or in
+a detached session, it aborts instead of falling back to plain output. It does
+not end by itself; quit it from the keyboard.
 
 It uses the same running-vs-orphaned derivation as
 [`ox status`](#ox-status): the Running Jobs panel lists only jobs a live
 session is executing, and the panel title carries an `N orphaned` count
 when rows were abandoned. `ox top` never reclaims them.
+
+## Other Commands
+
+### `ox guide`
+
+Print the operator handbook.
+
+```bash
+ox guide                    # Orientation, then where the docs are
+```
+
+A page of text on stdout: the core loop (`init`, `lint`, `plan`, `run`,
+`status`, `explain`), where the canonical docs live, and what the machine
+interfaces are. It reads no workflow and no state, so it answers in any
+directory. `ox help guide` prints the same text as that command's help.
+
+### `ox logo`
+
+Print the OxyMake ASCII art logo on stdout. It reads nothing and takes no
+option but `--color`.
+
+```bash
+ox logo
+```
 
 ## Global Options
 

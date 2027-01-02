@@ -46,6 +46,7 @@
   - [ox lock](./reference/commands/lock.md)
   - [ox test](./reference/commands/test.md)
   - [ox dashboard](./reference/commands/dashboard.md)
+  - [ox serve](./reference/commands/serve.md)
   - [ox translate](./reference/commands/translate.md)
   - [ox query](./reference/commands/query.md)
   - [ox export](./reference/commands/export.md)
