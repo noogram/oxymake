@@ -408,6 +408,10 @@ when = { op = "eq", field = "s", value = "1" }
         let warnings = check(&legacy, &workflow_config(&legacy), MissingList::Refused).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("no list `typo`"), "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Oxymakefile.toml: rule `a`"),
+            "{warnings:?}"
+        );
 
         let strict = parse(&format!(
             "format_version = \"2\"\nox_version = \">=0.1.0\"\n{body}"
@@ -415,6 +419,7 @@ when = { op = "eq", field = "s", value = "1" }
         let error = check(&strict, &workflow_config(&strict), MissingList::Refused).unwrap_err();
         assert!(error.to_string().contains("no list `typo`"), "{error}");
         assert!(error.to_string().contains("rule `a`"), "{error}");
+        assert!(error.to_string().contains("Oxymakefile.toml"), "{error}");
     }
 
     /// Only a missing list depends on what a run is given.

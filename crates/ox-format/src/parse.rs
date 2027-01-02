@@ -87,8 +87,8 @@ pub struct RuleOrigin {
 }
 
 impl Workflow {
-    /// The file the named rule is written in — the root file when the rule
-    /// has no recorded origin (a workflow built in memory).
+    /// The file the named rule is written in — empty when the rule has no
+    /// recorded origin (a workflow built in memory).
     pub fn rule_file(&self, rule: &str) -> PathBuf {
         self.rule_origins
             .get(rule)
@@ -5393,6 +5393,8 @@ mod ignored_key_tests {
         assert_eq!(closest("outputs", keys).as_deref(), Some("output"));
         assert_eq!(closest("shel", keys).as_deref(), Some("shell"));
         assert_eq!(closest("tag", keys).as_deref(), Some("tags"));
+        // Two edits are allowed from six characters on.
+        assert_eq!(closest("resorce", keys).as_deref(), Some("resources"));
         assert_eq!(closest("command", keys), None);
         assert_eq!(closest("cmd", keys), None);
         assert_eq!(closest("rule", keys), None);
