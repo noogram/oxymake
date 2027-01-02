@@ -138,11 +138,10 @@ shell = "if [ -e attempted ]; then echo second > {output}; else touch attempted;
 /// both files exist at the end. Up to 0.11.0 `two` failed with
 /// `FileNotFoundError`.
 ///
-/// `PYTHONPATH` names the project because the wrapper is written beside the
-/// driver, under `.oxymake/runs/`, so the module next to the Oxymakefile is
-/// not on the worker's `sys.path` on its own. Both outputs sit in a directory
-/// that does not exist when the run starts: the driver creates the parent
-/// directory of every declared output (#118).
+/// No `PYTHONPATH`: the wrapper puts the project first on `sys.path` itself,
+/// so the module beside the Oxymakefile is importable on the worker (#119).
+/// Both outputs sit in a directory that does not exist when the run starts:
+/// the driver creates the parent directory of every declared output (#118).
 #[test]
 #[ignore = "needs a live Ray; run by the `ray` workflow"]
 fn a_never_output_of_a_call_rule_reaches_the_next_rule() {
@@ -151,14 +150,12 @@ fn a_never_output_of_a_call_rule_reaches_the_next_rule() {
         r#"ox_version = "0.1"
 [rule.one]
 output = [{ path = "made/two/mid.json", materialize = "never" }]
-env = { PYTHONPATH = "." }
 call = "m:one"
 lang = "python"
 
 [rule.two]
 input = ["made/two/mid.json"]
 output = ["made/two/final.json"]
-env = { PYTHONPATH = "." }
 call = "m:two"
 lang = "python"
 "#,

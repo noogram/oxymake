@@ -6,6 +6,10 @@
 //! 3. Imports and calls the target function
 //! 4. Writes every declared output to the shared filesystem with its codec
 //!
+//! The project directory comes first on `sys.path`, before any import the
+//! wrapper makes: a local run's wrapper lives in the project, and a module
+//! beside the Oxymakefile must be found on Ray too (#119).
+//!
 //! A declared file is written whatever the output's `materialize` says: no
 //! executor can keep it off the disk, and nothing else carries the value to
 //! the next rule (#105, #106). The wrapper no longer calls `ray.put()` and
@@ -100,6 +104,13 @@ pub fn generate_wrapper(job: &ConcreteJob) -> Result<String, RayError> {
     writeln!(script, "import json").unwrap();
     writeln!(script, "import os").unwrap();
     writeln!(script, "import sys").unwrap();
+    // The working directory is the project on every path that starts this
+    // wrapper. Python puts the directory of the script it runs first on
+    // `sys.path`, which on Ray is the staging directory under
+    // `.oxymake/runs/`; a local run writes the wrapper into the project
+    // itself, so the project comes first there. Put it first here too, ahead
+    // of `PYTHONPATH`, so the same module is found on both executors (#119).
+    writeln!(script, "sys.path.insert(0, os.getcwd())").unwrap();
     // Only an object-store input needs Ray inside the wrapper; a wrapper that
     // reads and writes files is an ordinary subprocess, and a declared
     // environment then does not have to hold `ray` itself.
@@ -428,6 +439,43 @@ mod tests {
             clean_outputs: Default::default(),
             platform_scope: Default::default(),
             reproducibility: ReproducibilityClass::default(),
+        }
+    }
+
+    /// Regression (#119): the wrapper is written under `.oxymake/runs/`, so
+    /// `sys.path[0]` is the staging directory and a module beside the
+    /// Oxymakefile was not importable. The project comes first, before every
+    /// import the wrapper makes — the codecs' and the function's.
+    #[test]
+    fn the_project_comes_first_on_the_path_before_any_import() {
+        let job = call_job(
+            "pipeline.features:compute",
+            vec![ResolvedInput {
+                reference: OutputRef::File(PathBuf::from("data/prices.parquet")),
+                name: Some("prices".into()),
+                format: None,
+            }],
+            vec![ResolvedOutput {
+                reference: OutputRef::File(PathBuf::from("features/signal.parquet")),
+                name: None,
+                lifecycle: OutputLifecycle::Permanent,
+                materialize: MaterializePolicy::Always,
+                format: None,
+            }],
+        );
+        let script = generate_wrapper(&job).unwrap();
+        let first = script
+            .find("sys.path.insert(0, os.getcwd())")
+            .unwrap_or_else(|| panic!("the wrapper does not put the project first: {script}"));
+        for line in script.lines().filter(|line| {
+            line.starts_with("import ") || line.starts_with("from ") || line.contains(" import ")
+        }) {
+            let at = script.find(line).unwrap();
+            let standard = ["import json", "import os", "import sys"].contains(&line);
+            assert!(
+                standard || at > first,
+                "{line:?} is imported before the project is on the path: {script}"
+            );
         }
     }
 

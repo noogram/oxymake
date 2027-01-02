@@ -47,11 +47,11 @@ def get(ref):
 
 /// The two rules of #105 and #106, with `materialize` on the first output.
 ///
-/// `python_path`, when given, is the rules' `PYTHONPATH`, which a Ray run
-/// needs: the wrapper is written beside the driver under `.oxymake/runs/`, and
-/// Python puts the script's own directory on `sys.path`, not the working
-/// directory. A local run writes the wrapper into the project itself and
-/// needs nothing.
+/// `python_path`, when given, is the rules' `PYTHONPATH`. Since #119 a Ray run
+/// does not need it — the wrapper puts the project first on `sys.path` — and
+/// the Ray case below keeps it as the case that must go on working: a rule
+/// that sets `PYTHONPATH = ".:…"` still reaches both the project and the
+/// stand-in for `ray`.
 fn workflow(version: &str, value: &str, python_path: Option<&str>) -> String {
     let header = match version {
         "1" => "ox_version = \"0.1\"\n".to_string(),
@@ -250,7 +250,9 @@ async fn a_ray_run_writes_every_declared_file_for_every_policy() {
 
         // The project, and the stand-in, both on the rules' own `PYTHONPATH`:
         // the wrapper of 0.11.0 imported `ray`, and without the stand-in this
-        // case would fail there instead of where #105 is.
+        // case would fail there instead of where #105 is. Since #119 the
+        // project no longer has to be named; it stays here as the rule whose
+        // `PYTHONPATH` must keep working.
         let stub = TempDir::new().unwrap();
         fs::write(stub.path().join("ray.py"), SYNC_RAY_STUB).unwrap();
         let dir = project("1", value, Some(&format!(".:{}", stub.path().display())));

@@ -1601,6 +1601,45 @@ def get(ref):
         );
     }
 
+    /// Regression (#119): on Ray the wrapper is written under
+    /// `.oxymake/runs/`, so a module beside the Oxymakefile was not on
+    /// `sys.path`. It must be found with no `PYTHONPATH`, and the project
+    /// must win over a module of the same name that `PYTHONPATH` names.
+    #[test]
+    fn a_call_rule_imports_the_module_beside_the_workflow() {
+        for decoy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("m.py"),
+                "def produce():\n    return {'answer': 42}\n",
+            )
+            .unwrap();
+            let mut job = call_job_with(
+                "one",
+                "m:produce",
+                vec![],
+                vec![("out.json", MaterializePolicy::Always)],
+            );
+            if decoy {
+                let other = dir.path().join("elsewhere");
+                std::fs::create_dir_all(&other).unwrap();
+                std::fs::write(
+                    other.join("m.py"),
+                    "def produce():\n    return {'answer': 7}\n",
+                )
+                .unwrap();
+                job.env
+                    .insert("PYTHONPATH".to_string(), other.display().to_string());
+            }
+            assert_eq!(run_one(dir.path(), job), 0, "decoy={decoy}");
+            let value: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("out.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["answer"], 42, "decoy={decoy}");
+        }
+    }
+
     /// Every declared file of a `call` rule is written, checked and finalized,
     /// for each of the four `materialize` values. Up to 0.11.0 only `always`
     /// was, and the other three left the job green without its output (#105).

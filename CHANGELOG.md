@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any other failure, and the error names the directory
   (`OutputDirectoryFailed`). The SLURM executor already did this in its job
   script (#118)
+- **On Ray, a `call` rule imports a module that sits beside the Oxymakefile.**
+  The wrapper is written under `.oxymake/runs/<run>/` and Python puts the
+  directory of the script it runs first on `sys.path`, so a module beside the
+  workflow was not importable and the job failed with `ModuleNotFoundError`;
+  the workaround was `env = { PYTHONPATH = "." }`. The wrapper now puts its
+  working directory, which is the project, first on `sys.path` before any
+  import it makes — the precedence a local run has, where the wrapper lives in
+  the project. `PYTHONPATH` keeps its place behind it, so a rule that sets
+  `PYTHONPATH = "."` today keeps working, and a module of the same name named
+  by `PYTHONPATH` no longer wins over the project's (#119)
 - **On Ray, every declared output of a `call` rule is written and checked,
   whatever `materialize` says.** With `auto`, `never` or `final` the wrapper
   put the result in Ray's object store and wrote no file, and no code ever read
