@@ -21,7 +21,8 @@ commands for real tool invocations.
 Create a directory and save this as `Oxymakefile.toml`:
 
 ```toml
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 
 [config]
 # Wildcard value lists. The key must match the wildcard name, either exactly
