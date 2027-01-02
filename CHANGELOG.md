@@ -41,11 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effect and the output is written to disk on every executor. A rule with
   several such outputs names each on that one line, with its own value, and a
   rule is named once whatever the number of jobs it expands to. The warning
-  goes to stderr, never to the
-  stdout of `--json`; `ox lint --json` returns it in `warnings` and the MCP
-  `ox_lint` tool among its `diagnostics`, with `ox_plan`, `ox_explain` and
-  `ox_dag` returning it in `warnings`. `materialize = "always"`, written out, gets none. The value
-  is still read and still accepted, and it does not enter the cache key: a
+  goes to stderr, never to the stdout of `--json`; `ox lint --json` returns it
+  in `warnings`, the MCP tool `ox_lint` among its `diagnostics`, and `ox_plan`
+  and `ox_explain` in `warnings`. `materialize = "always"`, written out, gets
+  none. The value is still accepted, and it does not enter the cache key: a
   workflow that keeps or drops it keeps the entries it had (#106)
 - **A `when` condition that can never match is refused.** A list `"@name"` the
   configuration does not hold, an element of `values` that is not a string, a
