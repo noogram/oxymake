@@ -3,10 +3,11 @@
 //! Concurrent map for in-memory output data, enabling Stage 2 in-memory
 //! data transport between jobs on the critical path.
 //!
-//! Producers call `OutputMemoryMap::put` after execution to store their
-//! output data. Consumers call `OutputMemoryMap::get` to retrieve it
-//! without disk I/O. The scheduler manages insertion/eviction; the executor
-//! performs lookups during `Executor::execute`.
+//! An executor that produced an output in process calls
+//! `OutputMemoryMap::put` to store its bytes; consumers call
+//! `OutputMemoryMap::get` to retrieve them without disk I/O. The scheduler
+//! only drains the map into its own store and clears what it did not take —
+//! it never reads an output file back into it.
 //!
 //! The map is keyed by the string representation of `OutputRef` (the same
 //! key used by `MaterializationSet` in the scheduler state). Values are

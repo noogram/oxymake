@@ -183,18 +183,20 @@ pub struct ExecContext {
     /// profiles and overrides. Relative and absolute file outputs are allowed
     /// under these roots or `project_dir` (ADR-021).
     pub trusted_dirs: Vec<std::path::PathBuf>,
-    /// In-memory input data from upstream jobs (Stage 2).
+    /// In-memory input data from upstream jobs.
     ///
     /// Maps output-ref keys (see [`crate::job_graph::output_ref_key`]) to
     /// the raw bytes of the upstream output. Populated by the scheduler
-    /// when the cheapest materialization for an input is `InMemory`.
+    /// when the cheapest materialization for an input is `InMemory`, which
+    /// needs an executor to have handed those bytes over in memory.
     /// Executors should check this map before reading inputs from disk.
     pub input_data: HashMap<String, Arc<[u8]>>,
-    /// Shared in-memory output data for Stage 2 data transport.
+    /// Shared in-memory output data, for an executor that produces an output
+    /// in process and can pass it on without a disk round trip.
     ///
-    /// When present, executors should check this map before reading inputs
-    /// from disk. Producers store their output data here after execution;
-    /// consumers retrieve it to avoid disk I/O on the critical path.
+    /// Such an executor stores its output data here; consumers check this map
+    /// before reading an input from disk. The scheduler only drains it — it
+    /// reads no output file into it.
     pub memory_map: Option<OutputMemoryMap>,
 }
 

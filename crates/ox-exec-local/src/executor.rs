@@ -721,8 +721,8 @@ impl Executor for LocalExecutor {
         // async disk write (the data is already in process memory).
         //
         // Priority: `input_data` (scheduler's memory_store, already
-        // Arc<[u8]>) first, then `memory_map` (OutputMemoryMap, populated
-        // by the spawned executor task) as fallback.
+        // Arc<[u8]>) first, then `memory_map` (OutputMemoryMap, holding what
+        // an in-process executor produced) as fallback.
         for input in &job.inputs {
             if let OutputRef::File(p) = &input.reference {
                 let key = ox_core::job_graph::output_ref_key(&input.reference);
@@ -744,8 +744,8 @@ impl Executor for LocalExecutor {
                 // Page-cache-aware materialization: if the file already
                 // exists on disk, the subprocess can read it directly from
                 // the OS page cache (hot after finalize_workspace). Only
-                // write from memory when the file does NOT exist — e.g.,
-                // Never-policy outputs or outputs from a memory-only path.
+                // write from memory when the file does NOT exist — e.g., an
+                // output an in-process executor kept in memory only.
                 //
                 // This avoids the disk→memory→disk round-trip that was
                 // causing +7.6% overhead on the PHF pipeline (6.5 GB of

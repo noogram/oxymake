@@ -123,11 +123,11 @@ Print per\-phase timing breakdown to stderr
 Open dashboard in browser after submitting DAG (Ray executor)
 .TP
 \fB\-\-memory\-budget\fR \fI<SIZE>\fR [default: 0]
-Maximum bytes of in\-memory materialization before eviction triggers.
+Maximum bytes of output data held in memory before eviction triggers.
 
-When set to a non\-zero value, the scheduler keeps critical\-path output data in memory (Stage 2 optimization) and evicts the largest outputs first when the budget is exceeded (Belady optimal eviction).
+The cap counts only outputs whose bytes an executor hands to the scheduler in memory, and no executor of `ox` does that: every declared output is written to disk and read back from there. So with `ox` the option caps nothing and a run reports a peak of zero. When such bytes do arrive, the scheduler keeps critical\-path outputs in memory and evicts the largest first once over the budget.
 
-Accepts human\-readable sizes: `512M`, `1G`, `2G`, `0` (disabled). Default: `0` (disabled — all data flows through disk).
+Accepts human\-readable sizes: `512M`, `1G`, `2G`, `0` (disabled). Default: `0` (disabled).
 .TP
 \fB\-\-warm\-workers\fR \fI<MODE>\fR
 Enable warm Python workers for call\-mode jobs (Stage 5).

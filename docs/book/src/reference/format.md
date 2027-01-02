@@ -537,10 +537,10 @@ consume this budget; remote jobs retain their SLURM resource requests. Pure
 remote runs reject `--resource-budget`.
 
 `-j N` caps concurrent jobs, while `--resource-budget` caps resources held by
-those jobs. This is distinct from `--memory-budget`, which caps in-memory
-materialized outputs and never admits or rejects a job. The resource budget is
-per `ox run`: two concurrent runs each get their full configured budget.
-OxyMake does not detect host capacity or coordinate budgets across processes.
+those jobs. This is distinct from `--memory-budget`, which bounds output data
+held in memory (none in an `ox` run) and never admits or rejects a job. The
+resource budget is per `ox run`: two concurrent runs each get their full
+configured budget. OxyMake does not detect host capacity or coordinate budgets across processes.
 
 #### Resource interpolation in commands
 

@@ -35,6 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The local scheduler no longer copies a file output into memory.** After a
+  job it read back every output whose `materialize` was `never` and held the
+  bytes for the rest of the run: one 40 MiB output took the peak memory of
+  `ox run` from 12 to 92 MiB. The copy saved no write, and the local executor
+  wrote it to a second file for the next rule. That rule now reads the
+  declared file. With `--memory-budget`, an `auto` or `final` output on the
+  critical path was read under the scheduler lock, and a development build
+  stopped there; it is no longer read. Only an executor that produces an output
+  in process can now hand its bytes over in memory, and no executor of `ox`
+  does: `--memory-budget` is still accepted and caps nothing in an `ox` run, as
+  its help and the book now say (#120)
+
 - **`ox export wdl` names the declarations its commands use and links its
   calls.** The generated commands held `~{input}` and `~{output}`, which name
   nothing: the declarations are the task's own identifiers, and a WDL command

@@ -1022,40 +1022,6 @@ pub async fn run_scheduler_with_claims<E: Executor + 'static>(
                         Err(_) => result, // Already failed — keep original.
                     };
 
-                    // Stage 2: Populate the memory map for outputs that have
-                    // no disk fallback (Never-policy). For outputs that ARE on
-                    // disk (Auto/Always/Final), the page cache already serves as
-                    // a transparent memory cache — reading into process memory
-                    // would be a redundant memcpy that prepare_workspace would
-                    // then write back to the same location.
-                    //
-                    // Key insight (Feynman/Torvalds analysis): for subprocess-
-                    // based execution, the OS page cache IS the in-memory cache.
-                    // Application-level caching only helps for in-process (call-
-                    // mode) consumers that can use Arc<[u8]> directly.
-                    if result.exit_code == 0
-                        && let Some(ref mem_map) = ctx_clone.memory_map
-                    {
-                        for output in &job_clone.outputs {
-                            // Only read Never-policy outputs into memory —
-                            // they have no disk representation and downstream
-                            // jobs need the data from the memory map.
-                            if matches!(output.materialize, MaterializePolicy::Never) {
-                                let key = output_ref_key(&output.reference);
-                                // An in-process executor may already have supplied
-                                // the new bytes; a disk copy can belong to an old run.
-                                if mem_map.contains(&key) {
-                                    continue;
-                                }
-                                if let OutputRef::File(p) = &output.reference
-                                    && let Ok(data) = tokio::fs::read(p).await
-                                {
-                                    mem_map.put(key, Arc::from(data));
-                                }
-                            }
-                        }
-                    }
-
                     // Hash in the job task, not in the scheduler's serial
                     // completion loop. Capture memory before it is drained.
                     let output_hashes = if (capture_outputs && result.exit_code == 0)
@@ -1963,20 +1929,20 @@ impl Frontier {
     /// OnDisk, ObjectStore), and the scheduler's firing-mode selection
     /// (`cheapest()`) picks the lowest-cost color for downstream transitions.
     ///
-    /// ## Data flow (Stage 2)
+    /// ## Data flow
     ///
-    /// The executor's spawned task writes output data into `OutputMemoryMap`
-    /// immediately after `finalize_workspace` (page-cache-hot read). This
-    /// method drains that data into `memory_store` for downstream jobs,
-    /// avoiding a redundant `std::fs::read` from the scheduler's lock-held
-    /// path.
+    /// The only in-memory bytes are the ones an executor put in
+    /// `OutputMemoryMap` for an output it produced in process; this method
+    /// drains them into `memory_store` for downstream jobs. It reads no
+    /// output file: a file output whose bytes nobody supplied is registered
+    /// `OnDisk` and read from disk by its consumers.
     ///
     /// ## In-memory eligibility
     ///
-    /// An output is promoted to `InMemory` when:
-    /// - The job is on the critical path AND a memory budget is active AND
-    ///   the policy is not `Always` (which forces disk-only), OR
-    /// - The policy is `Never` (memory-only, never persisted to disk).
+    /// An output is `InMemory` when an executor supplied its bytes AND
+    /// either the policy is `Never`, or the job is on the critical path with
+    /// an active memory budget and a policy other than `Always` (which forces
+    /// disk-only).
     ///
     /// Returns a list of `DiskWriteRequest`s for outputs that should be
     /// persisted in the background (in-memory-primary outputs with policy
@@ -1992,104 +1958,65 @@ impl Frontier {
         for output in &job.outputs {
             let key = output_ref_key(&output.reference);
             if let Some(mat_set) = self.output_mats.get_mut(&key) {
-                // Register disk materialization for file outputs — but NOT
-                // for Never-policy outputs, which must stay memory-only.
-                // Adding OnDisk to a Never output would cause cheapest()
-                // to fall back to disk after eviction, reading a stale or
-                // missing file.
                 if let OutputRef::File(path) = &output.reference {
-                    if !matches!(output.materialize, MaterializePolicy::Never) {
+                    // Memory holds an output only when the executor that
+                    // produced it supplied the bytes in process. Two triggers
+                    // make such bytes eligible (explicit parentheses):
+                    // 1. Critical path + budget active + not Always → memory
+                    // 2. Never policy → memory whatever the budget, since the
+                    //    user asked for no disk copy of the value.
+                    let eligible = (on_critical_path
+                        && self.memory_budget_bytes > 0
+                        && !matches!(output.materialize, MaterializePolicy::Always))
+                        || matches!(output.materialize, MaterializePolicy::Never);
+                    let supplied = if eligible {
+                        memory_map.and_then(|mem_map| mem_map.remove(&key))
+                    } else {
+                        None
+                    };
+
+                    // The file is there unless an executor kept the value in
+                    // memory under `never`: registering OnDisk then would let
+                    // cheapest() fall back, after eviction, to a file the disk
+                    // writer was told not to write.
+                    if supplied.is_none() || !matches!(output.materialize, MaterializePolicy::Never)
+                    {
                         mat_set.add(Materialization::OnDisk {
                             path: path.clone(),
                             verified: false,
                         });
                     }
 
-                    // Determine if this output should also live in memory.
-                    //
-                    // Two independent triggers (explicit parentheses):
-                    // 1. Critical path + budget active + not Always → memory
-                    // 2. Never policy → always memory (by definition: "never
-                    //    persist to disk"). This bypasses budget gating because
-                    //    Never outputs have no disk fallback. When budget=0
-                    //    (disabled), enforce_memory_budget is a no-op, so
-                    //    Never outputs accumulate without bound — this is
-                    //    intentional (the user opted into memory-only storage).
-                    let promote_to_memory = (on_critical_path
-                        && self.memory_budget_bytes > 0
-                        && !matches!(output.materialize, MaterializePolicy::Always))
-                        || matches!(output.materialize, MaterializePolicy::Never);
+                    if let Some(arc_data) = supplied {
+                        // Zero-copy: OutputMemoryMap uses Arc<[u8]>, the same
+                        // type as memory_store — no allocation needed.
+                        let size = arc_data.len() as u64;
 
-                    if promote_to_memory {
-                        // Drain data from OutputMemoryMap (populated by the
-                        // executor's spawned task) instead of re-reading from
-                        // disk. This avoids a redundant synchronous I/O call
-                        // under the scheduler lock.
-                        if let Some(mem_map) = memory_map
-                            && let Some(arc_data) = mem_map.remove(&key)
+                        // Skip BLAKE3 hashing here — it is expensive on
+                        // large outputs (2-3s for 6.5 GB) and unnecessary
+                        // for the memory data flow. The eviction policy
+                        // only needs size_bytes. The content hash for
+                        // cache provenance is computed separately by
+                        // job_cache_key_with_components at record time,
+                        // just like the mtime-based cache validation
+                        // avoids re-hashing on the disk path.
+                        mat_set.set_size_bytes(size);
+
+                        self.memory_store.insert(key.clone(), arc_data.clone());
+                        mat_set.add(Materialization::InMemory { pinned: false });
+                        self.add_memory_bytes(size);
+
+                        // Enqueue background disk write if the policy
+                        // allows persistence (everything except Never).
+                        if self.disk_writer.is_some()
+                            && !matches!(output.materialize, MaterializePolicy::Never)
                         {
-                            // Zero-copy: OutputMemoryMap now uses Arc<[u8]>,
-                            // same type as memory_store — no allocation needed.
-                            let size = arc_data.len() as u64;
-
-                            // Skip BLAKE3 hashing here — it is expensive on
-                            // large outputs (2-3s for 6.5 GB) and unnecessary
-                            // for the memory data flow. The eviction policy
-                            // only needs size_bytes. The content hash for
-                            // cache provenance is computed separately by
-                            // job_cache_key_with_components at record time,
-                            // just like the mtime-based cache validation
-                            // avoids re-hashing on the disk path.
-                            mat_set.set_size_bytes(size);
-
-                            self.memory_store.insert(key.clone(), arc_data.clone());
-                            mat_set.add(Materialization::InMemory { pinned: false });
-                            self.add_memory_bytes(size);
-
-                            // Enqueue background disk write if the policy
-                            // allows persistence (everything except Never).
-                            if self.disk_writer.is_some()
-                                && !matches!(output.materialize, MaterializePolicy::Never)
-                            {
-                                disk_writes.push(DiskWriteRequest {
-                                    job_id: job.id.clone(),
-                                    target_path: path.clone(),
-                                    data: arc_data,
-                                });
-                            }
-                            continue;
+                            disk_writes.push(DiskWriteRequest {
+                                job_id: job.id.clone(),
+                                target_path: path.clone(),
+                                data: arc_data,
+                            });
                         }
-
-                        // Fallback: data not in OutputMemoryMap (e.g., no
-                        // memory_map configured, or data wasn't populated).
-                        //
-                        // WARNING: This is a blocking std::fs::read under the
-                        // scheduler mutex. It is only reached when no memory_map
-                        // is available (legacy path — the CLI always creates a
-                        // memory_map when memory_budget > 0). The file should be
-                        // page-cache hot after finalize_workspace, making this
-                        // effectively a memcpy. If this becomes a bottleneck,
-                        // move to spawn_blocking or ensure memory_map is always
-                        // configured when budget > 0.
-                        debug_assert!(
-                            memory_map.is_none(),
-                            "blocking fs::read fallback reached with memory_map present — \
-                             data should have been drained from OutputMemoryMap above"
-                        );
-                        if let Ok(data) = std::fs::read(path) {
-                            let size = data.len() as u64;
-                            mat_set.set_size_bytes(size);
-                            self.memory_store.insert(key.clone(), Arc::from(data));
-                            mat_set.add(Materialization::InMemory { pinned: false });
-                            self.add_memory_bytes(size);
-                        }
-                        // If the file is not readable and no memory_map data
-                        // exists, do NOT register a ghost InMemory materialization.
-                        // A ghost (InMemory without data in memory_store) would
-                        // cause collect_input_data to return nothing for this
-                        // output, and the downstream job would fail with a
-                        // missing input — especially bad for Never-policy outputs
-                        // that have no disk fallback.
                     }
                 } else {
                     // Non-file outputs (Virtual, InMemory): check OutputMemoryMap.
@@ -2106,11 +2033,9 @@ impl Frontier {
             }
         }
 
-        // Clean up OutputMemoryMap: remove any data for this job's outputs
-        // that was NOT drained into memory_store (e.g., off-critical-path
-        // outputs with Always policy). Without this cleanup, the spawned
-        // task's unconditional put() would cause unbounded growth of
-        // OutputMemoryMap for non-promoted outputs.
+        // Clean up OutputMemoryMap: bytes an executor supplied for an output
+        // that was not promoted (off the critical path, or `always`) are of no
+        // further use, and leaving them in would grow the map for the whole run.
         if let Some(mem_map) = memory_map {
             for output in &job.outputs {
                 let key = output_ref_key(&output.reference);
@@ -6728,7 +6653,7 @@ mod tests {
     // -- Stage 2: Memory map tests ------------------------------------------
 
     #[tokio::test]
-    async fn memory_map_populated_on_job_success() {
+    async fn memory_map_stays_empty_on_job_success() {
         // A→B pipeline: A produces out.txt, B reads it.
         let jobs = vec![
             make_job("a", "produce", vec![], vec!["out.txt"]),
@@ -6751,18 +6676,15 @@ mod tests {
             .unwrap();
         assert_eq!(result.succeeded, 2);
 
-        // NOTE: This test verifies the scheduler runs to completion with a
-        // memory_map configured. The map population (spawned task reads from
-        // disk) does not fire because MockExecutor doesn't create real files.
-        // The actual data-flow path is tested by the unit tests below:
-        // - register_materializations_drains_from_memory_map
-        // - register_materializations_computes_artifact_meta
-        // For end-to-end testing with real files, see stage2-lab-test-plan.md.
+        // The scheduler runs to completion with a memory_map configured, and
+        // puts nothing in it: only an executor can supply in-memory bytes, and
+        // MockExecutor supplies none. The draining path is covered by
+        // register_materializations_drains_from_memory_map.
         assert!(ctx.memory_map.is_some());
         assert_eq!(
             mem_map.len(),
             0,
-            "mock executor produces no files to populate"
+            "the scheduler puts no output in the memory map"
         );
     }
 
@@ -6878,10 +6800,10 @@ mod tests {
 
     #[test]
     fn register_materializations_never_without_data_no_ghost() {
-        // Verify that MaterializePolicy::Never does NOT register a ghost
-        // InMemory materialization when no data is available (no memory_map,
-        // file doesn't exist on disk). A ghost would cause collect_input_data
-        // to return nothing, silently breaking downstream jobs.
+        // An InMemory materialization with nothing in memory_store is a ghost:
+        // collect_input_data would return nothing and the downstream job would
+        // fail on a missing input. No executor supplied bytes here, so the
+        // output is the file the job wrote.
         use crate::model::MaterializePolicy;
 
         let mut jobs = vec![make_job("j1", "rule", vec![], vec!["never.bin"])];
@@ -6901,11 +6823,13 @@ mod tests {
 
         let key = output_ref_key(&OutputRef::File(PathBuf::from("never.bin")));
         let mat_set = state.output_mats.get(&key).unwrap();
-        // Without data, InMemory should NOT be registered (no ghost).
-        // The output still gets OnDisk (for the file path reference).
         assert!(
             !mat_set.has_in_memory(),
             "Never without data should not create ghost InMemory"
+        );
+        assert!(
+            mat_set.has_disk_fallback(),
+            "Never without supplied bytes is the file on disk"
         );
     }
 
@@ -6973,6 +6897,321 @@ mod tests {
 
         assert!(mat_set.has_in_memory(), "Never should have InMemory");
         assert!(!mat_set.has_disk_fallback(), "Never should NOT have OnDisk");
+    }
+
+    /// The scheduler reads no output file back into memory. A `never` file
+    /// output whose bytes no executor supplied is the file on disk (#120).
+    #[test]
+    fn never_file_output_without_executor_bytes_is_disk_only() {
+        use crate::model::MaterializePolicy;
+
+        let mut jobs = vec![make_job("j1", "rule", vec![], vec!["never.bin"])];
+        jobs[0].outputs[0].materialize = MaterializePolicy::Never;
+
+        let graph = JobGraph::build(jobs.clone()).unwrap();
+        let job_ids = graph.job_ids();
+        let mut state = Frontier::new(
+            &job_ids,
+            &graph,
+            1024,
+            None,
+            ResourceBudget::new(BTreeMap::new()),
+        );
+
+        // A map is configured and empty: the executor supplied nothing.
+        let mem_map = crate::memory_map::OutputMemoryMap::new();
+        let _ = state.register_materializations(&jobs[0], true, Some(&mem_map));
+
+        let key = output_ref_key(&OutputRef::File(PathBuf::from("never.bin")));
+        let mat_set = state.output_mats.get(&key).unwrap();
+        assert!(
+            mat_set.has_disk_fallback(),
+            "the file is the materialization"
+        );
+        assert!(
+            !mat_set.has_in_memory(),
+            "nothing was read back into memory"
+        );
+        assert!(state.memory_store.is_empty());
+        assert_eq!(state.memory_used_bytes(), 0);
+    }
+
+    /// `auto` on the critical path under a budget: nothing puts the output in
+    /// memory, so it stays the file on disk instead of being read back (#120).
+    #[test]
+    fn auto_output_under_budget_is_disk_only_without_executor_bytes() {
+        use crate::model::MaterializePolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let key = path.to_str().unwrap().to_string();
+
+        let mut jobs = vec![make_job("j1", "rule", vec![], vec![key.as_str()])];
+        jobs[0].outputs[0].materialize = MaterializePolicy::Auto;
+
+        let graph = JobGraph::build(jobs.clone()).unwrap();
+        let job_ids = graph.job_ids();
+        let mut state = Frontier::new(
+            &job_ids,
+            &graph,
+            64 * 1024 * 1024,
+            None,
+            ResourceBudget::new(BTreeMap::new()),
+        );
+
+        let mem_map = crate::memory_map::OutputMemoryMap::new();
+        let disk_writes = state.register_materializations(&jobs[0], true, Some(&mem_map));
+
+        let mat_set = state.output_mats.get(&key).unwrap();
+        assert!(mat_set.has_disk_fallback());
+        assert!(!mat_set.has_in_memory(), "the file is not read back");
+        assert!(state.memory_store.is_empty());
+        assert_eq!(state.memory_used_bytes(), 0);
+        assert!(disk_writes.is_empty(), "nothing to write back");
+    }
+
+    /// Same for `final`: the critical path and a budget do not put an output
+    /// in memory by themselves (#120).
+    #[test]
+    fn final_output_under_budget_is_disk_only_without_executor_bytes() {
+        use crate::model::MaterializePolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let key = path.to_str().unwrap().to_string();
+
+        let mut jobs = vec![make_job("j1", "rule", vec![], vec![key.as_str()])];
+        jobs[0].outputs[0].materialize = MaterializePolicy::Final;
+
+        let graph = JobGraph::build(jobs.clone()).unwrap();
+        let job_ids = graph.job_ids();
+        let mut state = Frontier::new(
+            &job_ids,
+            &graph,
+            64 * 1024 * 1024,
+            None,
+            ResourceBudget::new(BTreeMap::new()),
+        );
+
+        let mem_map = crate::memory_map::OutputMemoryMap::new();
+        let _ = state.register_materializations(&jobs[0], true, Some(&mem_map));
+
+        let mat_set = state.output_mats.get(&key).unwrap();
+        assert!(mat_set.has_disk_fallback());
+        assert!(!mat_set.has_in_memory());
+        assert!(state.memory_store.is_empty());
+        assert_eq!(state.memory_used_bytes(), 0);
+    }
+
+    /// Without a memory map there is no in-memory path at all: the output file
+    /// is not read under the scheduler lock (#120).
+    #[test]
+    fn never_file_output_without_memory_map_is_disk_only() {
+        use crate::model::MaterializePolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never.bin");
+        std::fs::write(&path, b"on disk").unwrap();
+        let key = path.to_str().unwrap().to_string();
+
+        let mut jobs = vec![make_job("j1", "rule", vec![], vec![key.as_str()])];
+        jobs[0].outputs[0].materialize = MaterializePolicy::Never;
+
+        let graph = JobGraph::build(jobs.clone()).unwrap();
+        let job_ids = graph.job_ids();
+        let mut state = Frontier::new(
+            &job_ids,
+            &graph,
+            0,
+            None,
+            ResourceBudget::new(BTreeMap::new()),
+        );
+
+        let _ = state.register_materializations(&jobs[0], true, None);
+
+        let mat_set = state.output_mats.get(&key).unwrap();
+        assert!(mat_set.has_disk_fallback());
+        assert!(!mat_set.has_in_memory(), "the file is not read back");
+        assert!(state.memory_store.is_empty());
+        assert_eq!(state.memory_used_bytes(), 0);
+    }
+
+    /// Bytes an executor supplied are held only for an output with a right to
+    /// memory. For the others they are dropped, and the output is the file.
+    #[test]
+    fn supplied_bytes_are_dropped_for_an_output_not_eligible_for_memory() {
+        use crate::model::MaterializePolicy;
+
+        for (case, policy, on_critical_path, budget) in [
+            ("no budget", MaterializePolicy::Auto, true, 0),
+            (
+                "off the critical path",
+                MaterializePolicy::Auto,
+                false,
+                1024,
+            ),
+            ("always", MaterializePolicy::Always, true, 1024),
+        ] {
+            let mut jobs = vec![make_job("j1", "rule", vec![], vec!["out.bin"])];
+            jobs[0].outputs[0].materialize = policy;
+
+            let graph = JobGraph::build(jobs.clone()).unwrap();
+            let job_ids = graph.job_ids();
+            let mut state = Frontier::new(
+                &job_ids,
+                &graph,
+                budget,
+                None,
+                ResourceBudget::new(BTreeMap::new()),
+            );
+            let mem_map = crate::memory_map::OutputMemoryMap::new();
+            mem_map.put("out.bin".into(), Arc::from(vec![1u8, 2, 3]));
+
+            let _ = state.register_materializations(&jobs[0], on_critical_path, Some(&mem_map));
+
+            let mat_set = state.output_mats.get("out.bin").unwrap();
+            assert!(!mat_set.has_in_memory(), "{case}");
+            assert!(mat_set.has_disk_fallback(), "{case}");
+            assert!(state.memory_store.is_empty(), "{case}");
+            assert_eq!(mem_map.len(), 0, "{case}: the bytes are dropped");
+        }
+    }
+
+    /// A whole run whose job really writes its `never` file output, with a
+    /// memory map and an executor that supplies no bytes: the run keeps
+    /// nothing in memory and the consumer reads the file (#120).
+    #[tokio::test]
+    async fn run_leaves_no_output_in_memory_when_executor_supplies_none() {
+        use crate::model::MaterializePolicy;
+
+        /// Writes each declared file output and supplies no bytes in memory.
+        #[derive(Debug)]
+        struct FileWritingExecutor;
+
+        impl Executor for FileWritingExecutor {
+            type Error = MockError;
+
+            async fn init(&self) -> Result<(), MockError> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<(), MockError> {
+                Ok(())
+            }
+            async fn cleanup(&self) -> Result<(), MockError> {
+                Ok(())
+            }
+            fn capabilities(&self) -> ExecutorCapabilities {
+                ExecutorCapabilities::default()
+            }
+            fn max_concurrency(&self) -> Option<usize> {
+                None
+            }
+            async fn prepare_workspace(
+                &self,
+                _job: &ConcreteJob,
+                _ctx: &ExecContext,
+            ) -> Result<Workspace, MockError> {
+                Ok(Workspace::new(PathBuf::from("/tmp/mock")))
+            }
+            async fn execute(
+                &self,
+                job: &ConcreteJob,
+                _workspace: &Workspace,
+                ctx: &ExecContext,
+            ) -> Result<JobResult, MockError> {
+                // A consumer must be able to read its inputs from disk.
+                for input in &job.inputs {
+                    if let OutputRef::File(p) = &input.reference {
+                        assert!(p.exists(), "input {} is not on disk", p.display());
+                    }
+                }
+                assert!(
+                    ctx.input_data.is_empty(),
+                    "no input is handed over in memory"
+                );
+                for output in &job.outputs {
+                    if let OutputRef::File(p) = &output.reference {
+                        std::fs::write(p, vec![7u8; 4096]).unwrap();
+                    }
+                }
+                Ok(JobResult {
+                    job_id: job.id.clone(),
+                    exit_code: 0,
+                    duration: Duration::from_millis(1),
+                    peak_memory_bytes: None,
+                    cpu_time: None,
+                    log_path: None,
+                    stderr_tail: None,
+                })
+            }
+            async fn finalize_workspace(
+                &self,
+                _workspace: Workspace,
+                _result: &JobResult,
+            ) -> Result<(), MockError> {
+                Ok(())
+            }
+            async fn cancel(&self, _job_id: &JobId) -> Result<(), MockError> {
+                Ok(())
+            }
+            async fn poll_status(&self, _job_id: &JobId) -> Result<JobStatus, MockError> {
+                Ok(JobStatus::Completed)
+            }
+            async fn submit_dag(
+                &self,
+                _graph: &crate::job_graph::JobGraph,
+                _ctx: &ExecContext,
+            ) -> Result<DagSubmission, MockError> {
+                Err(MockError("DAG submission not supported".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mid = dir.path().join("mid.bin");
+        let out = dir.path().join("out.bin");
+        let mid_key = mid.to_str().unwrap().to_string();
+
+        let mut producer = make_job("a", "produce", vec![], vec![mid_key.as_str()]);
+        producer.outputs[0].materialize = MaterializePolicy::Never;
+        let consumer = make_job(
+            "b",
+            "consume",
+            vec![mid_key.as_str()],
+            vec![out.to_str().unwrap()],
+        );
+        let graph = JobGraph::build(vec![producer, consumer]).unwrap();
+
+        let mem_map = crate::memory_map::OutputMemoryMap::new();
+        let ctx = ExecContext {
+            memory_map: Some(mem_map.clone()),
+            ..default_ctx()
+        };
+        let config = SchedulerConfig {
+            memory_budget_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        };
+
+        let result = run_scheduler(
+            &graph,
+            Arc::new(FileWritingExecutor),
+            &config,
+            &EventBus::new(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((result.succeeded, result.failed), (2, 0));
+        assert_eq!(mem_map.len(), 0, "no output is left in the memory map");
+        let stats = result.memory_stats.expect("a budget was active");
+        assert_eq!(
+            stats.peak_memory_bytes, 0,
+            "no output is ever held in memory"
+        );
+        assert_eq!(stats.eviction_count, 0);
+        assert!(mid.exists(), "a `never` output is still written to disk");
     }
 
     #[test]
@@ -7890,8 +8129,8 @@ mod tests {
         ])
         .unwrap();
         let map = crate::memory_map::OutputMemoryMap::new();
-        // The mock executor leaves these produced bytes untouched, while a
-        // previous disk copy still exists. Never-policy population must keep them.
+        // Bytes an in-process executor supplied, while a previous disk copy
+        // still exists. The scheduler must hand these on, not the disk copy.
         map.put(key.to_string(), Arc::from(&b"new"[..]));
         let ctx = ExecContext {
             memory_map: Some(map),
@@ -8606,8 +8845,8 @@ mod tests {
                     // register_in_memory already adds OnDisk
                 }
 
-                // Also add one output with InMemory ONLY (no disk fallback).
-                // This simulates a Never-policy output.
+                // Also add one output with InMemory ONLY (no disk fallback):
+                // a `never` output whose bytes an executor supplied.
                 let never_key = &keys[0];
                 if let Some(ms) = state.output_mats.get_mut(never_key) {
                     // Remove the OnDisk that register_in_memory added

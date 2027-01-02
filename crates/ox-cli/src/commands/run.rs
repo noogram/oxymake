@@ -313,14 +313,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub open_dashboard: bool,
 
-    /// Maximum bytes of in-memory materialization before eviction triggers.
+    /// Maximum bytes of output data held in memory before eviction triggers.
     ///
-    /// When set to a non-zero value, the scheduler keeps critical-path output
-    /// data in memory (Stage 2 optimization) and evicts the largest outputs
-    /// first when the budget is exceeded (Belady optimal eviction).
+    /// The cap counts only outputs whose bytes an executor hands to the
+    /// scheduler in memory, and no executor of `ox` does that: every declared
+    /// output is written to disk and read back from there. So with `ox` the
+    /// option caps nothing and a run reports a peak of zero. When such bytes
+    /// do arrive, the scheduler keeps critical-path outputs in memory and
+    /// evicts the largest first once over the budget.
     ///
     /// Accepts human-readable sizes: `512M`, `1G`, `2G`, `0` (disabled).
-    /// Default: `0` (disabled — all data flows through disk).
+    /// Default: `0` (disabled).
     #[arg(long, value_name = "SIZE", default_value = "0")]
     pub memory_budget: String,
 

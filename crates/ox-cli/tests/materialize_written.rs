@@ -308,3 +308,95 @@ async fn a_ray_run_writes_every_declared_file_for_every_policy() {
         assert_eq!(read("final.json")["doubled"], 84, "{value}");
     }
 }
+
+// -- No output is copied into memory because of `materialize` (#120) --------
+
+/// The two rules of the issue: `auto` on the first output, a shell consumer.
+const AUTO_SHELL_WORKFLOW: &str = r#"format_version = "2"
+ox_version = ">=0.7.0"
+
+[rule.a]
+output = [{ path = "a.txt", materialize = "auto" }]
+shell = "echo hello > {output}"
+
+[rule.b]
+input = ["a.txt"]
+output = ["b.txt"]
+shell = "cat {input} > {output}"
+"#;
+
+/// `--memory-budget` used to drive `auto` and `final` outputs into a branch
+/// meant to be unreachable: nothing had put them in the memory map, so the
+/// scheduler read the file synchronously behind a `debug_assert!`, and a
+/// development build stopped there (#120).
+#[test]
+fn a_memory_budget_runs_an_auto_output_without_stopping() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Oxymakefile.toml"), AUTO_SHELL_WORKFLOW).unwrap();
+
+    let output = ox(&dir, &["run", "b.txt", "--memory-budget", "64M"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+/// `two` reports the files it can see while it runs, so the test can tell
+/// which file the wrapper was pointed at.
+const LISTING_MODULE: &str = r#"import os
+
+
+def one():
+    return {"answer": 42}
+
+
+def two(mid):
+    return {"doubled": mid["answer"] * 2, "saw": sorted(os.listdir(os.getcwd()))}
+"#;
+
+/// A `never` output read by a `call` rule: the consumer reads the declared
+/// file. The scheduler used to hand it the bytes it had read back, and the
+/// local executor wrote them to a second `.oxymake_mem_*.dat` file that the
+/// wrapper read instead — a disk write that saved nothing (#120).
+#[test]
+fn a_never_output_read_by_a_call_rule_comes_from_its_declared_file() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Oxymakefile.toml"),
+        workflow("1", "never", None),
+    )
+    .unwrap();
+    fs::write(dir.path().join("m.py"), LISTING_MODULE).unwrap();
+
+    let output = ox(&dir, &["run", "final.json"]);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let last: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("final.json")).unwrap()).unwrap();
+    assert_eq!(last["doubled"], 84);
+
+    // What the consumer saw while it ran: its input, and no copy of it.
+    let saw: Vec<&str> = last["saw"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert!(saw.contains(&"mid.json"), "{saw:?}");
+    assert!(
+        !saw.iter().any(|name| name.starts_with(".oxymake_mem_")),
+        "the declared file is the only copy: {saw:?}"
+    );
+}

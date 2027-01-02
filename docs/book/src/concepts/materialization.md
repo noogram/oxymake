@@ -55,8 +55,11 @@ the four values always gave the same files
 rules, and its other modes write their own files.
 
 Passing a value through Ray's object store is not implemented. If you declared
-`never` to save a disk write, nothing is saved, and a local run does worse: its
-scheduler also keeps a copy of a `never` output in memory. Remove the value.
+`never` to save a disk write, nothing is saved: the file is written, and the
+rule that reads it reads that file. Up to 0.11.0 a local run also read the
+finished file back into memory and kept it there until the end of the run,
+which saved no write
+([#120](https://github.com/noogram/oxymake/issues/120)). Remove the value.
 
 ## Next Steps
 
