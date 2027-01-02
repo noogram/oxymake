@@ -47,16 +47,18 @@ ox cancel --where stage=align --where cost=heavy
 ox cancel --rule align --where sample=NA12878
 ```
 
-The tags it reads are the ones `state.db` recorded when the jobs were
-registered, so a job is selected on what was submitted, not on what the
-Oxymakefile would build today. A filter that matches nothing cancels nothing
-and says so; one that is not `KEY=VALUE`, or whose key is empty, stops the
-command before anything is cancelled. `--where` cannot be combined with job
-names or `--all`, which select jobs of their own.
+The tags it reads are the ones `state.db` recorded for the run that executes
+the job, so a job is selected on what was submitted, not on what the
+Oxymakefile would build today: editing a tag, or starting a second `ox run`,
+does not change the tags of a job that is running. A filter that matches
+nothing cancels nothing and says so; one that is not `KEY=VALUE`, or whose key
+is empty, stops the command before anything is cancelled. `--where` cannot be
+combined with job names or `--all`, which select jobs of their own.
 
 A job registered by an earlier release has no tags recorded. `--where`
 cannot judge it: the job is left alone and named on stderr, so it can be
-cancelled by name or with `--rule`.
+cancelled by name or with `--rule`. Where an older `ox` shares the same
+`state.db`, a job it runs keeps the tags last recorded for it, if any.
 
 What `--where` selects is which jobs the command cancels. A *running local*
 job is stopped by signalling the `ox run` that owns it, and that run stops

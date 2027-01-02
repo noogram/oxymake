@@ -69,9 +69,9 @@ with the reason it was selected.
 - Which rule produced each job, and what outputs it writes?
 - Which jobs are already cached? (re-run after a build to see fewer jobs)
 
-**Inspect it:** `ox plan` (optimized, the default), `ox plan --no-optimize`
-(skip the optimization passes), or `ox plan --level rules` to view the
-RuleGraph instead of the JobGraph.
+**Inspect it:** `ox plan`, or `ox plan --level rules` to view the RuleGraph
+instead of the JobGraph. `--no-optimize` prints the same plan in this release
+([#115](https://github.com/noogram/oxymake/issues/115)).
 
 ## ExecGraph — The Live Execution
 

@@ -27,8 +27,9 @@ overrides it.
 | `final` | Write it only if no other job reads it | Same as `always` | **Not written** |
 
 - **Local executor.** The four values give the same result: every output is
-  written and cached. Nothing is saved, and nothing
-  is lost ([#106](https://github.com/noogram/oxymake/issues/106)).
+  written and cached. Nothing is saved ([#106](https://github.com/noogram/oxymake/issues/106)).
+  A `never` output costs memory as well: the scheduler keeps a copy of it until
+  the end of the run ([#120](https://github.com/noogram/oxymake/issues/120)).
 - **Ray executor.** An output that is not `always` is put in the object store,
   but its reference is not passed on. A rule that reads it fails with
   `FileNotFoundError`. If no rule reads it, the job is reported as completed

@@ -858,10 +858,12 @@ impl StateDb {
 
     /// Register a batch of jobs with status `pending`.
     ///
-    /// Existing jobs retain their state and identity fields; `run_id` and
-    /// `tags` are updated so re-running after a crash does not duplicate
-    /// entries and a job registered again is selected on the tags it now
-    /// carries, not the ones a previous workflow gave it.
+    /// Existing jobs retain their state and identity fields; `run_id` is
+    /// updated so re-running after a crash does not duplicate entries. So are
+    /// the `tags`, except on a `running` row: that job carries the tags of the
+    /// run that started it, which a second run registering the same job must
+    /// not rewrite. The run that claims a job next records its own
+    /// ([`StateJobClaimer::with_tags`](crate::claim::StateJobClaimer::with_tags)).
     pub fn register_jobs(&self, jobs: &[JobRecord]) -> Result<(), StateError> {
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -869,7 +871,8 @@ impl StateDb {
                 "INSERT INTO jobs (id, rule_name, wildcards, status, cache_key, run_id, tags)
                  VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET run_id = excluded.run_id,
-                                               tags = excluded.tags",
+                     tags = CASE WHEN status = 'running' THEN tags
+                                 ELSE excluded.tags END",
             )?;
             for job in jobs {
                 stmt.execute(rusqlite::params![
@@ -938,23 +941,25 @@ impl StateDb {
     ///
     /// Because SQLite serialises writers, only one session can win.
     pub fn claim_job(&self, job_id: &str, session_id: &str) -> Result<bool, StateError> {
-        self.claim_job_as(job_id, session_id, session_id)
+        self.claim_job_as(job_id, session_id, session_id, None)
     }
 
     /// [`claim_job`](Self::claim_job), with what `locked_by` then says: see
-    /// the [`claim`](crate::claim) module for its values.
+    /// the [`claim`](crate::claim) module for its values. `tags`, when given,
+    /// are those the job has in the claiming run, and go in with the claim.
     pub(crate) fn claim_job_as(
         &self,
         job_id: &str,
         session_id: &str,
         locked_by: &str,
+        tags: Option<&str>,
     ) -> Result<bool, StateError> {
         let now = unix_now();
         let rows = self.conn.execute(
             "UPDATE jobs SET status = 'running', session_id = ?1, locked_by = ?2,
-                             started_at = ?3
+                             started_at = ?3, tags = COALESCE(?5, tags)
              WHERE id = ?4 AND status = 'pending'",
-            rusqlite::params![session_id, locked_by, now, job_id],
+            rusqlite::params![session_id, locked_by, now, job_id, tags],
         )?;
         Ok(rows > 0)
     }
@@ -3611,7 +3616,7 @@ mod tests {
         let (_tmp, db) = temp_db();
         submitted_run(&db, "r1", &[("claimed", None), ("detached", None)]);
         let [dead, next] = [1, 2].map(|pid| db.create_session(pid, "h", None).unwrap());
-        assert!(db.claim_job_as("claimed", &dead, "slurm").unwrap());
+        assert!(db.claim_job_as("claimed", &dead, "slurm", None).unwrap());
         for (id, number, session) in [
             ("claimed", "41", Some(dead.as_str())),
             ("detached", "42", None),

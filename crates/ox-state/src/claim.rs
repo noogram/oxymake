@@ -91,7 +91,7 @@
 //! database error while observing a peer yields `Running` (keep waiting and
 //! retry on the next poll); both are logged through `tracing`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -265,19 +265,21 @@ impl StateDb {
         session_id: &str,
         lease_secs: u64,
     ) -> Result<ClaimOutcome, StateError> {
-        self.claim_row(job_id, session_id, lease_secs, session_id)
+        self.claim_row(job_id, session_id, lease_secs, session_id, None)
     }
 
     /// [`claim_job_for_session`](Self::claim_job_for_session), with what the
-    /// claim leaves in `jobs.locked_by`: the session, or [`BOUND_FOR_SLURM`].
+    /// claim leaves in `jobs.locked_by` — the session, or [`BOUND_FOR_SLURM`] —
+    /// and in `jobs.tags`.
     fn claim_row(
         &self,
         job_id: &str,
         session_id: &str,
         lease_secs: u64,
         locked_by: &str,
+        tags: Option<&str>,
     ) -> Result<ClaimOutcome, StateError> {
-        if self.claim_job_as(job_id, session_id, locked_by)? {
+        if self.claim_job_as(job_id, session_id, locked_by, tags)? {
             return Ok(ClaimOutcome::Won);
         }
         let Some(row) = self.job_row(job_id)? else {
@@ -318,7 +320,7 @@ impl StateDb {
             }
             _ => self.release_if_owner_dead(job_id, &row, lease_secs)?,
         };
-        if released && self.claim_job_as(job_id, session_id, locked_by)? {
+        if released && self.claim_job_as(job_id, session_id, locked_by, tags)? {
             return Ok(ClaimOutcome::Won);
         }
         // Re-read: the owner may have changed under us.
@@ -600,6 +602,8 @@ pub struct StateJobClaimer {
     lease_secs: u64,
     /// The jobs SLURM will run, in a run that also has jobs of its own host.
     for_slurm: HashSet<JobId>,
+    /// The JSON-encoded tags of each job in this run.
+    tags: HashMap<JobId, String>,
 }
 
 impl StateJobClaimer {
@@ -610,7 +614,16 @@ impl StateJobClaimer {
             session_id,
             lease_secs,
             for_slurm: HashSet::new(),
+            tags: HashMap::new(),
         }
+    }
+
+    /// Give the JSON-encoded tags each job has in this run. A claim records
+    /// them, so that `ox cancel --where` judges a running job on the tags of
+    /// the run that started it, whoever registered the row last.
+    pub fn with_tags(mut self, tags: HashMap<JobId, String>) -> Self {
+        self.tags = tags;
+        self
     }
 
     /// Name the jobs that SLURM will run. Their claims say so in `state.db`,
@@ -640,6 +653,7 @@ impl StateJobClaimer {
                 &self.session_id,
                 self.lease_secs,
                 locked_by,
+                self.tags.get(job_id).map(String::as_str),
             ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -728,6 +742,55 @@ mod tests {
                 rusqlite::params![past, session],
             )
             .unwrap();
+    }
+
+    /// Two runs of one job whose tag was edited in between: while the first
+    /// runs it, the row keeps the tag it was started with, whatever the second
+    /// registers; once the second claims the job, the row says the second's.
+    #[test]
+    fn a_running_job_keeps_the_tags_of_the_run_that_claimed_it() {
+        let (tmp, db) = db_with_job("j");
+        let id = JobId::from("j");
+        let ids = vec!["j".to_string()];
+        let stage =
+            |db: &StateDb| db.job_tags(&ids).unwrap()["j"].as_ref().unwrap()["stage"].clone();
+        let register = |tags: &str| {
+            db.register_jobs(&[JobRecord {
+                id: "j".into(),
+                rule_name: "r".into(),
+                wildcards: "{}".into(),
+                tags: tags.into(),
+                cache_key: None,
+                run_id: None,
+            }])
+            .unwrap();
+        };
+        let claimer = |session: &str, tags: &str| {
+            StateJobClaimer::new(
+                StateDb::open(tmp.path()).unwrap(),
+                session.to_string(),
+                LEASE,
+            )
+            .with_tags(HashMap::from([(id.clone(), tags.to_string())]))
+        };
+        let (align, qc) = (r#"{"stage":"align"}"#, r#"{"stage":"qc"}"#);
+        let first = db.create_session(1, "h", None).unwrap();
+        let second = db.create_session(2, "h", None).unwrap();
+
+        // Both registered before either claimed: the claim decides.
+        register(align);
+        register(qc);
+        assert_eq!(claimer(&first, align).claim_sync(&id), ClaimOutcome::Won);
+        assert_eq!(stage(&db), "align");
+
+        // Registered again while it runs.
+        register(qc);
+        assert_eq!(stage(&db), "align");
+
+        // The first run dies; the second takes the job over.
+        age_heartbeat(&db, &first, 2 * LEASE);
+        assert_eq!(claimer(&second, qc).claim_sync(&id), ClaimOutcome::Won);
+        assert_eq!(stage(&db), "qc");
     }
 
     #[test]

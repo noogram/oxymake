@@ -52,6 +52,10 @@ The translator handles the most common Snakemake patterns:
 - `expand()` calls → OxyMake wildcard `{sample}` syntax
 - `params` → the `params` table of the rule
 
+In a WDL file, write each section (`command`, `input`, `output`) on several
+lines: a section opened and closed on one line stops the command with a Rust
+panic in this release ([#108](https://github.com/noogram/oxymake/issues/108)).
+
 Complex Python logic inside Snakefiles (e.g., `run:` blocks, conditional
 inputs, `lambda` wildcards) may require manual adjustment after translation.
 Review the generated TOML and run `ox lint` to verify.

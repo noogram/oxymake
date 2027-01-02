@@ -425,6 +425,11 @@ the function, and writes the declared outputs. Like the other modes, `call`
 rules exchange files: the project must be on a filesystem every Ray node can
 read and write.
 
+Two things the local executor does are missing on Ray in this release. The
+directory of an output is not created: run `mkdir -p` in the command, or create
+it before the run ([#118](https://github.com/noogram/oxymake/issues/118)). A module beside the Oxymakefile is not found: set
+`env = { PYTHONPATH = "." }` on the rule ([#119](https://github.com/noogram/oxymake/issues/119)).
+
 ```toml
 [rule.compute_features]
 input = [{ path = "data/{sample}.parquet", format = "parquet" }]

@@ -13,6 +13,8 @@ ox_version = ">=0.7.0"       # Minimum capable binary, not a reproducibility pin
 Absent `format_version` selects legacy schema 1. Only `"1"` and `"2"` are
 supported. Schema 1 leaves `ox_version` informational and warns for each file
 that no binary requirement is enforced; its resource identity is unchanged.
+It also accepts rule keys it does not know, such as `outputs` for `output`,
+without a warning ([#110](https://github.com/noogram/oxymake/issues/110)); schema 2 refuses them.
 
 Schema 2 requires exactly `>=MAJOR.MINOR.PATCH` with canonical decimal version
 components, for example `>=0.7.0`. Missing requirements, shorthand (`0.1`), other

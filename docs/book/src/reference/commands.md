@@ -284,7 +284,7 @@ invalidate consumers transitively. Missing recorded hashes, non-cacheable rules,
 ```bash
 ox plan                     # Show what would run (optimized)
 ox plan --json              # Structured plan output
-ox plan --no-optimize       # Show the raw plan (skip optimization passes)
+ox plan --no-optimize       # No effect in this release (#115): same plan as `ox plan`
 ox plan --level rules       # Show the RuleGraph instead of the JobGraph
 ox plan --set work=scratch  # Show what `ox run --set work=scratch` would run
 ```
@@ -313,7 +313,7 @@ Visualize the dependency graph.
 ```bash
 ox dag                      # Graphviz DOT output (`--format text`, the default, and `dot` are the same)
 ox dag --format mermaid     # Mermaid graph syntax
-ox dag --group-by rule      # Collapse nodes by field
+ox dag --group-by rule      # No effect in this release (#115): same graph as `ox dag`
 ox dag --json               # Structured JSON
 ```
 
@@ -695,8 +695,8 @@ ox cancel --where stage=align   # Cancel the jobs that carry a tag
 ```
 
 `--where KEY=VALUE` is repeatable and selects the running and pending jobs
-that carry **all** the tags given, on the tags `state.db` recorded when the
-jobs were registered. It narrows `--rule` and `--session` rather than
+that carry **all** the tags given, on the tags `state.db` recorded for the run
+that executes them. It narrows `--rule` and `--session` rather than
 replacing them, and is refused with job names and with `--all`, which select
 jobs of their own. A filter that is not `KEY=VALUE`, or whose key is empty,
 stops the command before any job is touched; a filter that matches nothing

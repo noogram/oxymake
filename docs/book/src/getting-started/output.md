@@ -196,7 +196,7 @@ Other formats:
 ```bash
 ox dag --format mermaid       # Mermaid graph syntax
 ox dag --format dot           # Graphviz DOT (same as default)
-ox dag --group-by rule        # Collapse nodes by field
+ox dag --group-by rule        # No effect in this release (#115)
 ox dag --json                 # Structured JSON
 ```
 

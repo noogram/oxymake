@@ -7,25 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2027-01-02
+
+0.11.0 with one fix to the program and a corrected documentation.
+
+**Upgrading.** `state.db` moves to schema 16 the first time 0.11.1 opens it: one
+column more, for the tags of each job. A job registered by an earlier release
+has no tags recorded, so `ox cancel --where` leaves it alone and names it on
+stderr; cancel it by name or with `--rule`.
+
+**Known defects.** These are in 0.11.1 and are fixed for the next minor
+release: on Ray, an output whose `materialize` is not `always` is not written
+([#105](https://github.com/noogram/oxymake/issues/105)), the parent directory of an output is not created ([#118](https://github.com/noogram/oxymake/issues/118)) and a
+`call` rule does not find a module beside the Oxymakefile ([#119](https://github.com/noogram/oxymake/issues/119)); a `when`
+on a list that no configuration sets skips every job ([#107](https://github.com/noogram/oxymake/issues/107)); schema 1
+ignores unknown rule keys without a word ([#110](https://github.com/noogram/oxymake/issues/110)); `ox subscribe --where`
+returns nothing ([#111](https://github.com/noogram/oxymake/issues/111)); a changed Nix flake keeps the cache ([#112](https://github.com/noogram/oxymake/issues/112));
+`ox plan --no-optimize` and `ox dag --group-by` have no effect ([#115](https://github.com/noogram/oxymake/issues/115));
+`ox translate` stops on a WDL section written on one line ([#108](https://github.com/noogram/oxymake/issues/108)) and `ox
+export wdl` writes a draft ([#109](https://github.com/noogram/oxymake/issues/109)); a local run holds the outputs declared
+`materialize = "never"` in memory ([#120](https://github.com/noogram/oxymake/issues/120)).
+
 ### Fixed
 
 - **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
-  filter was parsed and never read, so every running and pending
-  job was cancelled — those with SLURM included — whatever was asked for, and a
-  malformed filter did the same. It now selects on the tags `state.db` records
-  when a job is registered, so a job is judged on what was submitted rather
-  than on what the Oxymakefile would build today; it is repeatable, all the
-  filters must match, and it narrows `--rule` and `--session` rather than
-  replacing them. A filter that is not `KEY=VALUE`, or whose key is empty,
-  stops the command before any job is touched; one that matches nothing
-  cancels nothing and says so; job names and `--all` refuse it. A job
-  registered by an earlier release has no tags recorded: it is left alone
-  and named on stderr. `state.db` migrates to schema 16 on the next open.
-  What the filter selects is which jobs the command cancels: a running
-  *local* job is still stopped by signalling the `ox run` that owns it, and
-  that run stops every job it has in flight, as it does for `--rule` and for
-  job names; a job with SLURM is taken back by its own `scancel`
-  ([#113](https://github.com/noogram/oxymake/issues/113)).
+  filter was parsed and never read, so every running and pending job was
+  cancelled, those with SLURM included, whatever was asked for. Every release
+  from 0.1.0 to 0.11.0 has the defect. The filter now selects on the tags
+  `state.db` records for the run that executes a job: editing the Oxymakefile
+  or starting a second `ox run` does not change the tags of a running job. It
+  is repeatable, all the filters must match, and it narrows `--rule` and
+  `--session`. A filter that is not `KEY=VALUE`, or whose key is empty, stops
+  the command before any job is touched; one that matches nothing cancels
+  nothing and says so; job names and `--all` refuse it. `--where` chooses the
+  jobs to cancel: a running *local* job is still stopped by signalling the
+  `ox run` that owns it, and that run stops every job it has in flight, as it
+  does for `--rule` and for job names. A job with SLURM is taken back by its
+  own `scancel` ([#113](https://github.com/noogram/oxymake/issues/113)).
 - **The documentation describes the commands and keys that exist.** The reference,
   the README, `STATUS.md` and the getting-started pages were read line by line
   against 0.11.0. The main corrections: `when` is a table with an `op` key, not a

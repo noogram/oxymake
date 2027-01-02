@@ -113,9 +113,10 @@ fn only_the_jobs_that_carry_the_tag_are_cancelled() {
     );
 }
 
-/// A wildcard is an implicit tag, so it selects like any other key.
+/// Any key selects, not only the first one a job carries. That a wildcard is
+/// recorded as such a key is `a_run_records_the_tags_of_each_job`.
 #[test]
-fn a_wildcard_is_a_key() {
+fn any_recorded_key_selects() {
     let dir = project(TWO_TAGGED);
     let output = ox(dir.path(), &["cancel", "--where", "sample=S002", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -419,6 +420,92 @@ shell = "while [ ! -e {go} ]; do sleep 0.05; done; echo b > b.txt"
         !root.join("a.txt").exists(),
         "the cancelled job still produced its output"
     );
+}
+
+/// The tag of a rule is edited while its job runs, and a second `ox run` of
+/// the same target waits for that job. The running job still answers to the
+/// tag it was started with, and not to the new one.
+#[test]
+fn a_second_run_does_not_change_the_tags_of_a_running_job() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let go = root.join("go");
+    let workflow = |stage: &str| {
+        format!(
+            r#"ox_version = "0.1"
+[rule.a]
+output = ["a.txt"]
+tags = {{ stage = "{stage}" }}
+shell = "while [ ! -e {go} ]; do sleep 0.05; done; echo a > a.txt"
+"#,
+            go = go.display()
+        )
+    };
+    fs::write(root.join("Oxymakefile.toml"), workflow("align")).unwrap();
+    let mut first = spawn_run(&root, "a.txt", "first.log");
+    let running = wait_for(|| running_jobs(&root) == vec!["a".to_string()]);
+
+    fs::write(root.join("Oxymakefile.toml"), workflow("qc")).unwrap();
+    let mut second = spawn_run(&root, "a.txt", "second.log");
+    // The second run has registered the job once its own run is recorded and
+    // it says that it waits.
+    let waiting = wait_for(|| {
+        fs::read_to_string(root.join("second.log"))
+            .unwrap_or_default()
+            .contains("is being executed by")
+    });
+
+    let new_tag = ox(&root, &["cancel", "--where", "stage=qc", "--json"]);
+    let old_tag = ox(&root, &["cancel", "--where", "stage=align", "--json"]);
+
+    // Whatever happened, nothing is left waiting.
+    fs::write(&go, "").unwrap();
+    ended(&mut first, "the first run");
+    ended(&mut second, "the second run");
+    assert!(running, "the job did not start");
+    assert!(
+        waiting,
+        "the second run did not wait: {}",
+        fs::read_to_string(root.join("second.log")).unwrap_or_default()
+    );
+    assert!(new_tag.status.success(), "{}", stderr(&new_tag));
+    assert!(cancelled(&new_tag).is_empty(), "{:?}", cancelled(&new_tag));
+    assert!(old_tag.status.success(), "{}", stderr(&old_tag));
+    assert_eq!(cancelled(&old_tag), vec!["a".to_string()]);
+}
+
+/// What `ox run` records for each job is the tags as submitted, wildcards
+/// included.
+#[test]
+fn a_run_records_the_tags_of_each_job() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Oxymakefile.toml"),
+        r#"ox_version = "0.1"
+[config]
+samples = ["S001"]
+
+[rule.all]
+input = ["{sample}.txt"]
+
+[rule.align]
+output = ["{sample}.txt"]
+tags = { stage = "align" }
+shell = "echo x > {output}"
+"#,
+    )
+    .unwrap();
+    let output = ox(dir.path(), &["run", "--no-cache"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let db = rusqlite::Connection::open(dir.path().join(".oxymake/state.db")).unwrap();
+    let tags: String = db
+        .query_row("SELECT tags FROM jobs WHERE id = 'align-S001'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let tags: Value = serde_json::from_str(&tags).unwrap();
+    assert_eq!(tags["stage"], "align");
+    assert_eq!(tags["sample"], "S001");
 }
 
 // --------------------------------------------------------------------------
