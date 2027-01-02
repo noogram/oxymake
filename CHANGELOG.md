@@ -26,13 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ox_format::parse::Workflow` and returns `Result<String, Vec<WdlRefusal>>`
   instead of taking the translation IR and returning a `String` (#109)
 
-### Removed
-
-- The unstable Rust module `ox_exec_ray::object_store` — `ObjectStoreStrategy`,
-  `strategy_for_policy`, `RayObjectRef`, `ObjectManifest`, `MANIFEST_FILENAME`
-  and `read_manifest`. Nothing read an object reference back, so the mapping
-  from `materialize` to an object-store strategy decided nothing (#105)
-
 ### Fixed
 
 - **The local scheduler no longer copies a file output into memory.** After a
@@ -46,7 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in process can now hand its bytes over in memory, and no executor of `ox`
   does: `--memory-budget` is still accepted and caps nothing in an `ox` run, as
   its help and the book now say (#120)
-
 - **`ox export wdl` names the declarations its commands use and links its
   calls.** The generated commands held `~{input}` and `~{output}`, which name
   nothing: the declarations are the task's own identifiers, and a WDL command
@@ -186,24 +178,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `` `ox_version = "0.1"` ``, instead of the Rust debug values `None` and
   `Some("0.1")`. Warnings stay on stderr and never reach the stdout of
   `--json` ([#110](https://github.com/noogram/oxymake/issues/110)).
-
-- **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
-  filter was parsed and never read, so every running and pending job was
-  cancelled — those with SLURM included — whatever was asked for, and a
-  malformed filter did the same. It now selects on the tags `state.db` records
-  for the run that executes a job, so a job is judged on what was submitted
-  rather than on what the Oxymakefile would build today; it is repeatable, all
-  the filters must match, and it narrows `--rule` and `--session` rather than
-  replacing them. A filter that is not `KEY=VALUE`, or whose key is empty,
-  stops the command before any job is touched; one that matches nothing cancels
-  nothing and says so; job names and `--all` refuse it. A job registered by an
-  earlier release has no tags recorded: it is left alone and named on stderr.
-  `state.db` migrates to schema 16 on the next open. What the filter selects is
-  which jobs the command cancels: a running *local* job is still stopped by
-  signalling the `ox run` that owns it, and that run stops every job it has in
-  flight, as it does for `--rule` and for job names; a job with SLURM is taken
-  back by its own `scancel`
-  ([#113](https://github.com/noogram/oxymake/issues/113)).
 - **`ox subscribe --where KEY=VALUE` returns the events of the matching jobs.**
   It filtered on the tags of `job_queued`, an event no executor emits, so the
   stream was always empty. `job_planned` now carries the tags of its job — the
@@ -224,21 +198,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is already up to date included, as its help says; those have `"status":
   "cached"` in `--json`. It printed the same plan as `ox plan`
   ([#115](https://github.com/noogram/oxymake/issues/115)).
-- **The documentation describes the commands and keys that exist.** The reference,
-  the README, `STATUS.md` and the getting-started pages were read line by line
-  against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
-  string; `{{` is not an escape and `{rule}` is not a placeholder; `ox run` has
-  neither `--config` nor `--where`; a failed job emits `job_failed`; a run ends
-  with `run_completed`; rule `env` and named resource classes are accepted under
-  schema 2;
-  `ox translate` and `ox export` also handle WDL. In the concept pages:
-  `materialize` is only usable with `always`, so rules exchange files on every
-  executor ([#105](https://github.com/noogram/oxymake/issues/105),
-  [#106](https://github.com/noogram/oxymake/issues/106)); there is no
-  `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
-  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; a changed Nix
-  flake does not invalidate the cache
-  ([#112](https://github.com/noogram/oxymake/issues/112)).
 
 ### Removed
 
@@ -254,6 +213,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepts every event `ox run` does emit, `job_cancelled`,
   `root_cause_detected`, `executor_message` and `job_output` included
   ([#111](https://github.com/noogram/oxymake/issues/111)).
+- The unstable Rust module `ox_exec_ray::object_store` — `ObjectStoreStrategy`,
+  `strategy_for_policy`, `RayObjectRef`, `ObjectManifest`, `MANIFEST_FILENAME`
+  and `read_manifest`. Nothing read an object reference back, so the mapping
+  from `materialize` to an object-store strategy decided nothing (#105)
+
+## [0.11.1] - 2027-01-02
+
+0.11.0 with one fix to the program and a corrected documentation.
+
+**Upgrading.** `state.db` moves to schema 16 the first time 0.11.1 opens it: one
+column more, for the tags of each job. A job registered by an earlier release
+has no tags recorded, so `ox cancel --where` leaves it alone and names it on
+stderr; cancel it by name or with `--rule`. A database that 0.11.1 has opened
+was read, run and its gates approved with 0.9.2 and 0.11.0; no older release was
+tried. An `ox run` of 0.11.0 that waited at a gate while 0.11.1 moved the
+database carried on and finished.
+
+**Known defects.** These are in 0.11.1 and are fixed for the next minor
+release: on Ray, an output whose `materialize` is not `always` is not written
+([#105](https://github.com/noogram/oxymake/issues/105)), the parent directory of an output is not created ([#118](https://github.com/noogram/oxymake/issues/118)) and a
+`call` rule does not find a module beside the Oxymakefile ([#119](https://github.com/noogram/oxymake/issues/119)); a `when` that names a list no configuration sets is accepted by `ox lint`: with
+`op = "in"` the rule produces no job, with `op = "not_in"` it applies to every
+job ([#107](https://github.com/noogram/oxymake/issues/107)); schema 1
+ignores unknown rule keys without a word ([#110](https://github.com/noogram/oxymake/issues/110)); `ox subscribe --where`
+returns nothing ([#111](https://github.com/noogram/oxymake/issues/111)); a changed Nix flake keeps the cache ([#112](https://github.com/noogram/oxymake/issues/112));
+`ox plan --no-optimize` and `ox dag --group-by` have no effect ([#115](https://github.com/noogram/oxymake/issues/115));
+`ox translate` stops on a WDL section written on one line ([#108](https://github.com/noogram/oxymake/issues/108)) and `ox export
+wdl` writes WDL that does not validate ([#109](https://github.com/noogram/oxymake/issues/109)); a local run holds the outputs declared
+`materialize = "never"` in memory, and the four values of `materialize` give the
+same result there ([#106](https://github.com/noogram/oxymake/issues/106), [#120](https://github.com/noogram/oxymake/issues/120)). One more is open: after
+`ox gate reject`, `ox run` does not end when a job the gate held has a dependent
+of its own; stop it with Ctrl+C ([#125](https://github.com/noogram/oxymake/issues/125)).
+
+### Fixed
+
+- **`ox cancel --where KEY=VALUE` cancels the jobs that carry the tag.** The
+  filter was parsed and never read, so every running and pending job was
+  cancelled, those with SLURM included, whatever was asked for. Every release
+  from 0.1.0 to 0.11.0 has the defect. The filter now selects on the tags
+  `state.db` records for the run that executes a job: editing the Oxymakefile
+  or starting a second `ox run` does not change the tags of a running job. It
+  is repeatable, all the filters must match, and it narrows `--rule` and
+  `--session`. A filter that is not `KEY=VALUE`, or whose key is empty, stops
+  the command before any job is touched; one that matches nothing cancels
+  nothing and says so; job names and `--all` refuse it. `--where` chooses the
+  jobs to cancel: a running *local* job is still stopped by signalling the
+  `ox run` that owns it, and that run stops every job it has in flight, as it
+  does for `--rule` and for job names. A job with SLURM is taken back by its
+  own `scancel` ([#113](https://github.com/noogram/oxymake/issues/113)).
+- **The documentation describes the commands and keys that exist.** The reference,
+  the README, `STATUS.md` and the getting-started pages were read line by line
+  against 0.11.0. The main corrections: `when` is a table with an `op` key, not a
+  string; `{{` is not an escape and `{rule}` is not a placeholder; `ox run` has
+  neither `--config` nor `--where`; a failed job emits `job_failed`; a run ends
+  with `run_completed`, and `job_queued`, `run_failed` and `run_summary` are never
+  emitted; rule `env` and named resource classes are accepted under schema 2;
+  `ox translate` and `ox export` also handle WDL. In the concept pages:
+  `materialize` is only usable with `always`, so rules exchange files on every
+  executor ([#105](https://github.com/noogram/oxymake/issues/105),
+  [#106](https://github.com/noogram/oxymake/issues/106)); there is no
+  `ox run --materialize`, no `ox invalidate --since` or `--run`, no Kubernetes
+  executor and no task fusion; `gpu` becomes `--gpus` on SLURM; `ox subscribe
+  --where` returns nothing
+  ([#111](https://github.com/noogram/oxymake/issues/111)) and a changed Nix flake
+  does not invalidate the cache
+  ([#112](https://github.com/noogram/oxymake/issues/112)).
 
 ## [0.11.0] - 2026-12-28
 

@@ -12,7 +12,7 @@
 treats every `0.X.Y → 0.(X+1).0` bump as potentially breaking. We use that
 window to consolidate the unstable surfaces below.
 
-**Last reviewed:** 2027-01-01, against 0.11.0.
+**Last reviewed:** 2027-01-02, against 0.11.1.
 Re-read every 8 weeks or at every minor-version bump, whichever comes first.
 
 ---

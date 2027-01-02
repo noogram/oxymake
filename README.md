@@ -7,8 +7,9 @@
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 
-**You `git checkout` an old branch, re-run your pipeline, and it rebuilds
-everything — hours of work, even though not one input actually changed.**
+**With a tool that compares timestamps, as Make does, you `git checkout` an old
+branch, re-run your pipeline, and it rebuilds everything — hours of work, even
+though not one input actually changed.**
 
 OxyMake is a workflow engine that stops that guessing. It decides what to
 re-run from the *content* of your data, not the timestamps — so the same
@@ -43,15 +44,15 @@ ox translate Snakefile -o Oxymakefile.toml   # reads your existing Snakefile
 ox run --dry-run                             # your real DAG, resolved — typically in milliseconds
 ```
 
-That turns the headline 69 ms benchmark into *your* benchmark on *your*
+That turns the headline 118 ms benchmark into *your* benchmark on *your*
 pipeline. Same rules, same wildcards, same backward-chaining — just a faster
 engine underneath. If you like what you see, keep going; if not, you changed
 nothing.
 
 ## Features
 
-- **Fast where it compounds** — 33× faster DAG *resolution* (a sub-second
-  planning phase), and warm re-runs reuse the content-addressed cache instead of
+- **Fast where it compounds** — DAG *resolution* 23× faster than Snakemake
+  7.32.4 at 10,000 jobs (118 ms), and warm re-runs reuse the content-addressed cache instead of
   rebuilding. The full cold/warm/scale numbers — and the honest tradeoff that
   *cold* end-to-end runs are slower than Snakemake — live in the [benchmark of
   record](bench/snakemake-vs-oxymake/RESULTS.md).
@@ -133,7 +134,8 @@ This creates an `Oxymakefile.toml` and a `.oxymake/` directory.
 
 ```toml
 # Oxymakefile.toml
-ox_version = "0.1"
+format_version = "2"
+ox_version = ">=0.11.0"
 
 [config]
 samples = ["A", "B", "C"]

@@ -439,7 +439,7 @@ codec, whatever the output's `materialize` says, and the driver then checks it.
 Nothing else hands a value to the next rule: a value other than `always` saves
 no disk write, and each is reported as saving no disk write
 ([#105](https://github.com/noogram/oxymake/issues/105),
-[#106](https://github.com/noogram/oxymake/issues/106)). Up to 0.11.0 such an
+[#106](https://github.com/noogram/oxymake/issues/106)). Up to 0.11.1 such an
 output was put in Ray's object store and never written, while no code read the
 reference back; the rule that read it failed with `FileNotFoundError`. The
 wrapper no longer calls `ray.put()` and writes no `object_manifest.json`.
@@ -656,7 +656,7 @@ file produces. Outside a declared environment it runs under the interpreter
 `--ray-python` names; *inside* one it runs under that environment's `python3`,
 which therefore needs the codec's packages, but not `ray`. It does not connect
 to Ray either: a function that uses Ray itself calls `ray.init()` first. Up to
-0.11.0 the wrapper had called it before importing the function's module.
+0.11.1 the wrapper had called it before importing the function's module.
 
 The wrapper is written beside the driver, under `.oxymake/runs/<run>/`, and
 Python puts a script's own directory on `sys.path`, not the working directory.
@@ -665,7 +665,7 @@ The wrapper therefore puts its working directory — the project — first on
 has, where the wrapper lives in the project itself. A module beside the
 Oxymakefile is importable with no `PYTHONPATH`; `PYTHONPATH` keeps its place
 behind the project, so a rule that sets `PYTHONPATH = "."` keeps working and a
-module of the same name it names does not win over the project's. Up to 0.11.0
+module of the same name it names does not win over the project's. Up to 0.11.1
 the project was not on the path at all and such a rule failed with
 `ModuleNotFoundError`
 ([#119](https://github.com/noogram/oxymake/issues/119)).
@@ -684,7 +684,7 @@ paths. Before execution, the driver creates the parent directory of every
 declared output on the worker, as the local executor does in
 `prepare_workspace`, and on each attempt. A directory it cannot create fails
 the task with `OutputDirectoryFailed: <directory>`, recorded like any other
-failure; up to 0.11.0 nothing created it and the command itself failed
+failure; up to 0.11.1 nothing created it and the command itself failed
 ([#118](https://github.com/noogram/oxymake/issues/118)). The SLURM executor
 creates them in its job script. Ray then clears `.oxytmp` staging files for
 every cleanup policy and removes existing declared outputs when `clean_outputs = "always"`

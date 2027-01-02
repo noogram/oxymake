@@ -45,7 +45,7 @@ warning: Oxymakefile.toml: rule `one`: `materialize = "never"` on output
 The warning names the rule once, whatever the number of jobs the rule expands
 to, and `ox lint --json` returns it in `warnings` rather than printing it.
 
-Up to 0.11.0 a Ray `call` output that was not
+Up to 0.11.1 a Ray `call` output that was not
 `always` was put in Ray's object store and never written, while nothing passed
 the reference on: a rule that read it failed with `FileNotFoundError`, and when
 no rule read it the job was reported as completed without its output
@@ -56,7 +56,7 @@ rules, and its other modes write their own files.
 
 Passing a value through Ray's object store is not implemented. If you declared
 `never` to save a disk write, nothing is saved: the file is written, and the
-rule that reads it reads that file. Up to 0.11.0 a local run also read the
+rule that reads it reads that file. Up to 0.11.1 a local run also read the
 finished file back into memory and kept it there until the end of the run,
 which saved no write
 ([#120](https://github.com/noogram/oxymake/issues/120)). Remove the value.
